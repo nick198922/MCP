@@ -11,22 +11,30 @@ Reads the live database READ-ONLY (sqlite URI ``mode=ro``), table ``coinalyze_hi
   covered. Reads ``ts`` only, never a value.
 * ``run``: refuses unless every series covers the wide window; then the registered statistic, placebo, bootstrap
   and verdict, full output to ``--out`` (JSON), a compact table on stdout.
+* ``tool-check``: stored ``liq_usd`` rows against the ``liquidations_history`` tool of the running MCP service
+  (daily, USD, each venue alone, the tool's longest window), closed days only (bar start before today 00:00 UTC);
+  long and short compared separately. The only stage that uses the network (one tool call per coin and venue).
 
     uv run python scripts/verify_coinalyze_bybit_break.py --stage coverage
     uv run python scripts/verify_coinalyze_bybit_break.py --stage run --out ~/.cache/tradedesk-agents/coinalyze-bybit-break/result.json
+    uv run python scripts/verify_coinalyze_bybit_break.py --stage tool-check --out ~/.cache/tradedesk-agents/coinalyze-bybit-break/tool-check.json
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime as dt
 import json
 import resource
 import sqlite3
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
-from tradedesk.analytics import level_break as lb
+from tradedesk.analytics import level_break as lb  # noqa: E402
+from tradedesk.analytics.coinalyze_recon import compare_series  # noqa: E402
 
 DB = "/var/lib/tradedesk-mcp/tradedesk.sqlite"
 COINS = {"BTC": ("BTCUSDT_PERP.A", "BTCUSDT.6"), "ETH": ("ETHUSDT_PERP.A", "ETHUSDT.6")}
@@ -195,6 +203,78 @@ def run(con: sqlite3.Connection) -> dict:
     return res
 
 
+TOOL_DAYS = 365  # the longest daily window liquidations_history offers
+TOOL_ABS_TOL, TOOL_REL_TOL = 0.01, 1e-9  # USD; both sides come from the same Coinalyze endpoint, so expect equality
+
+
+def _mcp_call() -> Any:
+    """Import scripts/mcp_call.py lazily, so --stage coverage / run do not depend on it."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import mcp_call  # noqa: PLC0415  (the running MCP service, which holds the Coinalyze key)
+
+    return mcp_call
+
+
+async def tool_rows(url: str, coin: str, venue: str) -> list[dict[str, Any]]:
+    mcp_call = _mcp_call()
+    args = {"symbol": coin, "days": TOOL_DAYS, "exchanges": [venue], "interval": "daily", "in_usd": True}
+    try:
+        code, text = await mcp_call._over(url, "liquidations_history", args, False)  # noqa: SLF001 - same client as mcp_call.py
+    except mcp_call._NoAnswer as e:  # noqa: SLF001
+        raise SystemExit(f"the MCP service at {url} did not answer ({e}); retry later") from e
+    env = json.loads(text) if code == 0 else {}
+    if not env.get("ok") or env.get("data", {}).get("unit") != "USD":
+        raise SystemExit(f"liquidations_history {args}: exit {code}, ok={env.get('ok')}, missing={env.get('missing')}")
+    return env["data"]["rows"]
+
+
+def tool_check(con: sqlite3.Connection, url: str, now: int) -> dict[str, Any]:
+    """Stored liq_usd rows vs the tool, per coin x venue, closed days only."""
+    today = now // lb.DAY * lb.DAY
+    out: dict[str, Any] = {"now": now, "closed_before": iso(today // lb.DAY), "days": TOOL_DAYS, "pairs": {}}
+    for coin, syms in COINS.items():
+        for venue, sym in zip(("binance", "bybit"), syms, strict=True):
+            rows = asyncio.run(tool_rows(url, coin, venue))
+            ref = {int(r["ts"]): (float(r["long"]), float(r["short"])) for r in rows if int(r["ts"]) < today}
+            lo = min(ref) if ref else today
+            ours = {
+                int(ts): (float(a), float(b))
+                for ts, a, b in con.execute(
+                    "SELECT ts, liq_long_usd, liq_short_usd FROM coinalyze_history WHERE symbol = ? AND metric = 'liq_usd'"
+                    " AND ts >= ? AND ts < ?",
+                    (sym, lo, today),
+                )
+            }
+            rec: dict[str, Any] = {
+                "symbol": sym,
+                "tool_rows": len(ref),
+                "stored_rows": len(ours),
+                "only_tool": [iso(t // lb.DAY) for t in sorted(set(ref) - set(ours))],
+                "only_stored": [iso(t // lb.DAY) for t in sorted(set(ours) - set(ref))],
+                "exact_both_sides": sum(1 for t in ours if t in ref and ours[t] == ref[t]),
+            }
+            for k, side in ((0, "long"), (1, "short")):
+                c = compare_series({t: v[k] for t, v in ours.items()}, {t: v[k] for t, v in ref.items()}, 0, TOOL_ABS_TOL, TOOL_REL_TOL)
+                c["first"], c["last"] = (iso(c[x] // lb.DAY) if c[x] is not None else None for x in ("first", "last"))
+                rec[side] = c
+            out["pairs"][f"{coin}_{venue}"] = rec
+    return out
+
+
+def print_tool_check(res: dict[str, Any]) -> None:
+    print(f"tool-check: liquidations_history daily USD, days={res['days']}, closed days before {res['closed_before']}")
+    for key, r in res["pairs"].items():
+        lg, sh = r["long"], r["short"]
+        print(
+            f"  {key:12} tool {r['tool_rows']} stored {r['stored_rows']}  long {lg['n_match']}/{lg['n']}"
+            f" (max |d| {lg['max_abs_diff']})  short {sh['n_match']}/{sh['n']} (max |d| {sh['max_abs_diff']})"
+            f"  exact both {r['exact_both_sides']}  {lg['first']}..{lg['last']}"
+            f"  only_tool {r['only_tool'][:3]}  only_stored {r['only_stored'][:3]}"
+        )
+
+
 def fmt(v: float | None) -> str:
     return "  n/a" if v is None else f"{v:+.3f}"
 
@@ -219,11 +299,24 @@ def print_run(res: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--stage", choices=("coverage", "run"), required=True)
+    ap.add_argument("--stage", choices=("coverage", "run", "tool-check"), required=True)
     ap.add_argument("--db", default=DB)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--mcp-url", default=None, help="default: mcp_call.URL (the running MCP service)")
     a = ap.parse_args()
     con = connect(a.db)
+    if a.stage == "tool-check":
+        url = a.mcp_url or _mcp_call().URL
+        try:
+            tc = tool_check(con, url, int(time.time()))
+        finally:
+            con.close()
+        print_tool_check(tc)
+        if a.out is not None:
+            a.out.parent.mkdir(parents=True, exist_ok=True)
+            a.out.write_text(json.dumps(tc, indent=1))
+            print(f"wrote {a.out}")
+        return 0
     try:
         cov = coverage(con)
         ok = print_coverage(cov)

@@ -8,7 +8,7 @@ in="$(cat)"
 source "$(dirname "$0")/agents_usage.sh"
 
 # The /usage figures first (Claude Code's own rate_limits lagged them by ~1 point, 2026-10-19), its input as fallback.
-usage="$(usage_json)"
+usage="$(USAGE_STALE_MAX=3600 usage_json)"
 [[ -z "$usage" ]] && usage="$(jq -c '.rate_limits // empty' <<<"$in" 2>/dev/null)"
 
 [[ -z "$in" ]] && in='{}'

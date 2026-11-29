@@ -4,7 +4,10 @@
 
 # The usage JSON, or nothing when it cannot be read. The endpoint rate-limits (HTTP 429 when polled every minute, seen
 # 2026-10-17), so the last good answer is kept in $LOG_DIR/usage.json: reused without a call while under 2 minutes old,
-# and as the fallback while under an hour old, so the 97 % pause and the 80 % budget rule never fail open on a 429.
+# and as the fallback when a call fails, for as long as its weekly window lasts (usage only grows within a window, so the
+# old figure is a floor; a 5-hour window that has ended counts as 0 %). So the brakes never fail open: the fallback used
+# to end after an hour, the loop sleeps exactly an hour between pace checks, and on 28.11 one failed call at 23:46
+# started a step at 85 % with every brake off.
 usage_json() {
   local token fresh cache="${LOG_DIR:-$HOME/.local/state/tradedesk-agents}/usage.json" age=999999
   [[ -s "$cache" ]] && age=$(($(date +%s) - $(date -r "$cache" +%s)))
@@ -12,7 +15,7 @@ usage_json() {
     cat "$cache"
     return 0
   fi
-  token="$(jq -r '.claudeAiOauth.accessToken // empty' "$HOME/.claude/.credentials.json" 2>/dev/null)"
+  token="$(jq -r '.claudeAiOauth.accessToken // empty' "$HOME/.claude/.credentials.json" 2>/dev/null || true)"
   if [[ -n "$token" ]]; then
     fresh="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl -s -m 15 -K - https://api.anthropic.com/api/oauth/usage \
       -H "anthropic-beta: oauth-2025-04-20" || true)"
@@ -22,7 +25,13 @@ usage_json() {
       return 0
     fi
   fi
-  if ((age < 3600)); then cat "$cache"; fi
+  # A caller with a better fallback of its own (the status line) limits the age: USAGE_STALE_MAX seconds.
+  [[ -s "$cache" ]] && ((age < ${USAGE_STALE_MAX:-999999999})) && jq -c '
+    def ended: (.resets_at // null) as $r
+      | $r != null and ($r | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) <= now;
+    if .seven_day | ended then empty
+    elif .five_hour | ended then .five_hour = {utilization: 0, resets_at: null}
+    else . end' "$cache" 2>/dev/null
   return 0
 }
 

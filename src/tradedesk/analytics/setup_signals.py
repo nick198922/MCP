@@ -27,7 +27,9 @@ Rules taken from the verification runs (status of each setup: docs/knowledge/set
   stop and target. v7 was chosen on the +0.185R of ``docs/verification/2026-10-26-prelimit-entries.md``, which turned
   out to be a look-ahead artifact of that run's trade chain; the passport
   (``docs/verification/2026-10-30-passport-s12v7-s28.md``) gives OOS -0.004R [-0.077; +0.069], no better than a random
-  limit of the same geometry: no proven edge either way.
+  limit of the same geometry: no proven edge either way. Since v9 (owner 31.10, Q-20261030-2) the demo trades ``s12``
+  again, the entry at the close of the touch bar (``DETECTORS``); ``s12_rest`` now serves only the v7 passport and the
+  replay of the four v7 demo trades.
 - S38 and S39 (trend-continuation shorts; 4h, shorts only): the step-1 detectors of IDEA-20261024-short-setups-demo,
   ``short_setups.breakout_retest`` (A) and ``short_setups.failed_sweep`` (B) on mirrored prices, with their registered
   parameters (``docs/verification/2026-10-24-short-setups-demo.md``). S38: a close below the S3 range low, then within

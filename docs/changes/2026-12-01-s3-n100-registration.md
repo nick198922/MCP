@@ -1,0 +1,3 @@
+- S3: зареєстровано перегляд на 100 демо-угодах до закриття сотої (картка demo-setups-depth, розділ «Попередня реєстрація: перегляд S3 на 100 угодах»); без P&L.
+- Додано `analytics/s3_demo_review.py`, `scripts/verify_s3_demo_review_n100.py` (`--stage register|full`), тести.
+- Рев'ю критика B: approve (`docs/reviews/2026-12-01-s3-n100-registration.md`).

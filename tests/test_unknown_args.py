@@ -4,8 +4,11 @@ refuses (store-writing tools). Every test goes through an MCP Client on the fake
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import logging
+import re
+import sys
 from pathlib import Path
 
 from mcp import Client
@@ -133,12 +136,59 @@ async def test_write_tool_unknown_key_is_refused_and_writes_nothing(state, tmp_p
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mcp_call.py"
 
 
-async def test_write_tools_exist_and_match_the_script_list(server):
+async def test_write_tools_exist_and_the_script_uses_the_same_set(server):
     spec = importlib.util.spec_from_file_location("mcp_call", _SCRIPT)
     mc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mc)
-    assert STORE_WRITE_TOOLS == mc.WRITE_TOOLS
+    assert mc.WRITE_TOOLS is STORE_WRITE_TOOLS  # one list, not a copy kept equal by hand
     assert STORE_WRITE_TOOLS <= {t.name for t in await server.list_tools()}
+
+
+# A store method whose name has one of these words (split on "_") writes: journal_insert, rule_set_enabled,
+# plan_link_journal, forecast_settle, ... The read methods (*_list, *_get, ohlcv_range, event_count, ...) have none.
+_WRITE_WORDS = frozenset(
+    {"insert", "update", "upsert", "settle", "resolve", "set", "delete", "remove", "link", "add", "save", "record", "write", "put"}
+)
+# Reviewed by hand (review C 27.11, item 505): tools of a store-writing module that are not in STORE_WRITE_TOOLS. They
+# only read, or what they write does not come from their arguments (assistant_paper_status and forecast_log_status
+# settle, plan_review resolves): an unknown key there warns and the tool runs, which is right for them.
+_NOT_ARG_WRITES = frozenset(
+    {
+        "assistant_paper_status",
+        "event_study",
+        "events_list",
+        "forecast_log_status",
+        "journal_list",
+        "journal_stats",
+        "plan_list",
+        "plan_review",
+        "positions_list",
+        "positions_risk",
+        "rules_list",
+        "rules_test",
+    }
+)
+
+
+def _store_writing_modules(modules: set[str]) -> set[str]:
+    out = set()
+    for m in modules:
+        called = re.findall(r"\bstore\.(\w+)\(", inspect.getsource(sys.modules[m]))
+        if any(_WRITE_WORDS & set(name.split("_")) for name in called):
+            out.add(m)
+    return out
+
+
+async def test_every_tool_of_a_store_writing_module_is_classified(server):
+    """Completeness of STORE_WRITE_TOOLS (item 505): a new tool in a module that writes to the store (or a new such
+    module) fails here until it is put in STORE_WRITE_TOOLS (its arguments shape the stored row: unknown keys refused) or
+    in _NOT_ARG_WRITES above (reads, or writes nothing taken from its arguments: unknown keys only warn)."""
+    tools = server._tool_manager.list_tools()
+    writing = _store_writing_modules({t.fn.__module__ for t in tools})
+    assert "tradedesk.tools.journal" in writing and "tradedesk.tools.market" not in writing  # the scan itself works
+    in_writing = {t.name for t in tools if t.fn.__module__ in writing}
+    assert STORE_WRITE_TOOLS <= in_writing
+    assert in_writing - STORE_WRITE_TOOLS == _NOT_ARG_WRITES
 
 
 def test_echoed_names_are_bounded_and_cleaned():
@@ -148,6 +198,15 @@ def test_echoed_names_are_bounded_and_cleaned():
     text = shown_names([f"k{i}" for i in range(50)])
     assert text.count("'") == 2 * MAX_SHOWN_NAMES and text.endswith("and 40 more")
     assert schema_params({}) == [] and schema_params(None) == []
+
+
+def test_quotes_in_names_are_escaped():
+    """A name like ``x', 'base`` must not read as two names, one of them valid (review C 27.11, remark 4)."""
+    assert shown_name("x', 'base") == r"'x\', \'base'"
+    assert shown_name("a\\b") == r"'a\\b'"
+    assert shown_name("q" * MAX_NAME_CHARS + "'") == "'" + "q" * MAX_NAME_CHARS + "…'"  # cut first, then escaped
+    text = shown_names(["x', 'base", "ok"])
+    assert re.findall(r"(?<!\\)'", text) == ["'"] * 4  # two names, each in one pair of unescaped quotes
 
 
 async def test_hostile_names_reach_the_warning_cleaned(server):

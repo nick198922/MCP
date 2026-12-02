@@ -756,8 +756,8 @@ async def test_stream_hours_drop_mid_window_lands_in_its_hour():
     )
     st = StreamStats(clock=clock)
     rows = await _drain(
-        liq._ws_consume(liq.BYBIT_WS_URL, None, parse_bybit_liquidation, max_seconds=0.3, stats=st, connect=fake, backoff_base=0.01)
-    )
+        liq._ws_consume(liq.BYBIT_WS_URL, None, parse_bybit_liquidation, max_seconds=3.0, stats=st, connect=fake, backoff_base=0.01)
+    )  # real-time budget is generous: 0.3 s flaked on a loaded server (third connection not reached before the deadline)
     assert len(rows) == 1 and (st.frames, st.rows, st.failures, st.reconnects) == (3, 1, 2, 1)
     hours = st.take_hours()
     h1 = H0 + 3600

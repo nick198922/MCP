@@ -118,3 +118,21 @@ def test_full_needs_100_and_gives_the_decision(tmp_path: Path) -> None:
     assert "середнє -0.400" in text
     assert f"рішення Q-20261030-3: {rv.DECISION_KEEP}" in text
     assert "гілка 1d" in text and "без XAUT / PAXG" in text
+
+
+def test_full_lists_other_tag_tie_and_orphaned(tmp_path: Path) -> None:
+    """Critic B 01.12, remark 5: the lists the report relies on match the registration."""
+    rows = [_row(i, -1.0 if i <= 50 else 0.2) for i in range(1, 101)]
+    rows.append(_row(151, -1.0, version="v4", closed_ts=T0 + 50 * H + 5))  # another tag before the 100th: out
+    rows.append(_row(200, 5.0, closed_ts=T0 + 100 * H, opened_ts=T0 + 99 * H))  # tie on the 100th close, opened later
+    rows.append(_row(152, 0.0, status="orphaned", closed_ts=None, r_multiple=None, signal_ts=T0 + 10 * H))
+    out, kept = mod.full(_db(tmp_path, rows), T0 + 1000 * H)
+    text = "\n".join(out)
+    ids = {r["link_id"] for r in kept}
+    assert len(kept) == 100 and "td-S3-200" not in ids and "td-S3-151" not in ids
+    assert "td-S3-100" in text and "(на цій мілісекунді угод 2)" in text
+    assert "закриті після сотої до --cutoff (не входять): [('BTC'," in text
+    assert "інший тег до сотої (не входять): [('v4', 'td-S3-151')]" in text
+    assert "orphaned із сигналом до ефективного cutoff: 1 [('BTC', 'td-S3-152')]" in text
+    assert "сценарій: orphaned = −1R" in text
+    assert "середнє -0.400" in text and f"рішення Q-20261030-3: {rv.DECISION_KEEP}" in text

@@ -39,6 +39,7 @@ import demo_vs_backtest as dvb  # scripts/demo_vs_backtest.py: read-only loaders
 from tradedesk.analytics import demo_shadow
 from tradedesk.analytics import s12_demo_audit as audit
 from tradedesk.analytics.demo_vs_backtest import LIVE_WINDOW, DemoTrade, Replay, replay
+from tradedesk.analytics.gold_tokens import is_gold
 from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci
 from tradedesk.analytics.setup_signals import TF_MS
 from tradedesk.config import Settings
@@ -303,6 +304,11 @@ def smoke(db: str, cutoff_ms: int, cache: Path, venue: str, seen_ms: int = PREV_
         )
         per_coin = Counter(r["symbol"] for r in v9)
         print(f"v9 trades per coin (trades: coins) {sorted(Counter(per_coin.values()).items())}; coins {len(per_coin)}")
+        gold = [r for r in v9 if is_gold(r["symbol"])]
+        print(
+            f"v9 on PAXG / XAUT: {len(gold)} (new {sum(int(r['closed_ts']) >= seen_ms for r in gold)}); "
+            f"v9 without them {len(v9) - len(gold)}; gold closes {[fmt_ms(int(r['closed_ts'])) for r in gold]}"
+        )
     print(f"timeframes {dict(Counter(r['timeframe'] for r in closed))}; venues {dict(Counter(r['venue'] for r in closed))}")
     print(f"entry kinds {dict(Counter(str(r.get('entry_kind')) for r in closed))}; symbols {len({r['symbol'] for r in closed})}")
     # consistency of tags: the column against the open-time epoch, rest_until against v7
@@ -386,6 +392,8 @@ def new_rows(v9: list[dict[str, Any]], seen_ms: int) -> list[str]:
         ("вхід тейкер", lambda r: r.get("entry_kind") == "taker"),
         ("оборот ≥ $5M", lambda r: r.get("turnover_group") == "ge5m"),
         ("оборот < $5M або невідомий", lambda r: r.get("turnover_group") != "ge5m"),
+        ("без PAXG / XAUT", lambda r: not is_gold(r.get("symbol"))),
+        ("лише PAXG / XAUT", lambda r: is_gold(r.get("symbol"))),
     ):
         out.append(f"    нові {name:<26} {fmt(stat([r for r in new if f(r)], 'r_demo'))}")
     ex = [
@@ -474,6 +482,9 @@ def run(  # noqa: PLR0915 - one linear report
         p("")
     p("## Пункт 6: R демо (од. демо, на ризик угоди, не на капітал) проти паспорта версії")
     groups = {
+        # registered 02.12 (gold-token rule of the card): the primary row of later reconciliations excludes PAXG / XAUT
+        "v9 без PAXG / XAUT": lambda r: r["ver"] == "v9" and not is_gold(r.get("symbol")),
+        "v9 лише PAXG / XAUT": lambda r: r["ver"] == "v9" and is_gold(r.get("symbol")),
         "v9 (тег)": lambda r: r["ver"] == "v9",
         "v4 + v9 (вхід v4, один паспорт)": lambda r: r["passport"] == "v4",
         "без тегу: v4 (за часом відкриття)": lambda r: r["ver"] == "v4",

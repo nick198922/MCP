@@ -1,0 +1,2 @@
+- Реєстрація повторної звірки демо S12 v9 з паспортом на 125 закритих угодах (картка `IDEA-20261030-demo-setups-depth`, п. 6); прогін — наступним кроком.
+- `scripts/verify_s12_demo_vs_passport.py`: рядки «v9 без / лише PAXG / XAUT» і «нові без / лише золото»; тест `test_new_rows_split_gold_tokens`.

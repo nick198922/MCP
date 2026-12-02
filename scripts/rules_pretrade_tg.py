@@ -44,7 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dashboard as db  # noqa: E402
 import rules_weekly_tg as rw  # noqa: E402
-from journal_trade_tg import SIDE_UA, STATUS_UA, _h, fmt, rule3_line, rule3_status, rule4_why, usd  # noqa: E402
+from journal_trade_tg import SIDE_UA, STATUS_UA, _h, expired_line, fmt, rule3_line, rule3_status, rule4_why, usd  # noqa: E402
 
 from tradedesk.analytics import rules_check as rc  # noqa: E402
 from tradedesk.analytics.check_command import CHECK_ID, MAX_THESIS, as_journal_row, parse_check_command  # noqa: E402
@@ -354,7 +354,7 @@ def evaluate(
     others = None if journal is None else rw.real_trades(journal)
     rows = [row] if others is None else [*others, row]
     c = next(x for x in rc.trade_checks(rows, now_ts=now) if x["id"] == CHECK_ID)
-    risk = None if others is None else rc.open_risk(rows)
+    risk = None if others is None else rc.open_risk(rows, now_ts=now)
     stops = None if others is None else rc.day_stops(rows)
     st = dict(c["rules"])
     st[3] = rule3_status(c, others is not None)
@@ -383,16 +383,19 @@ def verdict_text(st: dict[int, str]) -> str:
 
 
 def build_reply(check: dict[str, Any], now: float, journal: list[dict[str, Any]] | None, market: dict[str, Any] | None = None) -> str:
-    """Telegram HTML, at most 9 lines: verdict, the trade, rules 1, 2, 3 (its alt-notional half; only for an alt),
-    4, 5, 8, one disclaimer. Pure (time passed in)."""
+    """Telegram HTML, at most 10 lines: verdict, the trade, rules 1, 2, the expired options still open in the journal
+    (only when there are any), 3 (its alt-notional half; only for an alt), 4, 5, 8, one disclaimer. Pure (time
+    passed in)."""
     ev = evaluate(check, now, journal, market)
     st, c = ev["statuses"], ev["check"]
     verdict = verdict_text(st)
+    exp = expired_line(ev["risk"])
     lines = [
         f"<b>Перевірка перед угодою: {_h(verdict)}</b>",
         _what_line(check, now),
         _rule1(check, st[1]),
         _rule2(c, ev["risk"], st[2]),
+        *([exp] if exp is not None else []),
         *([rule3_line(c, check["symbol"], st[3], journal is not None)] if st[3] != rc.NA else []),
         _rule4(ev["stops"], st[4], now, c["pause"]),
         _rule5(check, st[5]),

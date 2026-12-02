@@ -665,7 +665,7 @@ def test_open_risk_sums_rule_1_risk_of_the_open_trades():
     opt = _t(2, "BTC-17OCT25-110000-C", "long", D, None, None, '["option"]', size=0.1, entry=800.0, status="open")  # $80
     done = _t(3, "SOLUSDT", "long", D, D + H, -50.0, "[]", size=10.0, entry=200.0, stop=180.0)  # closed: not open risk
     r = rc.open_risk([btc, opt, done])
-    assert r == {"status": rc.OK, "total": pytest.approx(180.0), "limit": 300.0, "n_open": 2, "n_unknown": 0}
+    assert r == {"status": rc.OK, "total": pytest.approx(180.0), "limit": 300.0, "n_open": 2, "n_unknown": 0, "expired": []}
     # an open import without a stop: its risk cannot be told, so the total is a floor
     imp = _t(4, "SOLUSDT", "long", D, None, None, BYBIT, status="open")
     r = rc.open_risk([btc, opt, done, imp])
@@ -674,12 +674,42 @@ def test_open_risk_sums_rule_1_risk_of_the_open_trades():
     big = _t(5, "ETHUSDT", "short", D, None, None, "[]", size=1.0, entry=4000.0, stop=4150.0, status="open")  # $150
     assert rc.open_risk([btc, opt, imp, big])["status"] == rc.VIOLATED
     edge = _t(6, "ETHUSDT", "short", D, None, None, "[]", size=1.0, entry=4000.0, stop=4120.0, status="open")  # $120
-    assert rc.open_risk([btc, opt, edge]) == {"status": rc.OK, "total": pytest.approx(300.0), "limit": 300.0, "n_open": 3, "n_unknown": 0}
+    assert rc.open_risk([btc, opt, edge]) == {
+        "status": rc.OK,
+        "total": pytest.approx(300.0),
+        "limit": 300.0,
+        "n_open": 3,
+        "n_unknown": 0,
+        "expired": [],
+    }
     assert rc.open_risk([done])["status"] == rc.NA and rc.open_risk([btc], deposit_usd=2_000.0)["status"] == rc.VIOLATED
     # a stop at or past the entry is no measure of the risk: unknown, not $0 or the distance into profit
     for stop in (84000.0, 86000.0):
         r = rc.open_risk([btc, {**btc, "id": 7, "stop": stop}])
         assert (r["status"], r["total"], r["n_unknown"]) == (rc.UNKNOWN, pytest.approx(100.0), 1)
+
+
+def test_open_risk_leaves_out_options_past_their_expiry():
+    # 28.11.2026: options still 'open' in the journal after delivery carried ~$948 into rule 2 (BACKLOG, rule 2)
+    now = datetime(2026, 11, 28, 12, tzinfo=UTC).timestamp()
+    btc = _t(1, "BTCUSDT", "long", D, None, None, "[]", size=0.05, entry=84000.0, stop=82000.0, status="open")  # $100
+    old = _t(422, "BTC-30OCT26-110000-C", "long", D, None, None, BYBIT_OPT, size=0.1, entry=2500.0, status="open")  # $250
+    old_sold = _t(419, "ETH-13NOV26-4000-P-USDT", "short", D, None, None, BYBIT_OPT, size=1.0, entry=90.0, status="open")
+    live = _t(5, "BTC-26DEC26-120000-C", "long", D, None, None, BYBIT_OPT, size=0.1, entry=800.0, status="open")  # $80
+    nodate = _t(6, "BTC-CALL-WEEKLY", "long", D, None, None, '["option"]', size=0.1, entry=500.0, status="open")  # $50
+    r = rc.open_risk([btc, old, old_sold, live, nodate], now_ts=now)
+    assert (r["status"], r["total"], r["n_open"], r["n_unknown"]) == (rc.OK, pytest.approx(230.0), 3, 0)
+    assert r["expired"] == [{"id": 422, "symbol": "BTC-30OCT26-110000-C"}, {"id": 419, "symbol": "ETH-13NOV26-4000-P-USDT"}]
+    # $430 with the stale premium, $180 without it: the expiry decides rule 2
+    assert rc.open_risk([btc, old, live])["status"] == rc.VIOLATED and rc.open_risk([btc, old, live], now_ts=now)["status"] == rc.OK
+    # now_ts unset: nothing counts as expired, the stale premium is in the sum and the sold one is unknown
+    r = rc.open_risk([btc, old, old_sold, live, nodate])
+    assert (r["status"], r["total"], r["n_open"], r["n_unknown"], r["expired"]) == (rc.VIOLATED, pytest.approx(480.0), 5, 1, [])
+    # delivery is 08:00 UTC: at that second the option is still open, a second later it is expired
+    exp = rc.option_expiry_ts("BTC-30OCT26-110000-C")
+    assert rc.open_risk([old], now_ts=exp)["n_open"] == 1 and rc.open_risk([old], now_ts=exp + 1)["expired"][0]["id"] == 422
+    only = rc.open_risk([old], now_ts=now)
+    assert (only["status"], only["n_open"], only["total"]) == (rc.NA, 0, 0)
 
 
 def test_weekly_violations_newest_first_with_counts():

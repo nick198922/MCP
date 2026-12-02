@@ -21,8 +21,9 @@ MAX_SHOWN_NAMES = 10
 MAX_NAME_CHARS = 40
 
 # Tools whose arguments become a row in the local store. Every tool carries readOnlyHint=True (the writes stay in the
-# local SQLite, no external effect), so the annotation cannot tell these apart. Same set as WRITE_TOOLS of
-# scripts/mcp_call.py; tests/test_unknown_args.py keeps both in step with the registered tools.
+# local SQLite, no external effect), so the annotation cannot tell these apart. scripts/mcp_call.py refuses the same set
+# (WRITE_TOOLS = STORE_WRITE_TOOLS); tests/test_unknown_args.py fails when a tool of a store-writing module is in neither
+# this set nor its reviewed list of tools whose stored rows do not come from their arguments.
 STORE_WRITE_TOOLS = frozenset(
     {
         "journal_add",
@@ -53,12 +54,13 @@ def unknown_keys(arguments: Mapping[Any, Any], params: Iterable[str]) -> list[An
 
 def shown_name(key: Any) -> str:
     """`key` safe to echo: control / format / separator characters (newlines, bidi overrides, NUL) removed, cut to
-    MAX_NAME_CHARS, quoted. A non-string key (a direct in-process call) is shown by its type only."""
+    MAX_NAME_CHARS, quoted; a quote or backslash inside is escaped, so a name like ``x', 'base`` cannot pass for two
+    names. A non-string key (a direct in-process call) is shown by its type only."""
     if not isinstance(key, str):
         return f"<{type(key).__name__} key>"
     clean = "".join(c for c in key[: MAX_NAME_CHARS * 4] if not unicodedata.category(c).startswith(("C", "Z")) or c == " ")
     cut = clean[:MAX_NAME_CHARS] + ("…" if len(clean) > MAX_NAME_CHARS else "")
-    return f"'{cut}'"
+    return "'" + cut.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 def shown_names(keys: list[Any]) -> str:

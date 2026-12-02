@@ -235,6 +235,26 @@ def test_smoke_prints_counts_but_no_outcome_metric(tmp_path, migrated_db, offlin
     assert not list(tmp_path.glob("*.txt"))  # the smoke writes no report
 
 
+def test_resolved_cohort_stops_at_the_first_pending_signal():
+    closed = [{"signal_ts": t, "r_demo": r} for t, r in ((1, 2.0), (5, -1.0), (9, -1.0))]
+    coh, first = mod.resolved_cohort(closed, [{"signal_ts": 7}, {"signal_ts": 12}])
+    assert first == 7 and [r["signal_ts"] for r in coh] == [1, 5]
+    coh, first = mod.resolved_cohort(closed, [])
+    assert first is None and coh == closed
+    # a trade closing later (a pending one resolving) never changes the cohort before its own signal
+    coh2, _ = mod.resolved_cohort([*closed, {"signal_ts": 7, "r_demo": 3.0}], [{"signal_ts": 12}])
+    assert [r["signal_ts"] for r in coh2 if r["signal_ts"] < 7] == [1, 5]
+
+
+def test_run_and_smoke_print_the_resolved_cohort(tmp_path, migrated_db, offline, capsys):
+    db = _store(migrated_db, orphaned=2)  # orphaned O0 signals at T0 + 8h: only L0 (T0, +2R) and U0 (T0 + 4h, -1R) precede it
+    assert mod.smoke(str(db), CUTOFF, tmp_path, "bybit", now_ms=NOW) == 0
+    assert "resolved cohort (closed, signal before the first open / orphaned one): 2;" in capsys.readouterr().out
+    lines = _run(tmp_path, db)
+    coh, _ = _line(lines, "- розв'язана когорта (сигнал < 2026-10-26 16:00")
+    assert "n  2," in coh and f"середнє {statistics.fmean([2.0, -1.0]):+.3f}" in coh
+
+
 SEEN = T0 + 6 * DAY  # tagged trades i 0..4 closed before it (i + 1 days after T0 + 4h10m), i 5..11 after; untagged all before
 
 

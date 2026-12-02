@@ -258,6 +258,18 @@ def replay_rows(rows: list[dict[str, Any]], venue: str, cache: Path, now_ms: int
     return asyncio.run(go()), b
 
 
+def resolved_cohort(closed: list[dict[str, Any]], pending: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int | None]:
+    """Closed trades whose signal came before the first still-unresolved one (open or orphaned at the cutoff).
+
+    Every filled trade signalled before that bar is closed, so this cohort carries no "fast exits close first" selection
+    of the closed-only sample (the 28.11 S39 placebo report: +0.19R on 31 closed). Returns (cohort, first pending signal
+    ms or None when nothing is pending: then the cohort is every closed trade)."""
+    first = min((int(r["signal_ts"]) for r in pending if r.get("signal_ts") is not None), default=None)
+    if first is None:
+        return list(closed), None
+    return [r for r in closed if int(r["signal_ts"]) < first], first
+
+
 def per_bar(rows: list[dict[str, Any]]) -> Counter[int]:
     """{entries on one 4h signal bar: number of bars} over filled trades (closed, open, orphaned)."""
     return Counter(Counter(int(r["signal_ts"]) for r in rows).values())
@@ -309,6 +321,9 @@ def smoke(db: str, cutoff_ms: int, cache: Path, venue: str, now_ms: int | None =
     ]
     print(f"max |pnl/risk - r_multiple| {max(unit, default=float('nan')):.2e} (units check)")
     print(f"orphaned without an open time: {sum(r.get('opened_ts') is None for r in g['orphaned'])}")
+    coh, first = resolved_cohort(closed, classify(g["open"] + g["orphaned"], cutoff_ms))
+    first_txt = "none pending" if first is None else f"first pending signal {datetime.fromtimestamp(first / 1000, UTC):%Y-%m-%d %H:%M}"
+    print(f"resolved cohort (closed, signal before the first open / orphaned one): {len(coh)}; {first_txt}")
     t0 = time.monotonic()
     reps, b = replay_rows(closed, venue, cache, now)
     avail = Counter("candles and 1h path" if x.verdict not in ("no_data", "unsupported", "pending") else x.verdict for x in reps)
@@ -442,6 +457,12 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
         if {r["passport"] for r in oo} == {SETUP} and s2.get("n"):
             tail = band_tail(s2) or f"; n < {BAND_N}: смуга паспорта не застосовна"
         p(f"- orphaned {name}: {len(oo)}; сценарій «закрито за стопом, −1R» (описово): {fmt(s2)}{tail}")
+    # closed-only samples lean to fast exits while trades are open at the cutoff: the fully resolved cohort, descriptive
+    coh, first = resolved_cohort([r for r in rows if r["passport"] == SETUP], [r for r in opened + orph if r["passport"] == SETUP])
+    since = (
+        "відкритих / orphaned на cutoff немає" if first is None else f"сигнал < {datetime.fromtimestamp(first / 1000, UTC):%Y-%m-%d %H:%M}"
+    )
+    p(f"- розв'язана когорта ({since}; описово, без вердикту) {fmt(stat(coh, 'r_demo'))}")
     p("")
     s38 = [r for r in rows if r["passport"] == SETUP]  # the name stays from the S38-only version: trades with this passport
     p(f"## Оборот монети в день входу (денна свічка Bybit, UTC), угоди з паспортом {SETUP}")

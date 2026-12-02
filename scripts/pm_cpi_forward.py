@@ -1236,8 +1236,8 @@ def write_stage(
     r: str | None = None,
 ) -> int:
     """Write the file of a stage once (registration п. 5, 7): 0 = written; 1 = nothing written (outside the window, a
-    file already there, the database unreadable; for the result also an input not final yet, item 491, or a run not
-    by the code of R: ``r`` empty or not ``code_sha``)."""
+    file already there, the database unreadable; for the result also an input not final yet, item 491, a run not
+    by the code of R: ``r`` empty or not ``code_sha``, or a T-3 record not of the journal of main, item 497)."""
     why = stage_why(stage, release, at)
     if stage not in (*WRITE_STAGES, RESULT) or why is not None:
         start, end = stage_window(stage, release) if stage in STAGE_DAYS else (None, None)
@@ -1252,6 +1252,11 @@ def write_stage(
         if not r or code_sha != r:
             say(f"not written: {RESULT} {release} runs only by the code of R (code_sha {code_sha or '-'}, R {r or '-'}); "
                 "start it with `--stage result`, which extracts the tree of R (registration п. 7, result)")  # fmt: skip
+            return 1
+        # registration п. 7, result (N1 (b)); here, by the code of R that reads the record, not by HEAD (item 497, T4)
+        t3why = t3_journal_why(repo, DEFAULT_REF, release, root, docs)
+        if t3why is not None:
+            say(t3_refusal(t3why, release, DEFAULT_REF))
             return 1
         res = result_record(release, at, db=db, root=root, docs=docs, rt_factory=rt_factory,
                             fred_factory=fred_factory or (lambda: default_fred(2)))  # fmt: skip
@@ -1425,6 +1430,21 @@ def t3_journal_why(repo: Path, ref: str, release: str, root: Path, docs: Path) -
     return f"{have}, the journal of {ref} {'has ' + jsha if jsha else 'has no T-3 line'}"
 
 
+def t3_refusal(t3why: str, release: str, ref: str) -> str:
+    return (f"not written: the T-3 record the result would read is not the journal's ({t3why}); take the copy of "
+            f"{DOCS_DIR}/{release}/T-3.json from {ref} and run again (registration п. 7, result)")  # fmt: skip
+
+
+def checks_t3_in_stage(repo: Path, sha: str) -> bool:
+    """Whether ``write_stage`` of the scanner at ``sha`` calls :func:`t3_journal_why` itself (item 497, T4), read with
+    ``ast``: an R older than that leaves the check to ``launch``, as before, so no release loses it."""
+    src = git(repo, "show", f"{sha}:scripts/pm_cpi_forward.py").stdout
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "write_stage":
+            return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "t3_journal_why" for n in ast.walk(node))
+    return False
+
+
 def launch(
     stage: str,
     release: str,
@@ -1444,7 +1464,8 @@ def launch(
     CODE_PATHS and run that tree's scanner in a subprocess with ``now`` as D. The result reads only ``default_db``
     (the collector's database; tests supply their own) and only a T-3 record that agrees with the journal of main
     (:func:`t3_journal_why`; review C of item 491, N1 (b)): a written file with other inputs would not count, and it is
-    written once. T-7 / T-3 / T-1 are refused before 22:00 UTC of their day (``LAUNCH_HOUR_UTC``, item 495), nothing
+    written once. The T-3 check runs in ``write_stage`` of R, the code that reads the record (item 497, T4); here only
+    for an R whose ``write_stage`` does not have it (:func:`checks_t3_in_stage`). T-7 / T-3 / T-1 are refused before 22:00 UTC of their day (``LAUNCH_HOUR_UTC``, item 495), nothing
     written; the window of a valid record (:func:`stage_why`) is not changed by this."""
     why = stage_why(stage, release, now)
     if stage in WRITE_STAGES and why in (None, "early"):  # a known stage and an aware time: stage_why said so
@@ -1495,6 +1516,7 @@ def launch(
             return 1
         try:
             has = has_result_stage(repo, sha)
+            own = has and checks_t3_in_stage(repo, sha)
         except (subprocess.CalledProcessError, ValueError, SyntaxError) as e:
             say(f"not written: the scanner of R {sha[:12]} cannot be read ({type(e).__name__})")
             return 1
@@ -1503,10 +1525,9 @@ def launch(
                 "stage: item 491 reached main after it. Nothing is run, not HEAD either: the code of the result must be "
                 "older than the outcome (registration п. 7, result)")  # fmt: skip
             return 1
-        t3why = t3_journal_why(repo, ref, release, root, docs)
+        t3why = None if own else t3_journal_why(repo, ref, release, root, docs)  # R older than item 497: checked here
         if t3why is not None:
-            say(f"not written: the T-3 record the result would read is not the journal's ({t3why}); take the copy of "
-                f"{DOCS_DIR}/{release}/T-3.json from {ref} and run again (registration п. 7, result)")  # fmt: skip
+            say(t3_refusal(t3why, release, ref))
             return 1
         m0 = None
     else:

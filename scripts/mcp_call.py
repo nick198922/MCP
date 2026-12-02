@@ -35,24 +35,12 @@ from typing import Any
 from mcp import Client
 
 from tradedesk.server import build_server
-from tradedesk.unknown_args import schema_params, shown_names, unknown_keys, valid_text
+from tradedesk.unknown_args import STORE_WRITE_TOOLS, schema_params, shown_names, unknown_keys, valid_text
 
 URL = os.environ.get("TRADEDESK_MCP_URL", "http://127.0.0.1:8000/mcp")
 # Tools that write to the local store (no orders anywhere): never through this script (owner 14.11, Q-20261114-1 «Г1»).
-WRITE_TOOLS = frozenset(
-    {
-        "journal_add",
-        "journal_close",
-        "positions_add",
-        "positions_close",
-        "rules_add",
-        "rules_disable",
-        "plan_add",
-        "plan_link",
-        "events_add",
-        "assistant_paper_open",
-    }
-)
+# The server's own list, so the two cannot drift apart.
+WRITE_TOOLS = STORE_WRITE_TOOLS
 
 
 class _NoAnswer(Exception):

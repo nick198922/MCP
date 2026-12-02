@@ -339,6 +339,28 @@ async def test_snapshot_provider_failure_lands_in_missing(state, tmp_path):
     assert ok >= 1
 
 
+async def test_snapshot_calls_go_through_desk_server(state, tmp_path, monkeypatch):
+    """The snapshot's in-process server is a DeskServer (item 505): an argument name a tool does not have warns in the
+    section instead of vanishing, and the section still answers."""
+    import tradedesk.collector.assistant_snapshot as mod
+
+    real = mod._call
+
+    async def typo(client, tool, args):
+        return await real(client, tool, {**args, "dayz": 3} if tool == "sentiment_fear_greed" else args)
+
+    monkeypatch.setattr(mod, "_call", typo)
+    rt = _rt(state, tmp_path)
+    try:
+        await collect_assistant_snapshot(rt)
+    finally:
+        await rt.aclose()
+    snap = json.loads((tmp_path / "out" / "snapshot.json").read_text())
+    fng, tickers = snap["sections"]["fng"], snap["sections"]["tickers"]
+    assert fng["ok"] and fng["warnings"][0].startswith("unknown argument name(s) ignored: 'dayz'")
+    assert tickers["ok"] and not any("unknown argument" in w for w in tickers["warnings"])
+
+
 async def test_snapshot_stablecoins_failure_lands_in_missing(state, tmp_path):
     tr = _with_daily_binance(state)
     tr["defillama:stablecoins"] = httpx.MockTransport(lambda req: httpx.Response(503, text="down"))

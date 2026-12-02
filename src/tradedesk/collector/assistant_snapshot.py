@@ -1,7 +1,7 @@
 """Assistant snapshot job: one JSON file with everything the dashboard's brief and options tabs show.
 
 Docs: docs/ideas/IDEA-20261018-assistant.md. The job calls our own read-only MCP tools in-process (a throw-away
-MCPServer sharing the Runtime, so rate limits, cache and health are the same as for any other call) and stores each
+DeskServer sharing the Runtime, so rate limits, cache and health are the same as for any other call) and stores each
 tool's envelope as one section. A failing section lands in that section's ``missing`` and in the top-level ``missing``
 list; it never fails the job. Strings from external APIs are kept as plain text (escaping is done at render time).
 
@@ -339,11 +339,11 @@ def build_my_options(db_path: str, now: datetime) -> dict[str, Any]:
 async def build_snapshot(rt: "Runtime") -> dict[str, Any]:
     """Collect all sections. Pure orchestration over tool calls; the file is written by the caller."""
     from mcp import Client  # noqa: PLC0415
-    from mcp.server.mcpserver import MCPServer  # noqa: PLC0415
 
+    from ..server import DeskServer  # noqa: PLC0415
     from ..tools import register_all  # noqa: PLC0415
 
-    server = MCPServer("tradedesk-assistant-snapshot")
+    server = DeskServer("tradedesk-assistant-snapshot")  # an unknown argument name warns instead of vanishing
     register_all(server, rt)
     now = rt.now()
     async with Client(server) as c:

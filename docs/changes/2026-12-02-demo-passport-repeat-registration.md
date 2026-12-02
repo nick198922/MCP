@@ -1,0 +1,4 @@
+- Реєстрація і прогін повторної звірки демо з паспортом для S38 v5 (n 71), S39 v5 (n 43), S14 v3 (n 46): картка `IDEA-20261030-demo-setups-depth`, пункт 6.
+- Звіт `docs/verification/2026-12-02-s38-s39-s14-demo-vs-passport-repeat.md`: S38 ✓, S39 ≈ (переваги нема), S14 ✓; змін виконання не пропонується.
+- `scripts/verify_s38_demo_vs_passport.py`: рядок «розв'язана когорта» (`resolved_cohort`) + тести.
+- `Q-20261122-2` / `-3`: рядки «Оновлення 02.12». Рев'ю критика: `docs/reviews/2026-12-02-demo-passport-repeat.md`.

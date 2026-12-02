@@ -151,6 +151,20 @@ def test_new_rows_split_at_the_seen_cutoff():
     assert mod.parse_utc("2026-11-12T06:00") == seen_ms
 
 
+def test_new_rows_split_gold_tokens():
+    """The 02.12 rows: new trades without PAXG / XAUT and on them only (plain means; a row without a symbol is not gold)."""
+    seen_ms = _ms(2026, 11, 12, 6)
+    new = [
+        {**_v9(14, 3.0), "symbol": "PAXG/USDT:USDT"},
+        {**_v9(15, -1.0), "symbol": "BTC/USDT:USDT"},
+        {**_v9(16, 0.5), "symbol": "XAUTUSDT"},
+        _v9(17, -0.5),
+    ]
+    lines = mod.new_rows([_v9(1, 1.0), *new], seen_ms)
+    assert "n  2, днів  2, середнє -0.750" in next(x for x in lines if "нові без PAXG / XAUT" in x)  # (−1 − 0.5) / 2
+    assert "n  2, днів  2, середнє +1.750" in next(x for x in lines if "нові лише PAXG / XAUT" in x)  # (3 + 0.5) / 2
+
+
 def _row(i: int, closed: int, r: float, version: str | None = "v9") -> dict:
     """A raw closed S12 demo row whose P&L equals its price P&L (not flagged by the P&L check)."""
     return {

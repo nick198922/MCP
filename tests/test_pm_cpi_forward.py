@@ -21,6 +21,7 @@ import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import httpx
 import pytest
@@ -588,10 +589,12 @@ def fred(csv=CSV_NOV, down=False, calls=None):
 
 def write_res(at, tmp_path, db, rt_factory, fred_factory, code_sha="HEAD", r="HEAD"):
     """The result stage in this process (``r`` = ``code_sha``: as `launch` runs it, the tree of R; the selection of R
-    itself is tested with the git world below)."""
-    return f.write_stage("result", R, at, db=db, root=tmp_path / "state", docs=tmp_path / "docs", repo=REPO_ROOT,
-                         code_sha=code_sha, m0=None, tree=REPO_ROOT, rt_factory=rt_factory, fred_factory=fred_factory,
-                         r=r)  # fmt: skip
+    itself is tested with the git world below). The T-3 check against the journal of main (item 497: in write_stage)
+    agrees here: the synthetic T-3 file is on no journal of this repository; the check is tested with the git world."""
+    with mock.patch.object(f, "t3_journal_why", lambda *a: None):
+        return f.write_stage("result", R, at, db=db, root=tmp_path / "state", docs=tmp_path / "docs", repo=REPO_ROOT,
+                             code_sha=code_sha, m0=None, tree=REPO_ROOT, rt_factory=rt_factory, fred_factory=fred_factory,
+                             r=r)  # fmt: skip
 
 
 def test_result_waits_until_every_input_is_final_then_writes_once(tmp_path, capsys):
@@ -841,7 +844,10 @@ def test_code_paths_are_every_module_the_scanner_imports(tmp_path):
     assert found["T-1"] <= set(f.CODE_PATHS) and foreign == []
     assert list(f.CODE_PATHS) == sorted(f.CODE_PATHS, key=_order)
     # item 491: the result stage (FRED and Gamma unreachable, so it writes nothing) imports nothing outside CODE_PATHS
+    # item 497: the T-3 check against the journal (write_stage) runs for real, its verdict ignored (the synthetic T-3 file
+    # is on no journal), so the whole stage after it runs too
     snippet = ("import json, pathlib, sys; t = sys.argv[1]; sys.path[:0] = [t + '/src', t + '/scripts']; import pm_cpi_forward as m; "
+               "real = m.t3_journal_why; m.t3_journal_why = lambda *a: (real(*a), None)[1]; "
                "rc = m.inner(sys.argv[2:]); print(json.dumps([rc, m.loaded_modules(pathlib.Path(t))]))")  # fmt: skip
     args = ["--stage", "result", "--release", R, "--at", "2026-12-10T15:30:00+00:00", "--code-sha", "HEAD", "--r", "HEAD",
             "--tree", str(REPO_ROOT), "--repo", str(REPO_ROOT), "--db", str(db), "--root", str(tmp_path / "state"),
@@ -1815,16 +1821,28 @@ def test_result_refuses_a_stale_fetch_another_ref_and_an_r_without_the_stage(wor
 def test_result_refuses_another_db_and_a_t3_record_not_of_the_journal(world, tmp_path, capsys, monkeypatch):
     # review C of item 491, N1 (b): a result.json read from another database or another T-3 record would hold its one
     # canonical place for good and not count (registration п. 7, result: only with db = the collector's and
-    # t3_file.sha256 = the sha256 on the journal line T−3), so such a run is refused before any tree runs
+    # t3_file.sha256 = the sha256 on the journal line T−3), so such a run is refused before anything is fetched or
+    # written. Item 497 (T4): the T-3 check runs in write_stage of R, the code that reads the record, not in `launch`
+    # (HEAD); `run` here is the tree's write_stage in this process, with the record of the result stubbed
     root, docs = tmp_path / "s", tmp_path / "d"
     kw = {"repo": world.repo, "ref": "origin/main", "db": world.db, "root": root, "docs": docs, "tmp": tmp_path}
     ran: list = []
+    reached: list = []
 
     def run(tree, args, repo, env=None):
-        ran.append(args)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        a = dict(zip(args[::2], args[1::2], strict=True))
+        ran.append(a)
+        rc = f.write_stage("result", a["--release"], datetime.fromisoformat(a["--at"]), db=Path(a["--db"]), root=Path(a["--root"]),
+                           docs=Path(a["--docs"]), repo=Path(a["--repo"]), code_sha=a["--code-sha"], m0=None,
+                           tree=Path(a["--tree"]), rt_factory=None, fred_factory=None, r=a["--r"])  # fmt: skip
+        return SimpleNamespace(returncode=rc, stdout="", stderr="")
+
+    def record(release, at, **k):  # past the T-3 check: nothing fetched, nothing written
+        reached.append(release)
+        return {"pending": ["stub"], "missing": [], "cutoff": "-"}
 
     monkeypatch.setattr(f, "run_tree", run)
+    monkeypatch.setattr(f, "result_record", record)
     capsys.readouterr()
     assert f.launch("result", R, AT_RESULT, **kw) == 1  # default_db: the collector's database
     assert f"reads the collector's database {f.DEFAULT_DB} only (registration п. 7, result), not {world.db}" in capsys.readouterr().out
@@ -1834,10 +1852,14 @@ def test_result_refuses_another_db_and_a_t3_record_not_of_the_journal(world, tmp
     t3_docs, t3_local = docs / R / "T-3.json", root / R / "T-3.json"
     t3_docs.parent.mkdir(parents=True)
     t3_local.parent.mkdir(parents=True)
+    refused = "not written: the T-3 record the result would read is not the journal's ("
     # the journal of main (the world's card) has no T-3 line: a T-3 file does not count
     t3_docs.write_bytes(world.raw)
     assert f.launch("result", R, AT_RESULT, **kw) == 1
-    assert f"(docs T-3.json has sha256 {good}, the journal of origin/main has no T-3 line)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"{refused}docs T-3.json has sha256 {good}, the journal of origin/main has no T-3 line)" in out
+    assert out.index(f"code of {world.after} (R) extracted") < out.index(refused)  # said by the tree of R
+    assert len(ran) == 1 and reached == [] and not (root / R / "result.json").exists()
     line = f"{R} T−3 · D {AT_T3.isoformat()} · джерело рядок 2026-12-07 · без сигналу · sha256 {good}\n"
     try:
         _main_with(world, "two", "2026-12-08T10:00:00Z", lambda repo: (repo / f.CARD).write_text(CARD_TEXT.format(lines=line * 2)))
@@ -1852,20 +1874,53 @@ def test_result_refuses_another_db_and_a_t3_record_not_of_the_journal(world, tmp
         assert f.launch("result", R, AT_RESULT, **kw) == 1
         out = capsys.readouterr().out
         assert f"(docs T-3.json has sha256 {hashlib.sha256(edited).hexdigest()}, the journal of origin/main has {good})" in out
-        assert ran == []
+        assert reached == []
         # the clone's copy does not read: the local file is read (load_stage), and it is the journal's
         t3_docs.write_bytes(b"not json")
-        assert f.launch("result", R, AT_RESULT, **kw) == 0 and ran[-1][ran[-1].index("--r") + 1] == r
+        assert f.launch("result", R, AT_RESULT, **kw) == 1 and ran[-1]["--r"] == r
+        out = capsys.readouterr().out
+        assert refused not in out and "not final: stub" in out and reached == [R]
         # the clone's copy is the journal's: a local file that is not read does not count (it is listed under `also`)
         t3_docs.write_bytes(world.raw)
         t3_local.write_bytes(b"x")
-        assert f.launch("result", R, AT_RESULT, **kw) == 0 and len(ran) == 2
+        assert f.launch("result", R, AT_RESULT, **kw) == 1 and reached == [R, R]
+        assert refused not in capsys.readouterr().out
         # no T-3 file while the journal has the line
         t3_docs.unlink()
         t3_local.unlink()
         assert f.launch("result", R, AT_RESULT, **kw) == 1
         assert f"(no T-3.json in the clone or the state directory, the journal of origin/main has {good})" in capsys.readouterr().out
-        assert len(ran) == 2
+        assert reached == [R, R] and not (root / R / "result.json").exists()
+    finally:
+        _restore(world)
+
+
+def test_result_t3_check_stays_in_launch_for_an_r_older_than_item_497(world, tmp_path, capsys, monkeypatch):
+    # item 497 (T4): an R whose write_stage does not check the T-3 record (merged before item 497) keeps the check in
+    # `launch`, as before, refused before any tree runs; no release loses it
+    root, docs = tmp_path / "s", tmp_path / "d"
+    kw = {"repo": world.repo, "ref": "origin/main", "db": world.db, "root": root, "docs": docs, "tmp": tmp_path, "default_db": world.db}
+    monkeypatch.setattr(f, "run_tree", lambda *a, **k: pytest.fail("no tree may run"))
+    (docs / R).mkdir(parents=True)
+    (docs / R / "T-3.json").write_bytes(world.raw)
+    call = "t3why = t3_journal_why(repo, DEFAULT_REF, release, root, docs)"
+
+    def old(repo):
+        p = repo / "scripts/pm_cpi_forward.py"
+        text = p.read_text()
+        assert text.count(call) == 1
+        p.write_text(text.replace(call, "t3why = None"))
+
+    assert f.checks_t3_in_stage(world.repo, world.after) is True
+    try:
+        r = _main_with(world, "pre497", "2026-12-08T10:00:00Z", old)
+        assert f.checks_t3_in_stage(world.repo, r) is False and f.has_result_stage(world.repo, r) is True
+        capsys.readouterr()
+        assert f.launch("result", R, AT_RESULT, **kw) == 1
+        out = capsys.readouterr().out
+        good = hashlib.sha256(world.raw).hexdigest()
+        assert f"is not the journal's (docs T-3.json has sha256 {good}, the journal of origin/main has no T-3 line)" in out
+        assert ") extracted to" not in out and not list(tmp_path.glob("pm_cpi_code_*")) and not (root / R).exists()
     finally:
         _restore(world)
 

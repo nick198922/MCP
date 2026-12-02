@@ -10,8 +10,11 @@ Two registered splits (Holm over 2 for the pooled verdict): A = a 1m bar traded 
 limit side within 10 min; B = the price went at least 0.1R past the close (added after stage 0, before any R:
 A leaves only 4-8 % of trades 'not touched'; for power, not to mimic the demo).
 Metric (revision 2026-12-02, after the critic's review, before any R): R_rem = passport R − the trade's mark at
-t + 10 min (``cs.remaining_r``); the raw R from the close is printed as descriptive only (under a martingale its
-difference is the groups' own 10-minute mark, not zero). Verdict branches: ``cs.verdict`` / ``cs.overall``.
+t + 10 min (``cs.window_mark``: the passport's risk unit and target, revision 2 of 2026-12-02); the raw R from the
+close is printed as descriptive only (under a martingale its difference is the groups' own 10-minute mark, not zero).
+Verdict branches: ``cs.verdict`` / ``cs.overall``.
+
+    uv run python scripts/verify_chase_split.py --stage null                # synthetic H0 through the passport simulator
 
 Trades: the demo-list samples of the close-entry setups' passports — S3, S14, S16, S38, S39, S40 from
 ``setup_passport/<setup>/cands`` (``verify_setup_passport.py``: top-N by turnover with the setup's floor, the demo
@@ -60,6 +63,9 @@ KEEP_BEFORE, KEEP_AFTER = 1, 60  # minutes kept around each 4h boundary
 SD_ASSUMED = 1.3  # R, the registered SD for the MDE (2R-target trades; the full run reports the realised SD)
 EXTRA_FEE = 0.00055 - 0.0002  # taker minus maker entry fee, decimal of notional (execution/guard, orders)
 N_BOOT, N_PERM, SEED = 10_000, 2_000, 20261201
+# the synthetic null of Δ R_rem through the passport simulator (``--stage null``, 50 000 trades per stop, control
+# variate; before any passport R): +0.0004...+0.0018R, inside the critic's 0.01R band, so the verdict centre stays 0
+NULL_SHIFT = "A +0.0017R / B +0.0018R (stop 2 %), A +0.0004R / B +0.0009R (stop 4 %)"
 OUT: dict[str, Any] = {}
 
 
@@ -101,7 +107,11 @@ def sample(a: argparse.Namespace, setup: str) -> dict[str, np.ndarray]:
     top = vsp.in_prev_day_top(T, vsp.top_n_days(_qv(a), top_n))
     V = vsp.chain(T, period & guard & turn & top, cap) & np.isfinite(T["B"])
     keys = ("sym", "side", "tf", "t_in", "stop_pct", "rr", "B", "B15", "week")
-    return {k: np.asarray(T[k])[V] for k in keys}
+    out = {k: np.asarray(T[k])[V] for k in keys}
+    # the passport's cost (R) and exit kind, descriptive (critic's round 2, item 4); S12 rows have no cost column
+    out["cost"] = np.asarray(T["cost"], dtype=float)[V] if "cost" in T else np.full(int(V.sum()), math.nan)
+    out["xk"] = np.asarray(T["B_k"] if "B_k" in T else T["kind"])[V]
+    return out
 
 
 # ---------------------------------------------------------------- minute bars
@@ -181,10 +191,10 @@ def features(a: argparse.Namespace, setup: str, S: dict[str, np.ndarray]) -> dic
             stop = c * (1 - S["stop_pct"][i]) if side == "long" else c * (1 + S["stop_pct"][i])
             kind, px, _ = cs.demo_entry(side, c, stop, w10)
             prev = cs.window(m, t - cs.MINUTE_MS, 1)
-            sg = 1.0 if side == "long" else -1.0
-            tg = c + sg * float(S["rr"][i]) * abs(c - stop)  # the planned target (rr from the entry at c)
-            mk10, cl10 = cs.mark_r(side, c, stop, tg, w10)
-            mk30, cl30 = cs.mark_r(side, c, stop, tg, w30) if cs.complete(w30, t, 30) else (math.nan, None)
+            # the passport's target (inverted after-fee rr) and risk unit (revision 2 of 2026-12-02)
+            rr = float(S["rr"][i])
+            mk10, cl10 = cs.window_mark(side, c, stop, rr, w10)
+            mk30, cl30 = cs.window_mark(side, c, stop, rr, w30) if cs.complete(w30, t, 30) else (math.nan, None)
             res[i] = {
                 "status": "ok",
                 "c": c,
@@ -346,8 +356,15 @@ def stage_full(a: argparse.Namespace, setups: tuple[str, ...]) -> None:
             cols["yr"].append(datetime.fromtimestamp(int(S["t_in"][i]) / 1000, UTC).year)
             cols["kind"].append(str(F["kind"][i]))
             cols["spct"].append(float(S["stop_pct"][i]))
-            # chase at the 10-min close with the taker fee (entry-side approx.): R_rem - extra fee
-            cols["chase"].append(cs.chase_r(str(S["side"][i]), c, float(F["c10"][i]), stop, rb, EXTRA_FEE))
+            side = str(S["side"][i])
+            # the passport's cost in R (its column; S12: recovered from B and the exit kind), descriptive only
+            cst = float(S["cost"][i])
+            cost_rec = cs.passport_cost_r(side, c, stop, rb, str(S["xk"][i]))
+            cols["cost"].append(cst if math.isfinite(cst) else cost_rec)
+            cols["cost_chk"].append(abs(cst - cost_rec) if math.isfinite(cst) else math.nan)
+            # chase at the 10-min close with the taker fee (entry-side approx.), in the passport's risk unit
+            ru = cs.passport_ru(c, stop)
+            cols["chase"].append(cs.chase_r(side, c, float(F["c10"][i]), stop, rb, EXTRA_FEE, ru=ru))
     C = {k: np.array(v) for k, v in cols.items()}
     r, rem, g, g_b, st, cl = C["r"], C["rem"], C["g"], C["gb"], C["st"], C["cl"]
     sym, oos, yr, kind, stwk = C["sym"], C["oos"], C["yr"], C["kind"], C["stwk"]
@@ -356,8 +373,15 @@ def stage_full(a: argparse.Namespace, setups: tuple[str, ...]) -> None:
     )
     emit(
         "Primary Δ = E[R_rem | touched] − E[R_rem | not touched]; R_rem = passport R (rule B, net) − mark-to-market at "
-        "t+10 min (stop / target reached inside the window: the mark at that level); R per trade risk |c − stop|, not capital"
+        "t+10 min (stop / target reached inside the window: the mark at that level); R and the mark per the passport's "
+        "risk_unit (|c − stop| + taker fee on both prices), not capital"
     )
+    chk = C["cost_chk"][np.isfinite(C["cost_chk"])]
+    emit(
+        f"sanity: cost recovered from B and the exit kind vs the passports' cost column: n {chk.size}, "
+        f"max |diff| {np.max(chk) if chk.size else math.nan:.2e} R"
+    )
+    emit(f"synthetic null shift of Δ R_rem (passport simulator, --stage null; verdict centre stays 0): {NULL_SHIFT}")
 
     def ci(v: np.ndarray, m: np.ndarray) -> dict[str, float]:
         if not m.any():
@@ -388,6 +412,9 @@ def stage_full(a: argparse.Namespace, setups: tuple[str, ...]) -> None:
         for lab, mm in (("touched", gx), ("not touched", ~gx)):
             x = ci(C["mark"], mm)
             emit(f"  10-min mark-to-market {lab}: {x['m']:+.3f} [{x['lo']:+.3f}; {x['hi']:+.3f}]; mean stop % {np.mean(C['spct'][mm]):.4f}")
+        # the costs differ between the groups under H0 too (stop %, exit kind): critic's round 2, item 4
+        emit(f"  Δ cost (R, the passport's): {fmt_d(cs.diff_boot(C['cost'], gx, st, cl, n_boot=2000, seed=SEED))}")
+        emit(f"  Δ gross R_rem (R_rem + cost): {fmt_d(cs.diff_boot(rem + C['cost'], gx, st, cl, n_boot=2000, seed=SEED))}")
         pl = cs.placebo_p(rem, gx, st, perm_strata=stwk, n_perm=N_PERM, seed=SEED)
         emit(
             f"  placebo (labels permuted within setup × week): Δ mean {pl['mean']:+.3f} [{pl['lo']:+.3f}; {pl['hi']:+.3f}], p {pl['p']:.4f}"
@@ -514,9 +541,41 @@ def per_asset(nm: str, g: np.ndarray, r: np.ndarray, st: np.ndarray, cl: np.ndar
         emit("  the rest OOS " + fmt_d(cs.diff_boot(r[mr], g[mr], st[mr], cl[mr], n_boot=1000, seed=SEED)))
 
 
+def _null_d(v: np.ndarray, g: np.ndarray) -> str:
+    b = cs.diff_boot(v, g, np.zeros(v.size), np.arange(v.size), n_boot=1000, seed=SEED)
+    return f"{b['d']:+.4f} [{b['lo']:+.4f}; {b['hi']:+.4f}]"
+
+
+def stage_null(a: argparse.Namespace, _setups: tuple[str, ...]) -> None:
+    """The synthetic H0 through the passport simulator (``cs.null_sim``): no market data, no passport R. Δ of R_rem,
+    of the control-variate estimate R_rem − Y (same expectation, smaller variance), of the old code's R_rem, of the
+    cost and of the gross R_rem, for the two registered splits."""
+    emit(
+        f"synthetic H0: arithmetic random walk, daily vol 4.5 %, rr 2 gross, rule B, Fees(); trades alternate long / short; "
+        f"6 ticks a minute in the first hour, {a.null_ticks_hour} an hour after it"
+    )
+    emit(
+        "| stop | split | n touched/not | Δ R_rem | Δ (R_rem − Y) | Δ old code | Δ cost | Δ gross R_rem |\n|---|---|---|---|---|---|---|---|"
+    )
+    for stop in (0.02, 0.04):
+        t = time.time()
+        z = cs.null_sim(stop, a.null_n, seed=SEED, ticks_hour=a.null_ticks_hour)
+        for nm in ("gA", "gB"):
+            g = z[nm]
+            cells = [_null_d(v, g) for v in (z["rem"], z["rem"] - z["y"], z["rem_old"], z["cost"], z["rem"] + z["cost"])]
+            emit(f"| {stop:.0%} | {nm[1]} | {int(g.sum())}/{int((~g).sum())} | " + " | ".join(cells) + " |")
+        old = {nm: cs.stratified_diff(z["rem_old"] - z["rem"], z[nm], np.zeros(z["r"].size)) for nm in ("gA", "gB")}
+        emit(f"  paired shift of the old code (R_rem old − new), A {old['gA']:+.4f}R, B {old['gB']:+.4f}R")
+        emit(
+            f"  stop {stop:.0%}: n {z['r'].size}, mean R {np.mean(z['r']):+.4f}, closed in 10 min {int(z['closed'].sum())}, {time.time() - t:.0f}s; {rss()}"
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=("coverage", "full"), required=True)
+    ap.add_argument("--stage", choices=("coverage", "full", "null"), required=True)
+    ap.add_argument("--null-n", type=int, default=50_000, help="null stage: synthetic trades per stop")
+    ap.add_argument("--null-ticks-hour", type=int, default=60, help="null stage: ticks per hour after the first hour")
     ap.add_argument("--setups", default=",".join(SETUPS))
     ap.add_argument("--cache-dir", type=Path, default=CACHE / "chase_split")
     ap.add_argument("--passport-cache", type=Path, default=CACHE / "setup_passport")
@@ -529,11 +588,11 @@ def main() -> int:
     a = ap.parse_args()
     setups = tuple(s for s in a.setups.split(",") if s)
     a.cache_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{a.stage}{'_smoke' if a.limit else ''}"
+    tag = f"{a.stage}{'_smoke' if a.limit or (a.stage == 'null' and a.null_n < 50_000) else ''}"
     with (a.cache_dir / f"{tag}.txt").open("w") as f:
         OUT["f"] = f
         emit(f"# verify_chase_split --stage {a.stage} ({datetime.now(UTC):%Y-%m-%d %H:%M} UTC); setups {setups}")
-        (stage_coverage if a.stage == "coverage" else stage_full)(a, setups)
+        {"coverage": stage_coverage, "full": stage_full, "null": stage_null}[a.stage](a, setups)
     return 0
 
 

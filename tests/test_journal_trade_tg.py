@@ -229,6 +229,20 @@ def test_open_risk_over_three_percent_breaks_rule_2_for_a_major(journal_db):
     )
 
 
+def test_an_option_past_its_expiry_is_out_of_rule_2_and_named_for_closing(journal_db):
+    old = {"symbol": "BTC-17OCT26-110000-C", "opened": NOW - 200 * H, "size": 0.1, "entry": 2500.0, "tags": ["telegram", "option"]}
+    live = {"symbol": "BTC-30OCT26-110000-C", "opened": NOW - H, "size": 0.1, "entry": 800.0, "tags": ["telegram", "option"]}
+    seed(journal_db, old, live)
+    out = jt.handle("/trade BTC long 84000 size 0.05 stop 82000", journal_db, NOW)
+    # $100 + the live $80; the stale $250 premium would make it $430 and break the rule
+    assert (
+        "Правило 2 · відкритий ризик ≤ 3 %, ≤ 3 лонги в альтах: ✓ виконано — відкритий ризик $180 при межі $300 (відкритих угод 2)." in out
+    )
+    assert "\nПрострочені в журналі, закрийте: id 1 (опціони після експірації, у ризик правила 2 не входять).\n" in out
+    # nothing expired: no such line
+    assert "Прострочені" not in jt.build_reply(trade("/trade BTC long 84000 size 0.05 stop 82000"), 99, NOW, [])
+
+
 def test_rules_2_4_5_unknown_without_a_stop_or_the_journal(journal_db, monkeypatch):
     seed(journal_db, {"symbol": "SOLUSDT", "opened": NOW - H, "tags": ["bybit", "import", "linear"]})  # an import: no stop
     out = jt.handle("/trade ETH short 2400 size 0.1", journal_db, NOW)

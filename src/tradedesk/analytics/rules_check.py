@@ -406,6 +406,7 @@ def _normalize(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
             {
                 "i": i,
                 "id": t.get("id"),
+                "symbol": symbol,
                 "opened": opened,
                 "closed": closed,
                 "open_known": status == "open" or (closed is not None and closed > opened),
@@ -625,14 +626,29 @@ def _risk(x: Mapping[str, Any]) -> float | None:
 
 
 def open_risk(
-    rows: Iterable[Mapping[str, Any]], *, deposit_usd: float = DEPOSIT_USD, open_risk_pct: float = OPEN_RISK_PCT
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    deposit_usd: float = DEPOSIT_USD,
+    open_risk_pct: float = OPEN_RISK_PCT,
+    now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Rule 2, first half: the total risk of the trades open now (status 'open'; pass the owner's real trades) <=
     open_risk_pct % of the deposit. {status, total: USD over the open trades whose rule 1 risk is known, limit,
-    n_open, n_unknown: open trades without a stop on the loss side (or a sold option)}. ``violated`` once the known part alone is over
-    the limit, else ``unknown`` while any open risk is unknown, else ``ok``; ``na`` with nothing open. The risk is to
-    the recorded stop: a stop moved since, slippage or a gap are not seen."""
-    xs = [x for x in _normalize(rows) if x["closed"] is None]
+    n_open, n_unknown: open trades without a stop on the loss side (or a sold option), expired: [{id, symbol}]}.
+    ``violated`` once the known part alone is over the limit, else ``unknown`` while any open risk is unknown, else
+    ``ok``; ``na`` with nothing open. The risk is to the recorded stop: a stop moved since, slippage or a gap are not
+    seen. With ``now_ts`` (unix s) an option still 'open' in the journal whose delivery (option_expiry_ts, 08:00 UTC)
+    is before ``now_ts`` carries no risk any more: it is left out of total, n_open and n_unknown and listed in
+    ``expired`` (the journal row is stale and should be closed); without ``now_ts`` nothing is treated as expired and
+    ``expired`` is empty. An option whose delivery cannot be read stays in, as before."""
+    xs, expired = [], []
+    for x in _normalize(rows):
+        if x["closed"] is not None:
+            continue
+        if now_ts is not None and x["option"] and x["expiry"] is not None and x["expiry"] < now_ts:
+            expired.append({"id": x["id"], "symbol": x["symbol"]})
+        else:
+            xs.append(x)
     risks = [_risk(x) for x in xs]
     total = sum(v for v in risks if v is not None)
     limit = deposit_usd * open_risk_pct / 100.0
@@ -643,7 +659,7 @@ def open_risk(
         st = VIOLATED
     else:
         st = UNKNOWN if n_unknown else OK
-    return {"status": st, "total": total, "limit": limit, "n_open": len(xs), "n_unknown": n_unknown}
+    return {"status": st, "total": total, "limit": limit, "n_open": len(xs), "n_unknown": n_unknown, "expired": expired}
 
 
 def _alt_long_counts(xs: list[dict[str, Any]], now_ts: float, cap: int = MAX_ALT_LONGS) -> dict[int, tuple[int, bool]]:

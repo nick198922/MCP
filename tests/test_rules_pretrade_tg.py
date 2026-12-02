@@ -107,6 +107,19 @@ def test_rules_2_and_4_come_from_the_journal():
     assert statuses(rp.build_reply(check, NOW, paper))["2"] == "✓ виконано"
 
 
+def test_an_option_past_its_expiry_is_out_of_rule_2_and_named_for_closing():
+    opt = '["telegram", "option"]'
+    old = _row(422, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0)  # $250, delivered 17.10
+    live = _row(5, "BTC-30OCT26-110000-C", "long", NOW - H, tags=opt, size=0.1, entry=800.0)  # $80
+    check = rp.parse_check_command("/check BTC long 84000 stop 82000 target 90000 size 0.05", NOW)["check"]  # $100
+    out = rp.build_reply(check, NOW, [old, live])
+    assert statuses(out)["2"] == "✓ виконано" and "разом з цією $180 при межі $300 (відкритих у журналі 1)" in out
+    lines = out.split("\n")
+    i = next(n for n, x in enumerate(lines) if x.startswith("Правило 2"))
+    assert lines[i + 1] == "Прострочені в журналі, закрийте: id 422 (опціони після експірації, у ризик правила 2 не входять)."
+    assert "Прострочені" not in rp.build_reply(check, NOW, [live])
+
+
 def test_rule_4_48h_pause_after_a_big_loss_day():
     # Fri 23.10 (UTC) closed −$120 − $90 = −$210 <= −2 %: the pause runs 24.10 00:00 – 26.10 00:00 UTC, so a check on
     # Sunday 25.10 10:00 breaks rule 4 although today has no closed trade; the day stop of 23.10 is not today's

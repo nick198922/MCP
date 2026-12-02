@@ -136,6 +136,16 @@ def _rule2_line(check: dict[str, Any], risk: dict[str, Any] | None) -> str:
     return f"{head}: {STATUS_UA[status]} — {_h('; '.join(parts))}."
 
 
+def expired_line(risk: dict[str, Any] | None) -> str | None:
+    """One line naming the options still 'open' in the journal after their expiry (open_risk's ``expired``, left out
+    of rule 2's sum); None when there are none or the journal was not read."""
+    expired = (risk or {}).get("expired") or []
+    if not expired:
+        return None
+    ids = ", ".join(str(e["id"]) for e in expired)
+    return f"Прострочені в журналі, закрийте: id {_h(ids)} (опціони після експірації, у ризик правила 2 не входять)."
+
+
 def rule3_status(check: dict[str, Any], journal_read: bool) -> str:
     """Rule 3's alt-notional half for a new row: trade_checks' status, but without the journal only a row whose own
     notional is over the cap is known (violated); anything else is 'unknown', never 'ok'."""
@@ -286,7 +296,10 @@ def build_reply(trade: dict[str, Any], trade_id: int, now: float, journal: list[
     else:
         lines.append("Тези немає (для купівлі опціону за 1–3 доби до експірації вона обов'язкова).")
     lines.append(_rule1_line(trade, check["rules"][1], rc.DEPOSIT_USD * rc.RISK_PCT / 100.0))
-    lines.append(_rule2_line(check, None if others is None else rc.open_risk(rows)))
+    risk = None if others is None else rc.open_risk(rows, now_ts=now)
+    lines.append(_rule2_line(check, risk))
+    if (exp := expired_line(risk)) is not None:
+        lines.append(exp)
     st3 = rule3_status(check, others is not None)
     if st3 != rc.NA:  # an alt only, as /check shows it
         lines.append(rule3_line(check, trade["symbol"], st3, others is not None))

@@ -797,37 +797,52 @@ def frozen_leg_note(fr: Mapping[str, Any]) -> str:
 
 # (e) leg-gap failures already investigated (docs/verification/2026-11-19-carry-b-leg-gap.md, item 383): trade id -> the
 # last candidate row the investigation saw (BIRB: the whole holding; INIT 11.11: rows as of 17.11, the open position
-# then). A failure is cited as reviewed only for these trades and only while its holding rows end by then; any other
-# entry, a later row of the same trade or another failure kind still asks for a review (item 501).
+# then; INIT 22.11: docs/verification/2026-11-28-carry-b-init-gap.md, closed by `stop` at 26.11 16:05, its last
+# candidate row is the 26.11 16:00 cycle). A failure is cited as reviewed only for these trades and only while its
+# holding rows end by then; any other entry, a later row of the same trade or another failure kind still asks for a
+# review (item 501).
 E_REVIEWED_GAPS = {
     "B:BIRB/USDT:USDT:1792627200000": _ms(2026, 10, 23, 16, 5),
     "B:BIRB/USDT:USDT:1792771200000": _ms(2026, 10, 24, 8, 5),
     "B:INIT/USDT:USDT:1794412800000": _ms(2026, 11, 18) - 1,
+    "B:INIT/USDT:USDT:1795334400000": _ms(2026, 11, 26, 16, 5),
 }
 E_REVIEWED_NOTE = (
     "розібрано 19.11 (verification/2026-11-19-carry-b-leg-gap.md): ринок, дефекту рушія немає (ціна кожної ноги дорівнює "
     "закриттю 4h-бару своєї біржі, завмерлих ніг немає; розрив справжній); вердикт (е) за реєстрацією не змінюється, "
     "розбір стосується лише цих входів"
 )
+# The 28.11 review measured the leg prices only (R1 / R2 / R4); it found the re-entry of 26.11 16:05 bypassing the feed's
+# collision filter, so its note must not claim «no engine defect» (review 2026-11-28-carry-b-init-gap, remark 6)
+E_REVIEWED_NOTE_INIT_1122 = (
+    "розібрано 28.11 (verification/2026-11-28-carry-b-init-gap.md): перевірено лише вимірювання цін ніг (R1 / R2 / R4) — "
+    "дефекту немає (ціна кожної ноги дорівнює закриттю 4h-бару своєї біржі, завмерлих ніг немає, одиниці однакові; "
+    "розрив справжній, ринок); інших дефектів рушія цей розбір не виключає (повторний вхід 26.11 16:05 обійшов фільтр "
+    "колізії фіду); вердикт (е) за реєстрацією не змінюється, розбір стосується лише цього входу"
+)
+E_REVIEWED_NOTES = {"B:INIT/USDT:USDT:1795334400000": E_REVIEWED_NOTE_INIT_1122}  # trade id -> its note (else E_REVIEWED_NOTE)
 
 
-def gap_review(e_crit: Mapping[str, Any]) -> tuple[str | None, list[str]]:
-    """(note on the (e) leg-gap failures already investigated, the failures still to review) of a failed (e)
+def gap_review(e_crit: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """(notes on the (e) leg-gap failures already investigated, the failures still to review) of a failed (e)
     (``carry_universe``): a gap failure of a trade in ``E_REVIEWED_GAPS`` whose last holding row is no later than the
-    investigation's is cited; every other gap failure (named with its entry date) and every symbol failing on another
-    kind stays in the list to review. Item 501: the report asked to review BIRB after it had been reviewed."""
-    seen, rest = [], set(e_crit.get("other_symbols") or [])
+    investigation's is cited, one note per investigation (``E_REVIEWED_NOTES``, else ``E_REVIEWED_NOTE``); every other
+    gap failure (named with its entry date) and every symbol failing on another kind stays in the list to review.
+    Item 501: the report asked to review BIRB after it had been reviewed."""
+    seen: dict[str, list[str]] = {}  # note -> the entries it covers
+    rest = set(e_crit.get("other_symbols") or [])
     for g in e_crit.get("gap_entries") or []:
-        until = E_REVIEWED_GAPS.get(str(g.get("trade_id")))
+        tid = str(g.get("trade_id"))
+        until = E_REVIEWED_GAPS.get(tid)
         last, opened = _num(g.get("last_ts")), _num(g.get("opened_ts"))
         when = "—" if opened is None else _ymd_s(int(opened) // 1000)
         name = f"{g['symbol']} (вхід {when})"
         if until is not None and last is not None and last <= until:
-            seen.append(name)
+            seen.setdefault(E_REVIEWED_NOTES.get(tid, E_REVIEWED_NOTE), []).append(name)
         else:
             rest.add(name)
-    note = f"(е) розрив цін ніг > 0.5 % у входах {', '.join(seen)} — {E_REVIEWED_NOTE}" if seen else None
-    return note, sorted(rest)
+    notes = [f"(е) розрив цін ніг > 0.5 % у входах {', '.join(names)} — {note}" for note, names in seen.items()]
+    return notes, sorted(rest)
 
 
 def _bybit_id(symbol: str) -> str:
@@ -1255,8 +1270,7 @@ def carry_forward(
             row["notes"].append("(в) → розбір funding-даних і рушія, не «вбити»")
         if any(c["id"] == "е" for c in fails):
             reviewed, rest = gap_review(e_crit)
-            if reviewed:
-                row["notes"].append(reviewed)
+            row["notes"] += reviewed
             if rest:
                 row["notes"].append(f"(е) → баг рушія (реєстрація): розібрати входи {', '.join(rest)}")
             row["notes"] += [frozen_leg_note(fr) for fr in e_crit.get("frozen") or []]

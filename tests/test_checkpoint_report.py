@@ -635,8 +635,55 @@ def test_carry_e_cites_the_19_11_review_for_the_reviewed_entries_only():
         "gap_entries": [{"trade_id": BIRB_TID, "symbol": "BIRB/USDT:USDT", "opened_ts": T, "last_ts": T}],
         "other_symbols": ["BIRB/USDT:USDT"],
     }
-    note, rest = cp.gap_review(e)
-    assert note is not None and rest == ["BIRB/USDT:USDT"]
+    notes, rest = cp.gap_review(e)
+    assert len(notes) == 1 and rest == ["BIRB/USDT:USDT"]
+
+
+INIT_1122_TID = "B:INIT/USDT:USDT:1795334400000"  # INIT 22.11 of carry B, reviewed 28.11 (leg prices only)
+
+
+def test_carry_e_cites_the_28_11_review_of_init_with_its_narrower_note():
+    """BACKLOG item 151 (review 2026-11-28-carry-b-init-gap, remark 6): INIT 22.11 is cited with the 28.11 report, which
+    measured the leg prices only (R1 / R2 / R4) and so must not say «no engine defect»; the 19.11 entries keep theirs."""
+    until = cp.E_REVIEWED_GAPS[INIT_1122_TID]
+    # the bound is the close of the trade: `stop` at 26.11 16:05 (its last candidate row is the 26.11 16:00 cycle)
+    assert until == cp._ms(2026, 11, 26, 16, 5) and cp._ymd_s(until // 1000) == "2026-11-26"
+    opened = cp._ms(2026, 11, 22, 8, 5)
+    init = {"trade_id": INIT_1122_TID, "symbol": "INIT/USDT:USDT", "opened_ts": opened, "last_ts": cp._ms(2026, 11, 26, 16)}
+    notes, rest = cp.gap_review({"gap_entries": [init], "other_symbols": []})
+    assert rest == [] and len(notes) == 1
+    (note,) = notes
+    assert note.startswith("(е) розрив цін ніг > 0.5 % у входах INIT/USDT:USDT (вхід 2026-11-22) — розібрано 28.11")
+    assert "verification/2026-11-28-carry-b-init-gap.md" in note and "R1 / R2 / R4" in note
+    assert "дефекту рушія немає" not in note and "19.11" not in note
+    assert "вердикт (е) за реєстрацією не змінюється" in note
+    # the last row exactly at the bound is still covered; a later row of the same trade asks for a review again
+    notes, rest = cp.gap_review({"gap_entries": [init | {"last_ts": until}]})
+    assert len(notes) == 1 and rest == []
+    notes, rest = cp.gap_review({"gap_entries": [init | {"last_ts": until + 1}]})
+    assert notes == [] and rest == ["INIT/USDT:USDT (вхід 2026-11-22)"]
+    # the old entries keep the 19.11 note, unchanged; a report with both prints both, each with its own entries
+    birb = [
+        {"trade_id": BIRB_TID, "symbol": "BIRB/USDT:USDT", "opened_ts": cp._ms(2026, 10, 22, 0, 5), "last_ts": cp._ms(2026, 10, 23, 16)},
+        {"trade_id": "B:BIRB/USDT:USDT:1792771200000", "symbol": "BIRB/USDT:USDT", "opened_ts": cp._ms(2026, 10, 23, 16, 5),
+         "last_ts": cp._ms(2026, 10, 24, 8)},
+    ]  # fmt: skip
+    init_1111 = {"trade_id": "B:INIT/USDT:USDT:1794412800000", "symbol": "INIT/USDT:USDT", "opened_ts": cp._ms(2026, 11, 11, 16, 5),
+                 "last_ts": cp._ms(2026, 11, 17, 16)}  # fmt: skip
+    notes, rest = cp.gap_review({"gap_entries": [*birb, init_1111, init], "other_symbols": []})
+    assert rest == [] and len(notes) == 2
+    old = "(е) розрив цін ніг > 0.5 % у входах BIRB/USDT:USDT (вхід 2026-10-22), BIRB/USDT:USDT (вхід 2026-10-23), "
+    assert notes[0] == old + "INIT/USDT:USDT (вхід 2026-11-11) — " + cp.E_REVIEWED_NOTE
+    assert "дефекту рушія немає" in cp.E_REVIEWED_NOTE and "розібрано 19.11" in cp.E_REVIEWED_NOTE
+    assert notes[1] == "(е) розрив цін ніг > 0.5 % у входах INIT/USDT:USDT (вхід 2026-11-22) — " + cp.E_REVIEWED_NOTE_INIT_1122
+    assert cp.E_REVIEWED_NOTES == {INIT_1122_TID: cp.E_REVIEWED_NOTE_INIT_1122}  # only the 22.11 entry gets the new note
+    # end to end through the row: the INIT 22.11 trade with its rows inside the review is cited, (е) still failed
+    pos, logs, cyc = _frozen_case("INIT", [(1.008, 1.0)] * 3 + [(1.009, 1.0)] * 2, "B", trade_id=INIT_1122_TID)
+    r = cp.carry_forward("B", pos, logs, cyc, BENCH["B"]["bench"], NOW)
+    assert _crit_of(r, "е")["status"] == cp.FAIL and r["verdict"] == cp.NO
+    cited = [x for x in r["notes"] if x.startswith("(е) розрив цін ніг > 0.5 % у входах")]
+    assert len(cited) == 1 and "розібрано 28.11" in cited[0] and "дефекту рушія немає" not in cited[0]
+    assert not any(x.startswith("(е) → баг рушія") for x in r["notes"])
 
 
 def test_carry_e_frozen_leg_note_only_for_a_gap_failure_with_six_rows():

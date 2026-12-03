@@ -211,7 +211,8 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "`reference_spot` is the underlying's price in USD that converts d_spot_pct → dSpot (USD). "
             "When omitted, it is taken from the stored `mark` of a spot, else perp, else dated-future position "
             "(the mark entered with positions_add, not a live price, and possibly stale; a future's mark "
-            "includes its basis) only if every "
+            "includes its basis; if those stored marks of one underlying differ by more than 5 %, a warning says "
+            "so) only if every "
             "position with a delta or gamma has that one underlying (the leading token of the instrument "
             "name: BTC-30OCT26-82000-C and BTC/USDT:USDT are both BTC; a Hyperliquid HIP-3 name keeps its "
             "asset, so xyz:TSLA and xyz:NVDA are two underlyings); an option's mark is its premium and is "
@@ -223,10 +224,12 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "`reference_spot` / `reference_spot_source`. One spot applies to every leg, so a reference_spot "
             "over positions on several underlyings is used but warned about: filter by instrument or tag "
             "to one underlying. A position stored without delta has an unknown spot move, not a zero one: "
-            "if no open position has a delta, spot-move scenarios return pnl_usd = null (`missing` delta) "
-            "even with reference_spot; if only some lack it, pnl_usd covers the positions with a delta and a "
+            "if no open position has a delta, or every one that has it has delta and gamma 0 while others lack "
+            "it, spot-move scenarios return pnl_usd = null (`missing` delta) "
+            "even with reference_spot; otherwise, if some lack it, pnl_usd covers the positions with a delta and a "
             "warning names the ones left out (their gamma / vega / theta still count). An explicit delta of 0 "
-            "is taken as given. Pass `scenarios` to replace the "
+            "is taken as given. To add a missing delta, close the position and add it again with its original "
+            "opened_ts. Pass `scenarios` to replace the "
             "defaults with your own list. A second-order approximation: it does not re-price options."
         ),
     )
@@ -285,10 +288,10 @@ def register(server: MCPServer, rt: Runtime) -> None:
             # every underlying, or a zero move when no mark was stored. Now a spot is derived only from a perp / future /
             # spot mark of the single underlying; otherwise spot-move scenarios answer null.
             basis = spot_basis(rows, reference_spot)
-            if basis["warning"]:
-                b.warn(basis["warning"])
             # Item 515: an open position with no delta stored moved by 0 in every spot scenario, without a word.
             spot_moves = any(float(s.get("d_spot_pct", 0.0)) != 0 for s in scen_list)
+            if basis["warning"] and spot_moves:  # a caveat on the spot, which only spot-move scenarios use
+                b.warn(basis["warning"])
             if basis["problem"] and spot_moves:
                 b.miss(basis["problem_field"], "tradedesk", "data_unavailable", basis["problem"])
                 b.warn(f"spot-move scenarios have pnl_usd null: {basis['problem']}")

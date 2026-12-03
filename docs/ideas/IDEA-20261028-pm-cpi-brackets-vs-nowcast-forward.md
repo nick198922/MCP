@@ -149,5 +149,7 @@ V1 і V2 (п. 4; C = `~/.cache/tradedesk-agents/pm_cpi`, S = `~/.local/state/tra
 
 V1 · pass · year: V pass; month: V pass
 
+2026-12-10 T−7 · D 2026-12-03T22:54:33.114201+00:00 · джерело рядок 2026-12-03/1796311914/5c031ed1ed09 · sha256 ff38fd1ef0ffb447189d8fe0a9f2fa4424f31c17b1317c799901cb532a0865bb
+
 ## Вердикт
 <!-- заповнює quant після рев'ю критика; посилання на docs/verification/… -->

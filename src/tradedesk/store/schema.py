@@ -1149,6 +1149,10 @@ MIGRATIONS: dict[int, list[str]] = {
         # the other metrics' columns are NULL on 'liq_usd' rows). USD = Coinalyze's coins x the day's close (shifted on
         # crash days), exchange-reported (under-reports forced closes), one venue per symbol: never a market-wide total.
         # A day the API omitted has no row (unknown, not zero).
+        # Level breaks (docs/verification/2026-11-28-coinalyze-bybit-break.md, card item 4f; rows kept as fetched):
+        # BTCUSDT.6 / ETHUSDT.6 rows with ts < 2025-03-07 are NOT comparable with later rows (break at 2025-02-20) nor
+        # with each other across ~2024-10-31: no levels, ratios or .A + .6 sums across those dates. Binance .A steps
+        # up at ~2026-04-13 (not verified, item 4e): levels across that date may not be comparable either.
         "ALTER TABLE coinalyze_history ADD COLUMN liq_long_usd REAL",  # liquidated longs (forced sells), USD per day
         "ALTER TABLE coinalyze_history ADD COLUMN liq_short_usd REAL",  # liquidated shorts (forced buys), USD per day
     ],

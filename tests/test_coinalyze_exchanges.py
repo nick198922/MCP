@@ -15,7 +15,7 @@ import pytest
 from mcp import Client
 
 from tradedesk.analytics.coinalyze_series import sum_histories
-from tradedesk.analytics.liquidations_agg import exchange_symbol, parse_exchanges
+from tradedesk.analytics.liquidations_agg import BINANCE_LIQ_STEP, binance_step_warning, exchange_symbol, parse_exchanges
 from tradedesk.config import Settings
 from tradedesk.runtime import Runtime
 from tradedesk.server import build_server
@@ -212,3 +212,84 @@ async def test_descriptions_state_usd_conversion_and_exchanges():
         text = desc[tool]
         assert "coins x the close" in text and "liquidations_summary" in text and "crash days" in text
         assert "'.A'" in text and "'.6'" in text
+    liq = desc["liquidations_history"]
+    assert "~2026-04-13" in liq and "2025-03-07" in liq  # both level-break caveats (card item 4f)
+    assert "not market changes" not in liq  # the cause of neither break is proven (review 2026-12-03)
+
+
+# ---- Binance '.A' level step at ~2026-04-13 (card IDEA-20261017-doubletop-to-ours, item 4f) ------------------------
+
+STEP = BINANCE_LIQ_STEP  # 2026-04-13 00:00 UTC
+DAY = 86_400
+STEP_MARK = "~2026-04-13"
+
+
+def test_binance_step_constant_is_2026_04_13_utc():
+    assert datetime.fromtimestamp(STEP, UTC) == datetime(2026, 4, 13, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("exchanges", "start", "end", "warned"),
+    [
+        (["binance"], STEP - 1, STEP + 1, True),  # one second on each side
+        (["binance"], STEP - 365 * DAY, STEP + DAY, True),
+        (["binance"], STEP, STEP + 30 * DAY, False),  # starts at the step: wholly after
+        (["binance"], STEP + 1, STEP + 30 * DAY, False),
+        (["binance"], STEP - 30 * DAY, STEP, False),  # ends at the step: wholly before
+        (["binance"], STEP - 30 * DAY, STEP - 1, False),
+        (["bybit"], STEP - DAY, STEP + DAY, False),  # Binance not in the answer
+        ([], STEP - DAY, STEP + DAY, False),
+        (["bybit", "binance"], STEP - DAY, STEP + DAY, True),
+    ],
+)
+def test_binance_step_warning_window(exchanges, start, end, warned):
+    w = binance_step_warning(exchanges, start, end)
+    assert (w is not None) is warned
+    if warned:
+        assert STEP_MARK in w and "not verified" in w and "4e" in w
+
+
+def test_binance_step_warning_names_the_sum():
+    one = binance_step_warning(["binance"], STEP - DAY, STEP + DAY)
+    both = binance_step_warning(["binance", "bybit"], STEP - DAY, STEP + DAY)
+    assert one is not None and "sums" not in one
+    assert both is not None and both.startswith(one) and "binance + bybit sums include the Binance part" in both
+
+
+def _step_warned(env):
+    return any(STEP_MARK in w for w in env["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("now", "days", "exchanges", "warned"),
+    [
+        (datetime(2026, 12, 3, 12, tzinfo=UTC), 365, None, True),  # default = Binance, 365 days cross the step
+        (datetime(2026, 12, 3, 12, tzinfo=UTC), 365, ["binance", "bybit"], True),
+        (datetime(2026, 12, 3, 12, tzinfo=UTC), 365, ["bybit"], False),
+        (datetime(2026, 12, 3, 12, tzinfo=UTC), 30, None, False),  # wholly after
+        (datetime.fromtimestamp(STEP + 30 * DAY, UTC), 30, None, False),  # window starts exactly at the step
+        (datetime.fromtimestamp(STEP + 30 * DAY, UTC), 31, None, True),
+        (datetime.fromtimestamp(STEP, UTC), 30, None, False),  # window ends exactly at the step
+        (datetime.fromtimestamp(STEP + 1, UTC), 30, None, True),
+    ],
+)
+async def test_liquidations_history_binance_step_warning(now, days, exchanges, warned):
+    srv, _ = make_server(now)
+    env = await call(srv, "liquidations_history", symbol="BTC", days=days, exchanges=exchanges)
+    assert env["ok"] is True
+    assert _step_warned(env) is warned
+    if warned and exchanges and "bybit" in exchanges:
+        assert any("binance + bybit sums include the Binance part" in w for w in env["warnings"])
+
+
+async def test_liquidations_history_binance_down_no_step_warning_envelope_kept():
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    srv, _ = make_server(now, fail={BN})
+    env = await call(srv, "liquidations_history", symbol="BTC", days=365, exchanges=["binance", "bybit"])
+    assert env["ok"] is True and [m["field"] for m in env["missing"]] == ["liquidations.binance"]
+    assert [e["exchange"] for e in env["data"]["exchanges"]] == ["bybit"]
+    assert not _step_warned(env)  # no Binance data in the answer
+    srv, _ = make_server(now, fail={BN, BY})
+    env = await call(srv, "liquidations_history", symbol="BTC", days=365, exchanges=["binance", "bybit"])
+    assert env["ok"] is False and env["data"] is None and len(env["missing"]) == 2
+    assert not _step_warned(env)

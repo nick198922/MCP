@@ -8,7 +8,15 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..analytics.coinalyze_series import FUNDING_PCT_TO_DECIMAL, long_short_series, ohlc_series, sum_histories
-from ..analytics.liquidations_agg import EXCHANGE_CODES, aggregated_symbol, api_interval, exchange_symbol, parse_exchanges, summarise
+from ..analytics.liquidations_agg import (
+    EXCHANGE_CODES,
+    aggregated_symbol,
+    api_interval,
+    binance_step_warning,
+    exchange_symbol,
+    parse_exchanges,
+    summarise,
+)
 from ..core.envelope import Builder, Fetched
 from ..runtime import Runtime
 from ._util import READ_ONLY
@@ -153,6 +161,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "Coinalyze keeps hourly data only for a limited recent window (older ranges come back empty). "
             "Liquidation counts are exchange-reported and understate forced closes on venues that publish only the "
             "largest order per second. Do not read the totals as market-wide liquidations. "
+            "Level breaks in the series (found post hoc for Binance; cause not proven for either): Binance '.A' steps "
+            "up at ~2026-04-13 (cause not verified), so levels and sums across that date may not be comparable (a "
+            "warning says when the window crosses it); Bybit '.6' days before 2025-03-07 are not comparable with "
+            "later ones (level break ~2025-02-20) nor with each other across ~2024-10-31 (another step up; both "
+            "outside this tool's 365-day reach, matter for stored history). "
             "When to pick it: history beyond the last 24 hours (up to 365 days daily, 30 days hourly); for the last "
             "minutes to 24 hours with each liquidation's own USD and Binance / Bybit / OKX use liquidations_summary."
         ),
@@ -190,6 +203,9 @@ def register(server: MCPServer, rt: Runtime) -> None:
             b.warn(f"{data['totals']['gaps']} gap(s) in the series (missing intervals); totals cover only returned rows.")
         if in_usd:
             b.warn(USD_NOTE + " Long liquidations of a crash day fill above its close, so their USD is understated.")
+        step = binance_step_warning([e["exchange"] for e in data["exchanges"]], start, end)
+        if step:
+            b.warn(step)
         b.warn("Not a trading signal by itself: no backtest of liquidation spikes is attached to this tool.")
         return b.build(data)
 

@@ -18,7 +18,8 @@ shows only what registration section 1 allows (counts, resolution days and weeks
 skew and read-time shares); the mean of the main metric, its CI, the P&L and the Brier comparison exist only in
 ``--verdict`` mode, together with the descriptive stress and robustness checks of registration sections 6 and 12
 (thresholds 3 / 8 pp, k separately, depth >= $500, entry +1 cent, next-snapshot entry, period halves, BTC vs ETH with a
-within-week permutation, by kind, resolution-day clusters, closing CLV from 'close' only). ``--verdict`` also prints the
+within-week permutation, by kind, resolution-day clusters, closing CLV from 'close' only, without the 3 entry weeks of
+the largest summed CLV +24 h). ``--verdict`` also prints the
 main metric in a second, descriptive variant "поправка після часткового розкриття" (payout 1 / 0 as the +24 h value of
 positions resolved by then, from ``pm_gap_outcome.closed_ts``, schema 38) with the share of such positions, and the same
 for the closing CLV (payout as the closing value of positions resolved by end - 1 h); the decision stays on the

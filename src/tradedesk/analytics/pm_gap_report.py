@@ -471,7 +471,9 @@ def final_metrics(
     Primary: CLV +24 h per position (cluster = ISO week of the entry, ET). Secondary: P&L and the closing CLV (cluster =
     resolution week), Brier D = model (k = 1) - Polymarket per resolved market over the main period's eligible snapshots
     (cluster = resolution week); k = 0.92 alongside. Stress and robustness (sections 6 and 12) under ``robustness``:
-    descriptive, they never change the verdict (see :func:`_robustness`). ``primary_early_payout``: the primary in a
+    descriptive, they never change the verdict (see :func:`_robustness`), plus ``without_top3_weeks``
+    (:func:`without_top_weeks`, the definition of v2-g's card fixed for v1 by the card's clarification of 2026-12-03,
+    before the verdict; computed after the decision, from the same positions). ``primary_early_payout``: the primary in a
     second, descriptive variant with the payout 1 / 0 for positions resolved by +24 h (:func:`primary_early_payout`);
     ``clv_close_early_payout``: the same for the closing CLV, resolved by end - 1 h (:func:`close_early_payout`).
 
@@ -504,6 +506,8 @@ def final_metrics(
         }
     v, reason = verdict(primary, pnl, brier["1.0"])
     ctx = {"period": period, "by_mkt": by_mkt, "outcomes": outcomes, "excluded": excluded, "acc": acc}
+    rob = _robustness(ctx, rule, pm, start, end)
+    rob["without_top3_weeks"] = without_top_weeks(pm)  # card clarification 2026-12-03: the v2-g definition, descriptive
     return {
         "t0": int(t0),
         "now": int(now_ts),
@@ -518,7 +522,7 @@ def final_metrics(
         "brier_diff": brier,
         "verdict": v,
         "reason": reason,
-        "robustness": _robustness(ctx, rule, pm, start, end),
+        "robustness": rob,
     }
 
 
@@ -623,9 +627,9 @@ def _robustness(ctx: Mapping[str, Any], rule: EntryRule, pm: Sequence[Mapping[st
     * ``halves``: primary positions by entry in the first / second half of the main period; ``by_asset``, ``by_kind``.
     * ``asset_permutation``: BTC - ETH mean primary CLV, asset labels permuted within the entry week.
     * ``cluster_day``: closing CLV, P&L and Brier D (k = 1) with cluster = resolution day; ``clv_close_only_close``.
-    Not computed here (see docs/BACKLOG.md): "without the 3 weeks of the largest contribution"; the v2-g verdict on its
-    own period adds it (:func:`without_top_weeks`), v1's verdict does not. Every variant is ``replace(rule, ...)``, so
-    ``rule.model`` is kept."""
+    Not computed here: "without the 3 weeks of the largest contribution"; each verdict adds it to this block from its
+    own positions (:func:`without_top_weeks`: v1 in :func:`final_metrics`, v2-g in :func:`final_metrics_v2g_own`).
+    Every variant is ``replace(rule, ...)``, so ``rule.model`` is kept."""
     period, by_mkt, outcomes, excluded, acc = ctx["period"], ctx["by_mkt"], ctx["outcomes"], ctx["excluded"], ctx["acc"]
 
     def metrics(positions: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -747,7 +751,8 @@ VARIANT_NAMES = {
 
 
 def render_robustness(r: Mapping[str, Any]) -> list[str]:
-    """Markdown lines (Ukrainian) of the ``robustness`` block of :func:`final_metrics`."""
+    """Markdown lines (Ukrainian) of the ``robustness`` block of :func:`final_metrics` / :func:`final_metrics_v2g_own`;
+    both add ``without_top3_weeks``, the fallback line is for a block without it."""
 
     def ci(s: Mapping[str, Any]) -> str:
         return f"n {s['n']}, кластерів {s['n_clusters']}; середнє {_pp(s['mean'])}, 95 % CI [{_pp(s['lo'])}; {_pp(s['hi'])}]"
@@ -776,7 +781,7 @@ def render_robustness(r: Mapping[str, Any]) -> list[str]:
             f"- без 3 тижнів входу з найбільшою сумою CLV +24 год ({', '.join(r['without_top3_weeks']['weeks_removed']) or '—'}): "
             f"CLV +24 год {ci(r['without_top3_weeks'])}"
             if "without_top3_weeks" in r
-            else "Не пораховано: «без 3 тижнів з найбільшим внеском» (неоднозначно, питання до кванта в BACKLOG)."
+            else "Не пораховано: «без 3 тижнів з найбільшим внеском» (у цьому блоці стійкості рядка немає)."
         ),
     ]
 
@@ -1037,7 +1042,8 @@ def render_verdict_v2g(f: Mapping[str, Any]) -> str:
 def without_top_weeks(pm: Sequence[Mapping[str, Any]], n_weeks: int = TOP_WEEKS) -> dict[str, Any]:
     """Registration section 12, descriptive: drop the ``n_weeks`` ISO entry weeks (ET) with the LARGEST sum of the net
     CLV +24 h (ties: the earlier week label first), and recompute the mean and the cluster CI of the main metric (same
-    estimator and seed, cluster = entry week) on the rest. Positions without a +24 h point are ignored."""
+    estimator and seed, cluster = entry week) on the rest. Positions without a +24 h point are ignored. The same
+    definition for v1 (:func:`final_metrics`) and v2-g (:func:`final_metrics_v2g_own`)."""
     xs = [m for m in pm if m.get("clv_24h") is not None]
     tot: dict[str, float] = defaultdict(float)
     for m in xs:

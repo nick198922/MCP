@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from tradedesk.analytics import pm_gap_report as report
-from tradedesk.analytics.pm_gap_paper import EntryRule, accepted_rule_hashes, delayed_entry
+from tradedesk.analytics.pm_gap_paper import EntryRule, accepted_rule_hashes, delayed_entry, et_week
 from tradedesk.analytics.pm_gap_report import (
     DAY_S,
     T0_TS,
@@ -300,6 +300,72 @@ def test_verdict_stress_delayed_survivors_and_thin_books():
     assert "Стрес і стійкість" in text and "глибина на аску ≥ 500 $: позицій 3" in text
     assert "вхід на наступному знімку (≤ 2 год): позицій 1 (випало 3, 75.0 %)" in text
     assert "перестановка міток активу всередині тижня входу" in text and "без 3 тижнів" in text
+
+
+# (market, end date, net CLV +24 h) for the v1 "without the 3 top weeks" test: entries 30 h before the end, i.e. on Mondays
+# except w1b (Tuesday, the same ISO week as w1a). Week sums: w0 0.30, w1 0.24 (mean 0.12), w2 0.20, w3 0.15, w4 -0.40,
+# w5 0.05. The signed sum drops w0, w1, w2; by |sum| it would drop w4, and by week mean w3 instead of w1.
+TOP_WEEKS_CASE = (
+    ("w0", date(2026, 11, 3), 0.30),
+    ("w1a", date(2026, 11, 10), 0.12),
+    ("w1b", date(2026, 11, 11), 0.12),
+    ("w2", date(2026, 11, 17), 0.20),
+    ("w3", date(2026, 11, 24), 0.15),
+    ("w4", date(2026, 12, 1), -0.40),
+    ("w5", date(2026, 12, 8), 0.05),
+)
+
+
+def _top_weeks_rows(case: tuple[tuple[str, date, float], ...] = TOP_WEEKS_CASE) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Each market: the ENTRY book (YES ask 0.4329, fee 0) 30 h before its end, then a book whose mid m = 0.4329 + clv
+    agrees with the model (no further entry on either side), so the position's CLV +24 h is exactly ``clv``."""
+    rows: list[dict[str, Any]] = []
+    outs: list[dict[str, Any]] = []
+    for mid, day, clv in case:
+        end = settle_ts(day)
+        entry = end - 30 * H
+        m = ENTRY["yes_ask"] + clv
+        later = {"yes_bid": m - 0.01, "yes_ask": m + 0.01, "no_bid": 1 - m - 0.01, "no_ask": 1 - m + 0.01, "model_prob": m}
+        for t in range(entry, end - H + 1, H):
+            book = {**ENTRY, "model_prob": 0.60} if t == entry else later
+            rows.append(dict(row(t, mid), **book, end_ts=end, hours_to_end=(end - t) / H))
+        outs.append({"market_id": mid, "kind": "above", "strike": 70_000.0, "end_ts": end, "outcome_yes": 1})
+    return rows, outs, min(int(r["ts"]) for r in rows)
+
+
+def test_v1_verdict_without_top3_weeks_signed_sum_of_the_primary():
+    """Card clarification 2026-12-03: v1 uses v2-g's definition (registration section 12, descriptive)."""
+    rows, outs, t0 = _top_weeks_rows()
+    f = final_metrics(rows, outs, verdict_ts(t0), t0)
+    entry = {mid: settle_ts(day) - 30 * H for mid, day, _ in TOP_WEEKS_CASE}
+    assert f["positions"] == 7 and f["primary_clv_24h"]["n_clusters"] == 6
+    assert f["primary_clv_24h"]["mean"] == pytest.approx(0.54 / 7)
+    w = f["robustness"]["without_top3_weeks"]
+    assert et_week(entry["w1a"]) == et_week(entry["w1b"])  # the fixture's two-position week is real
+    assert w["weeks_removed"] == sorted(et_week(entry[k]) for k in ("w0", "w1a", "w2"))
+    assert (w["n"], w["n_clusters"]) == (3, 3) and w["mean"] == pytest.approx((0.15 - 0.40 + 0.05) / 3)
+    # same estimator, seed and clusters as the primary: equal to the primary computed on the kept markets only
+    kept = {"w3", "w4", "w5"}
+    p = final_metrics([r for r in rows if r["market_id"] in kept], outs, verdict_ts(t0), t0)["primary_clv_24h"]
+    for key in ("n", "n_clusters", "n_days"):
+        assert w[key] == p[key], key
+    for key in ("mean", "lo", "hi"):
+        assert w[key] == pytest.approx(p[key]), key
+    text = render_verdict(f)
+    assert "- без 3 тижнів входу з найбільшою сумою CLV +24 год (" in text and "Не пораховано" not in text
+    assert text.index("Стрес і стійкість") < text.index("без 3 тижнів входу")
+
+
+def test_v1_without_top3_weeks_changes_no_other_number(monkeypatch):
+    """Descriptive only: whatever the row holds, the verdict and every other field of v1's verdict are the same."""
+    rows, outs, t0 = _top_weeks_rows()
+    f = final_metrics(rows, outs, verdict_ts(t0), t0)
+    junk = {"weeks_removed": ["X"], "n": -1, "n_clusters": -1, "n_days": -1, "mean": 9.0, "lo": 9.0, "hi": 9.0}
+    monkeypatch.setattr(report, "without_top_weeks", lambda pm, n_weeks=3: dict(junk))
+    g = final_metrics(rows, outs, verdict_ts(t0), t0)
+    assert g["robustness"].pop("without_top3_weeks") == junk
+    f["robustness"].pop("without_top3_weeks")
+    assert f == g
 
 
 EARLY_KEYS = ("primary_early_payout", "clv_close_early_payout")  # the descriptive second variants of the verdict

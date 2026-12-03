@@ -161,6 +161,43 @@ async def test_tool_disagree_not_verified_fails_and_warns():
     assert any("GoPlus and Etherscan disagree on open_source" in w and "worse verdict" in w for w in env["warnings"])
 
 
+NOT_VERIFIED_HINT = "only Etherscan's own verification database"
+
+
+def hints(env):
+    return [w for w in env["warnings"] if NOT_VERIFIED_HINT in w]
+
+
+async def test_tool_not_verified_hint_once_with_and_without_disagreement():
+    # Etherscan's explicit "not verified" covers only its own database: one hint, whether GoPlus says open
+    # (a pass vs fail split) or closed (both fail, no disagreement).
+    for flag in ("1", "0"):
+        srv = make_server(
+            goplus_handler=lambda req, f=flag: httpx.Response(200, json=shib_body(is_open_source=f)),
+            es_handler=lambda req: httpx.Response(200, json=copy.deepcopy(ES_UNVERIFIED)),
+        )
+        env = await call(srv, "contract_risk", chain="ethereum", address=SHIB)
+        assert by_name(env["data"])["open_source"]["verdict"] == "fail", flag
+        found = hints(env)
+        assert len(found) == 1, (flag, env["warnings"])
+        assert "by hand" in found[0] and "may" in found[0]
+        assert "treat the code as closed" in found[0]
+        split = env["data"]["source_verification"]["disagreements"] != []
+        assert split is (flag == "1")
+
+
+async def test_tool_not_verified_hint_absent_without_explicit_not_verified():
+    for handler in (
+        lambda req: httpx.Response(200, json=copy.deepcopy(ES_VERIFIED)),  # verified
+        lambda req: httpx.Response(503, text="down"),  # no answer
+        lambda req: httpx.Response(200, json=es_body(ES_VERIFIED, SourceCode="", ABI="[]")),  # unrecognised
+    ):
+        env = await call(make_server(es_handler=handler), "contract_risk", chain="ethereum", address=SHIB)
+        assert hints(env) == [], env["warnings"]
+    env = await call(make_server(es_key=None), "contract_risk", chain="ethereum", address=SHIB)  # no key
+    assert hints(env) == [], env["warnings"]
+
+
 async def test_tool_disagree_goplus_closed_source_stays_fail():
     srv = make_server(goplus_handler=lambda req: httpx.Response(200, json=shib_body(is_open_source="0")))
     env = await call(srv, "contract_risk", chain="ethereum", address=SHIB)

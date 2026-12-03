@@ -136,13 +136,19 @@ def _rule2_line(check: dict[str, Any], risk: dict[str, Any] | None) -> str:
     return f"{head}: {STATUS_UA[status]} — {_h('; '.join(parts))}."
 
 
+EXPIRED_IDS_SHOWN = 10  # ids named in the expired line; the rest are counted so a stale journal cannot flood the reply
+
+
 def expired_line(risk: dict[str, Any] | None) -> str | None:
     """One line naming the options still 'open' in the journal after their expiry (open_risk's ``expired``, left out
-    of rule 2's sum); None when there are none or the journal was not read."""
+    of rule 2's sum): the first EXPIRED_IDS_SHOWN ids, then how many more; None when there are none or the journal
+    was not read."""
     expired = (risk or {}).get("expired") or []
     if not expired:
         return None
-    ids = ", ".join(str(e["id"]) for e in expired)
+    ids = ", ".join(str(e["id"]) for e in expired[:EXPIRED_IDS_SHOWN])
+    if (more := len(expired) - EXPIRED_IDS_SHOWN) > 0:
+        ids += f" …ще {more}"
     return f"Прострочені в журналі, закрийте: id {_h(ids)} (опціони після експірації, у ризик правила 2 не входять)."
 
 

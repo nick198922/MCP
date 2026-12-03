@@ -116,8 +116,23 @@ def test_an_option_past_its_expiry_is_out_of_rule_2_and_named_for_closing():
     assert statuses(out)["2"] == "✓ виконано" and "разом з цією $180 при межі $300 (відкритих у журналі 1)" in out
     lines = out.split("\n")
     i = next(n for n, x in enumerate(lines) if x.startswith("Правило 2"))
-    assert lines[i + 1] == "Прострочені в журналі, закрийте: id 422 (опціони після експірації, у ризик правила 2 не входять)."
+    tail = " (опціони після експірації, у ризик правила 2 не входять)."
+    assert lines[i + 1] == "Прострочені в журналі, закрийте: id 422" + tail
     assert "Прострочені" not in rp.build_reply(check, NOW, [live])
+    # dozens of stale rows: the reply names the first 10 ids and counts the rest
+    stale = [_row(100 + i, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0) for i in range(12)]
+    exp = [x for x in rp.build_reply(check, NOW, stale).split("\n") if x.startswith("Прострочені")]
+    assert exp == [f"Прострочені в журналі, закрийте: id {', '.join(str(100 + i) for i in range(10))} …ще 2{tail}"]
+
+
+def test_the_planned_option_is_never_listed_as_expired():
+    # the parser refuses a symbol delivered at or before now and an 'expiry' below 0.001 h (3.6 s from the whole
+    # second), so the planned row's delivery is always after now, even at a fractional second
+    now = NOW + 0.999
+    for text in ("/check BTC call premium 80 expiry 0.001h", "/check BTC-27OCT26-90000-C premium 80"):
+        risk = rp.evaluate(rp.parse_check_command(text, now)["check"], now, [])["risk"]
+        assert risk["expired"] == [] and risk["n_open"] == 1
+    assert rp.parse_check_command("/check BTC-25OCT26-90000-C premium 80", NOW)["error"] == "option_expired"  # 08:00 < 10:00
 
 
 def test_rule_4_48h_pause_after_a_big_loss_day():

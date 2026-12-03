@@ -215,13 +215,14 @@ def test_collect_splits_provider_failures(tmp_path: Path, monkeypatch: pytest.Mo
     async def turnovers(*a: object) -> dict:
         return turn
 
-    monkeypatch.setattr(M, "open_sources", lambda cache, pause_s: (Rt(), b, fetch, None))
+    opened: list[float] = []  # the pause collect hands to open_sources (a hard-coded PAUSE_S there fails below)
+    monkeypatch.setattr(M, "open_sources", lambda cache, pause_s: opened.append(pause_s) or (Rt(), b, fetch, None))
     monkeypatch.setattr(M, "crypto_perps", listing)
     monkeypatch.setattr(M, "day_turnovers", turnovers)
     monkeypatch.setattr(M.dp, "atr_at", lambda bars, s: 1.0)
     monkeypatch.setattr(M.dp, "placebo_outcome", lambda *a, **k: M.dp.PlaceboOutcome(None, "no_bar"))
     t = _trade()
-    (row,), meta = asyncio.run(M.collect([t], tmp_path, 20 * DAY, (1.0,), M.day_span([t])))
+    (row,), meta = asyncio.run(M.collect([t], tmp_path, 20 * DAY, (1.0,), M.day_span([t]), pause_s=0.7))
     assert row["provider_failures"] == {"signal": 1, "main": 3, "no_gold": 1, "main_slots": 2, "no_gold_slots": 2}
     sp = meta["missing_split"]
     assert meta["n_missing"] == 6 == sp["listing_turnover"] + sp["signal"] + sp["main"] + sp["no_gold"]
@@ -235,7 +236,7 @@ def test_collect_splits_provider_failures(tmp_path: Path, monkeypatch: pytest.Mo
         "no_gold_slots": 2,
         "no_gold_slots_n": 10,
     }
-    assert meta["pause_s"] == M.PAUSE_S
+    assert opened == [0.7] and meta["pause_s"] == 0.7  # 0.7 != PAUSE_S: a dropped parameter shows
     txt = "\n".join(M.failures_lines(meta))
     assert "provider failures 6 (main draw 3, no-gold draw 1; signal coin 1, listing + daily turnover 1)" in txt
     assert "main 2 of 10, no-gold 2 of 10" in txt and "failed provider requests" in txt
@@ -293,6 +294,77 @@ def test_paced_waits_only_between_requests_that_reach_the_venue(tmp_path: Path) 
     slept.clear()
     asyncio.run(go(M.v12.cached(M.paced(venue, 0.0, sleep=sleep, clock=lambda: clock[0]), tmp_path / "c0", "bybit")))
     assert slept == [] and len(calls) == 4  # --pause-s 0: never sleeps
+
+
+def test_open_sources_paces_only_uncached_venue_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real ``open_sources`` wiring: cached(paced(venue)); dropping ``paced`` or swapping the order fails here."""
+    import asyncio
+
+    clock = [100.0]
+    slept: list[float] = []
+    calls: list[str] = []
+    made: list[tuple] = []
+
+    async def sleep(s: float) -> None:
+        slept.append(s)
+        clock[0] += s
+
+    async def venue(sym: str, tf: str, since: int, until: int) -> list:
+        calls.append(sym)
+        clock[0] += 0.05
+        return [[since, 1.0, 1.0, 1.0, 1.0]]
+
+    class Rt:  # no providers, no network
+        def __init__(self, settings: object) -> None:
+            self.settings = settings
+
+    real_paced = M.paced
+    monkeypatch.setattr(M, "Runtime", Rt)
+    monkeypatch.setattr(M.dvb, "venue_fetch", lambda rt, b, ex: made.append((type(rt), ex)) or venue)
+    monkeypatch.setattr(M.dvb, "bybit_day_fetch", lambda rt, b: None)
+    # paced binds asyncio.sleep / time.monotonic as defaults at definition time: inject the fakes through the call
+    monkeypatch.setattr(M, "paced", lambda f, p: real_paced(f, p, sleep=sleep, clock=lambda: clock[0]))
+    rt, b, fetch, _ = M.open_sources(tmp_path, 0.7)  # not PAUSE_S (0.25): a hard-coded pause fails below
+    assert isinstance(rt, Rt) and rt.settings.db_path == "" and made == [(Rt, "bybit")]
+
+    async def go() -> None:
+        await fetch("A/USDT:USDT", "1h", 0, 10)  # first venue request: no wait
+        await fetch("A/USDT:USDT", "1h", 0, 10)  # identical: file-cache hit, no request, no wait
+        await fetch("B/USDT:USDT", "1h", 0, 10)  # a new venue request: waits the pause
+
+    asyncio.run(go())
+    assert calls == ["A/USDT:USDT", "B/USDT:USDT"]
+    assert slept == [pytest.approx(0.7)]
+
+
+def test_main_passes_pause_s_to_collect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--pause-s`` reaches ``collect`` on every path that fetches (v1 / v2, smoke / run); the default is PAUSE_S."""
+    db = _db(tmp_path, [])  # an empty temporary table: the live DB is never opened
+    got: list[float] = []
+
+    class Stop(Exception):
+        pass
+
+    async def collect(rows, cache, now, fees_k, span, pause_s=None):  # noqa: ANN001, ANN202
+        assert cache == tmp_path / "c"
+        got.append(pause_s)
+        raise Stop  # nothing past collect runs: no network, no output files
+
+    monkeypatch.setattr(M, "collect", collect)
+    base = ["--db", db, "--cache-dir", str(tmp_path / "c"), "--out", str(tmp_path / "o")]
+    v2 = ["--setups", "S39", "--signal-before", "1970-01-10T00:00"]
+    for args in (
+        ["--stage", "smoke", "--pause-s", "0.7"],
+        ["--stage", "run", "--now-ms", "86400000", "--pause-s", "0.7"],
+        ["--stage", "smoke", *v2, "--pause-s", "0.7"],
+        ["--stage", "run", *v2, "--now-ms", "86400000", "--pause-s", "0.7"],
+        ["--stage", "smoke", "--pause-s", "0"],
+        ["--stage", "smoke"],
+    ):
+        with pytest.raises(Stop):
+            M.main([*args, *base])
+    assert got == [0.7, 0.7, 0.7, 0.7, 0.0, M.PAUSE_S]
+    assert not (tmp_path / "o").exists()
 
 
 def test_counts_prints_counts_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

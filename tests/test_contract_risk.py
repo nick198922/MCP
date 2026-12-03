@@ -24,6 +24,10 @@ HP_SHIB = HP_LIVE["shib_ethereum"]
 SHIB = "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce"
 SHIB_TOKEN = SHIB_BODY["result"][SHIB]
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=UTC)
+# Etherscan contract/getsourcecode bodies, DOCUMENTATION-DERIVED (tests/fixtures/etherscan_v2_docs_2026-11-19.json).
+ES_DOCS = json.loads((FIX / "etherscan_v2_docs_2026-11-19.json").read_text())
+ES_VERIFIED, ES_UNVERIFIED = ES_DOCS["getsourcecode_verified"], ES_DOCS["getsourcecode_unverified"]
+ES_TEST_KEY = "test-dummy-etherscan-key"  # not a real key: the transport is a fake
 ZERO = "0x0000000000000000000000000000000000000000"
 
 # Synthetic DexScreener pairs in the documented shape (the real sample in test_onchain is a Solana token).
@@ -422,7 +426,7 @@ async def call(server, name, **args):
     return data["result"] if set(data) == {"result"} else data
 
 
-def make_server(goplus_handler=None, dex_handler=None, seen=None, hp_handler=None):
+def make_server(goplus_handler=None, dex_handler=None, seen=None, hp_handler=None, es_handler=None, es_key=ES_TEST_KEY):
     def default_goplus(req):
         if seen is not None:
             seen.append(req)
@@ -432,8 +436,10 @@ def make_server(goplus_handler=None, dex_handler=None, seen=None, hp_handler=Non
         "goplus": httpx.MockTransport(goplus_handler or default_goplus),
         "dexscreener": httpx.MockTransport(dex_handler or (lambda req: httpx.Response(200, json=DEX_PAIRS))),
         "honeypot_is": httpx.MockTransport(hp_handler or (lambda req: httpx.Response(200, json=copy.deepcopy(HP_SHIB)))),
+        "etherscan": httpx.MockTransport(es_handler or (lambda req: httpx.Response(200, json=copy.deepcopy(ES_VERIFIED)))),
     }
-    rt = Runtime(Settings(http_retries=1, http_retry_backoff=0.0, cache_scale=0.0), transports=tr)
+    rt = Runtime(Settings(http_retries=1, http_retry_backoff=0.0, cache_scale=0.0, etherscan_api_key=es_key), transports=tr)
+    rt.etherscan.http._limiter = TokenBucket(1_000.0, 1_000)  # the production 2 req/s, burst 1 would pace the fakes
     rt.now = lambda: NOW
     srv, _ = build_server(rt)
     return srv
@@ -450,7 +456,7 @@ async def test_contract_risk_happy():
     c = by_name(d)
     assert c["liquidity_to_mcap"]["value"] == pytest.approx(0.0008)  # bsc pair ignored
     assert d["info"]["liquidity_usd"] == 4_000_000.0
-    assert {e["provider"] for e in env["evidence"]} == {"goplus", "dexscreener", "honeypot_is"}
+    assert {e["provider"] for e in env["evidence"]} == {"goplus", "dexscreener", "honeypot_is", "etherscan"}
     assert any("Heuristic" in w for w in env["warnings"])
     assert any("unknown is not pass" in w for w in env["warnings"])
 

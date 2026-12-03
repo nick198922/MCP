@@ -77,6 +77,12 @@ class HealthRegistry:
         h.last_ok_at = utcnow_iso()
         h.latency_ms_ewma = latency_ms if h.latency_ms_ewma is None else 0.8 * h.latency_ms_ewma + 0.2 * latency_ms
 
+    def answered(self, name: str) -> None:
+        """A call the host answered with an expected "not there yet" (ForexFactory's unpublished next week): counted as
+        a call, but neither a failure nor a success. It proves the host is up, not that the data we need is served, so
+        it neither starts nor ends a failure streak (`consecutive_failures`, `last_ok_at` and the last error stay)."""
+        self._get(name).calls += 1
+
     def error(self, name: str, reason: str, detail: str = "") -> None:
         h = self._get(name)
         h.calls += 1

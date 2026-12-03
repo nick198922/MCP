@@ -101,6 +101,26 @@ def test_variant_rows():
         f.variant_rows(rows, set(), "other")
 
 
+def test_pair_flagged_reports_trade_without_window_as_not_verifiable():
+    from tradedesk.analytics.demo_pnl_check import pnl_mismatches
+
+    # both rows off the price P&L (+99) by 30 USD, tolerance 5: both flagged; "b" has no opened_ts, so no split
+    a = _row(link_id="a", pnl_usd=69.0, opened_ts=H, closed_ts=3 * H)
+    b = _row(link_id="b", pnl_usd=69.0, opened_ts=None, closed_ts=3 * H)
+    flagged = pnl_mismatches([a, b])
+    assert {m["id"] for m in flagged} == {"a", "b"}
+    parts = {"a": f.decompose(a, paid=30.0)}  # what the runner builds: only rows with a holding window
+    paired, missing = f.pair_flagged(flagged, parts, {"a": a, "b": b})
+    assert [p["id"] for _, p in paired] == ["a"]
+    assert missing == [{"id": "b", "gap": pytest.approx(-30.0), "reason": "no opened_ts: no holding window"}]
+    # neither timestamp; and a row with both timestamps but no split
+    c = _row(link_id="c", pnl_usd=69.0)
+    _, miss_c = f.pair_flagged(pnl_mismatches([c]), {}, {"c": c})
+    assert miss_c[0]["reason"] == "no opened_ts and no closed_ts: no holding window"
+    _, miss_a = f.pair_flagged(flagged[:1] if flagged[0]["id"] == "a" else flagged[1:], {}, {"a": a})
+    assert miss_a[0]["reason"] == "no funding split"
+
+
 def test_mean_funding_r():
     parts = [{"setup": "S12", "funding_r": -0.2}, {"setup": "S12", "funding_r": 0.1}, {"setup": "S3", "funding_r": None}]
     out = f.mean_funding_r(parts)

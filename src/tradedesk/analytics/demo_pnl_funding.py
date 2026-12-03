@@ -132,6 +132,27 @@ def decompose(row: Mapping[str, Any], paid: float | None) -> dict[str, Any] | No
     return out
 
 
+def pair_flagged(
+    flagged: Iterable[Mapping[str, Any]], parts: Mapping[str, Mapping[str, Any]], trades: Mapping[str, Mapping[str, Any]]
+) -> tuple[list[tuple[Mapping[str, Any], Mapping[str, Any]]], list[dict[str, Any]]]:
+    """Flagged rows (``demo_pnl_check.pnl_mismatches``, key ``id``) paired with their funding split in ``parts``:
+    ``(paired, not_verifiable)``. A flagged row with no split (no ``opened_ts`` or ``closed_ts``, so no holding window,
+    or not decomposed) is not an error: it goes to ``not_verifiable`` as ``{id, gap, reason}``, the reason read from
+    its ``trades`` row (by ``link_id``)."""
+    paired: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+    missing: list[dict[str, Any]] = []
+    for m in flagged:
+        p = parts.get(m["id"])
+        if p is not None:
+            paired.append((m, p))
+            continue
+        t = trades.get(m["id"]) or {}
+        absent = [k for k in ("opened_ts", "closed_ts") if not t.get(k)]
+        reason = f"no {' and no '.join(absent)}: no holding window" if absent else "no funding split"
+        missing.append({"id": m["id"], "gap": m.get("gap"), "reason": reason})
+    return paired, missing
+
+
 def variant_rows(trades: Iterable[Mapping[str, Any]], flagged: set[str], variant: str) -> list[dict[str, Any]]:
     """Copies of ``trades`` for one of :data:`VARIANTS`: ``journal`` unchanged; ``price_flagged`` the flagged rows'
     ``r_multiple`` (and ``pnl_usd``) replaced by the price P&L ``sign · (exit − entry) · qty − fees_usd`` over

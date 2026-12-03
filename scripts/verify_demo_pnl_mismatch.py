@@ -3,6 +3,9 @@ docs/ideas/IDEA-20261102-standing-improvements.md; report docs/verification/2026
 
     uv run python scripts/verify_demo_pnl_mismatch.py --cutoff 2026-11-26T16:00 --out ~/.cache/tradedesk-agents/demo-pnl-mismatch/out.json
 
+The ``--cutoff`` above reproduces the 26.11 report; trades closed later are checked without ``--cutoff`` (boundary = now).
+A flagged trade with no funding split (e.g. no ``opened_ts``) is printed as not verifiable, not dropped.
+
 Read-only: the live DB is opened with ``mode=ro`` (nothing is written), the venue is read only through public endpoints
 of the runtime's exchanges (``rt.exchanges``: Bybit funding history and candles), no keys. Per checked closed trade
 (``analytics/demo_pnl_check``) the gap ``pnl_usd − price P&L`` is split into the funding the position paid (public funding
@@ -223,12 +226,14 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"{'trade':34} {'reason':9} {'pnl':>8} {'price':>8} {'gap':>8} {'fund.paid':>9} {'resid':>7} {'tol':>5} expl  close_est        ev"
     )
-    for m in flagged_rows:
-        p = parts[m["id"]]
+    paired, not_verifiable = dpf.pair_flagged(flagged_rows, parts, {t["link_id"]: t for t in trades})
+    for m, p in paired:
         print(
             f"{m['id'][3:]:34} {p['exit_reason'] or '':9} {p['recorded']:8.2f} {p['price']:8.2f} {p['gap']:8.2f} "
             f"{_f(p['paid'], 2):>9} {_f(p['residual'], 2):>7} {p['tol']:5.2f} {str(p['explained']):5} {p['close_est']}  {p['n_events']}"
         )
+    for x in not_verifiable:
+        print(f"{x['id'][3:]:34} not verifiable: {x['reason']} (gap {_f(x['gap'], 2)})")
     unfl = [p for k, p in parts.items() if k not in flagged]
     with_paid = [p for p in unfl if p["paid"] is not None]
     unexpl = sorted([p for p in with_paid if not p["explained"]], key=lambda p: -abs(p["residual"]))
@@ -289,7 +294,14 @@ def main(argv: list[str] | None = None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             json.dumps(
-                {"cutoff_ms": now_ms, "flagged": flagged_rows, "parts": parts, "variants": var, "funding_by_setup": fb},
+                {
+                    "cutoff_ms": now_ms,
+                    "flagged": flagged_rows,
+                    "not_verifiable": not_verifiable,
+                    "parts": parts,
+                    "variants": var,
+                    "funding_by_setup": fb,
+                },
                 indent=1,
                 default=str,
             )

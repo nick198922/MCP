@@ -112,11 +112,15 @@ class DemoSpec:
     timeframe: str | None = None  # S17: the 1d chain only
     fill_share: float | None = None  # passport OOS fill share of a limit setup
     source: str = ""
+    # S28: the sample starts at this signal time (UTC ms); earlier rows and rows without ``signal_ts`` are outside it
+    signal_from: int | None = None
 
 
 MIN_DEMO = 30
 S3_FINAL_N = 100  # Q-20261030-3: the decision to drop S3 only on 100 trades
-S28_FLOOR_30 = -0.438  # Q-20261030-2: i.i.d. p5 of n 30, only on the check at the first 30 filled trades
+# Q-20261118-1 (decided 22.11; CHECKPOINT «Факти на 24.11», п. 4): i.i.d. p5 of n 30 of the score >= 1 band, only on the
+# check at the first 30 filled trades with a signal from 10.11 (it was -0.438 for score >= 2, Q-20261030-2)
+S28_FLOOR_30 = -0.501
 OLD_BE_VERSIONS = frozenset({"v1", "v2"})  # break-even at +30 % ROE (before v3): S3 descriptive split only
 # A limit entry that filled. ``opened_ts`` alone does not say so: the demo trader writes it at the placement and again
 # at the fill (``execution.demo_trader``, «the placement; set again to the fill time»), so a ``missed`` or ``pending``
@@ -134,14 +138,16 @@ def _fill_lost(t: Mapping[str, Any]) -> bool:
     return t.get("status") == "missed" and FILL_LOST in str(t.get("note") or "")
 
 
-# S28 from 10.11 takes score >= 1 (ADR 0007 addendum 10.11): its band and the drop threshold -0.501R for those trades
-# (Q-20261118-1, decided 22.11; docs/verification/2026-11-18-s28-band-score1.md) are not in ``DEMO`` below, which keeps
-# the score >= 2 band of 02.11. The row only says so (item 501); the label rule is not changed here.
+# S28 from 10.11 takes score >= 1 (ADR 0007 addendum 10.11, ``demo_trader.MIN_SCORE_BY_SETUP``). Its row counts only
+# the trades whose signal bar is from 10.11 00:00 UTC (CHECKPOINT «Факти на 17.11», п. 5: «для угод S28 після 10.11»;
+# the same boundary as ``scripts/verify_s40_s28_s17_sample_pace.py``) against the score >= 1 band (P1 of
+# docs/verification/2026-11-18-s28-band-score1.md; item 507). Earlier trades (score >= 2, its band and -0.438R) and
+# rows without ``signal_ts`` (their selection unknown) are outside n, the label, the fill share and the first-30 check,
+# and named in a note.
 S28_SCORE1_MS = _ms(2026, 11, 10)
-S28_SCORE1_NOTE = (
-    "смуга й поріг −0.438 цього рядка — для балу ≥ 2 (до 10.11); для угод після 10.11 (бал ≥ 1) CHECKPOINT («Факти на "
-    "17.11», п. 5) дає смугу рішення n 30 −0.797 … +0.278 (i.i.d. −0.501 … +0.177), поріг зняття на 30 заповнених "
-    "−0.501R (Q-20261118-1, рішення 22.11); у коді звіту їх не оновлено, вердикт рядка — за старою смугою"
+S28_EARLY_NOTE = (
+    "відбір бал ≥ 2 зі своєю смугою й порогом −0.438R (Q-20261030-2); не входять у n, середній R, вердикт, частку "
+    "заповнення і звірку на перших 30 заповнених"
 )
 # An ``orphaned`` trade (filled, its close never found) closed at its initial stop: P&L = -risk_usd, since the demo's
 # risk already holds both taker fees (``demo_trader._risk``). A scenario only; stop slippage would make it worse.
@@ -160,9 +166,10 @@ DEMO: tuple[DemoSpec, ...] = (
         source="verification/2026-11-01-s12-modules.md; n 100: verification/2026-11-11-s12-v4-band-n100.md",
     ),
     DemoSpec(
-        "S28", "Демо S28 (4h, лонг, лімітка)", frozenset({"v8"}),
-        {30: ((-0.438, 0.247), (-0.667, 0.397)), 50: ((-0.367, 0.174), (-0.528, 0.223)), 100: ((-0.290, 0.091), (-0.350, 0.044))},
-        fill_share=0.61, source="verification/2026-10-30-passport-s12v7-s28.md",
+        "S28", "Демо S28 (4h, лонг, лімітка; бал ≥ 1, сигнали з 10.11)", frozenset({"v8"}),
+        {30: ((-0.501, 0.177), (-0.797, 0.278)), 50: ((-0.427, 0.095), (-0.776, 0.221)), 100: ((-0.359, 0.006), (-0.660, 0.109))},
+        # fill share: the rule's 61 % stays (report of 18.11, «Що це означає»: P1 61.5 % ≈ ref 61.3 %)
+        fill_share=0.61, source="verification/2026-11-18-s28-band-score1.md (P1, бал ≥ 1)", signal_from=S28_SCORE1_MS,
     ),
     DemoSpec(
         "S17", "Демо S17 1d (лімітка)", frozenset({"v10"}),
@@ -271,14 +278,23 @@ def demo_fee_note(closed: Sequence[Mapping[str, Any]], now_ms: int) -> str | Non
 def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
     """Rows of one demo setup: mean demo R (``r_multiple``: venue P&L with fees / risk from the fill) of the closed
     trades of its current version against the band of the largest n' <= n; for a limit setup also the fill share.
+    With ``signal_from`` (S28) the sample is the current version's trades whose signal is from that moment; earlier ones
+    and ones without ``signal_ts`` stay out of every number of both rows and are named in a note (item 507).
     The ``orphaned`` trades of the current version (filled by ``now_ms``, no R) stay out of the sample; a note shows
     the mean and the label with each of them closed at its stop (``ORPHAN_STOP_R``), so an «узгоджується» resting on them
     is visible (review of item 326, remark 1)."""
     mine = [t for t in trades if _setup(t.get("setup")) == spec.setup and (spec.timeframe is None or t.get("timeframe") == spec.timeframe)]
     ver = {id(t): _versioned(t, now_ms) for t in mine}
     cur = [t for t in mine if spec.versions is None or ver[id(t)] in spec.versions]
+    other = len(_closed_r(mine, now_ms)) - len(_closed_r(cur, now_ms))
+    early: list[Mapping[str, Any]] = []  # current version, signal before ``signal_from`` (by now_ms)
+    unsigned: list[Mapping[str, Any]] = []  # current version, no signal time: selection unknown
+    if spec.signal_from is not None:
+        sig_of = {id(t): _num(t.get("signal_ts")) for t in cur}
+        early = [t for t in cur if (s := sig_of[id(t)]) is not None and s < spec.signal_from and s <= now_ms]
+        unsigned = [t for t in cur if sig_of[id(t)] is None]
+        cur = [t for t in cur if (s := sig_of[id(t)]) is not None and s >= spec.signal_from]
     closed = _closed_r(cur, now_ms)
-    other = len(_closed_r(mine, now_ms)) - len(closed)
     rs = [float(t["r_multiple"]) for t in closed]
     n = len(rs)
     mean = statistics.fmean(rs) if rs else None
@@ -287,6 +303,20 @@ def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
     notes: list[str] = row["notes"]
     if other:
         notes.append(f"закритих угод інших версій (не входять): {other}")
+    if early or unsigned:
+
+        def name(t: Mapping[str, Any]) -> str:
+            return str(t.get("symbol") or t.get("link_id")).split("/")[0]
+
+        since = _ymd_s(int(spec.signal_from or 0) // 1000)
+        text = f"поза вибіркою — угоди чинної версії із сигналом до {since}: {len(early)}"
+        if early:
+            names = ", ".join(f"{name(t)} ({t.get('status')}, сигнал {_ymd_s(int(_num(t.get('signal_ts')) or 0) // 1000)})" for t in early)
+            text += f" (закритих із R {len(_closed_r(early, now_ms))}) — {names}"
+        if unsigned:
+            names = ", ".join(f"{name(t)} ({t.get('status')})" for t in unsigned)
+            text += f"; без часу сигналу (відбір невідомий): {len(unsigned)} — {names}"
+        notes.append(f"{text}; {S28_EARLY_NOTE}" if spec.setup == "S28" else text)
     # review of item 501, remark N2: a fill reported by the venue that left no position has no P&L, so it is outside n
     lost = [t for t in cur if _fill_lost(t) and (c := _num(t.get("closed_ts"))) is not None and c <= now_ms]
     if lost:
@@ -355,18 +385,17 @@ def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
             (t for t in cur if t.get("status") in FILLED_STATUSES and (o := _num(t.get("opened_ts"))) is not None and o <= now_ms),
             key=lambda t: (_num(t.get("opened_ts")) or 0.0, str(t.get("link_id"))),
         )[:MIN_DEMO]
-        after = sum(1 for t in closed if (s := _num(t.get("signal_ts"))) is not None and s >= S28_SCORE1_MS)
-        if after:
-            notes.append(f"{S28_SCORE1_NOTE}; закритих угод рядка із сигналом після 10.11: {after} з {n}")
         closed_ids = {id(t) for t in closed}
         still = sum(1 for t in filled if id(t) not in closed_ids)
         if len(filled) == MIN_DEMO and still:
             notes.append(f"звірка на перших 30 заповнених: серед них ще відкрито (або без R) {still}, звірка — коли закриються всі")
         elif len(filled) == MIN_DEMO:
             m30 = statistics.fmean(float(t["r_multiple"]) for t in filled)
+            # the upper end: the n 30 decision band (CHECKPOINT table: «вище +0.397 на 30» for score >= 2; for
+            # score >= 1 the decision band of «Факти на 17.11», п. 5, −0.797 … +0.278)
             hi30 = decision_band(spec.bands, MIN_DEMO)["decision"][1]
             if m30 < S28_FLOOR_30:
-                what = f"нижче {S28_FLOOR_30:+.3f} → зняти S28 і повідомити власника (Q-20261030-2)"
+                what = f"нижче {S28_FLOOR_30:+.3f} → зняти S28 і повідомити власника (Q-20261030-2; поріг балу ≥ 1 — Q-20261118-1)"
             elif m30 > hi30:
                 what = f"вище {hi30:+.3f} → як у загальному правилі (окрема картка, не доказ переваги)"
             else:

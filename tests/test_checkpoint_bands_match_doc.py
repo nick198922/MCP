@@ -2,7 +2,10 @@
 and in ``analytics.checkpoint.DEMO`` (the report's constants). A silent drift would give a wrong «узгоджується» / «ні» in
 the one report of the review, so the n 30 and n 100 pairs (i.i.d. and rolling) of the table are parsed and compared with
 the code. No network. A pair the document does not give («n 100 не пораховано»; none since S12 n 100, item 318) is
-skipped explicitly and listed, so a new gap cannot pass unnoticed. A mismatch is not fixed here: the document's numbers are registered (item 249)."""
+skipped explicitly and listed, so a new gap cannot pass unnoticed. A mismatch is not fixed here: the document's numbers are registered (item 249).
+S28 is the exception (item 507): the table's row is the score >= 2 band, the code holds the score >= 1 band of «Факти на
+17.11», п. 5 and «Смуги n 50 / 100» and the -0.501R threshold («Факти на 24.11», п. 4); its fill share stays the 61 %
+of «Загальне правило демо»."""
 
 from __future__ import annotations
 
@@ -10,7 +13,7 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
-from tradedesk.analytics.checkpoint import DEMO, Band, DemoSpec
+from tradedesk.analytics.checkpoint import DEMO, S28_FLOOR_30, S28_SCORE1_MS, Band, DemoSpec
 
 DOC = Path(__file__).resolve().parent.parent / "docs/CHECKPOINT-2026-11-30.md"
 TOL = 0.0005
@@ -90,13 +93,80 @@ def compare(doc: dict[str, dict[int, Band]], specs: Iterable[DemoSpec], tol: flo
 # ------------------------------------------------------------------------------------------- the real document
 
 
+def section(text: str, heading: str) -> str:
+    """The text under ``### <heading>`` up to the next heading of the same or a higher level."""
+    m = re.search(rf"^### {re.escape(heading)}\s*$(.*?)(?=^#{{1,3}} )", text, re.MULTILINE | re.DOTALL)
+    assert m, f"section «### {heading}» not found in the CHECKPOINT document"
+    return m.group(1)
+
+
+def _item(sec: str, k: int) -> str:
+    m = re.search(rf"^{k}\. (.*)$", sec, re.MULTILINE)
+    assert m, f"item {k} not found"
+    return m.group(1)
+
+
+_SLASH = rf"\s*{_NUM} … {_NUM} / {_NUM} … {_NUM}\s*"  # «i.i.d. / ковзна» cell of «Смуги n 50 / 100»
+_S28_S1_ROW = re.compile(rf"^\|\s*\**S28 \(заповнені, бал ≥ 1[^|]*\|\s*\d+\s*\|{_SLASH}\|{_SLASH}\|", re.MULTILINE)
+
+
+_RULE_SHARE = re.compile(
+    r"^- \*\*Частка заповнення \(S28, S17\):\*\*.*частку паспорта \((\d+(?:\.\d+)?) % / (\d+(?:\.\d+)?) %\)", re.MULTILINE
+)
+
+
+def parse_s28_score1(text: str) -> tuple[dict[int, Band], float, float]:
+    """S28 for score >= 1 (trades after 10.11; item 507): ({30, 50, 100: band}, rule fill share, drop threshold).
+    n 30 from «Факти на 17.11», п. 5; n 50 / 100 from the row «S28 (заповнені, бал ≥ 1; після 10.11)» of «Смуги n 50 /
+    100»; the threshold from «Факти на 24.11», п. 4. The fill share is the rule's (line «Частка заповнення» of «Загальне
+    правило демо»): the report of 18.11 keeps 61 % (P1 61.5 % ≈ ref 61.3 %), п. 5 gives 61.5 % only as a fact about P1."""
+    p5 = _item(section(text, "Факти на 17.11 (тижневий аудит)"), 5)
+    assert p5.startswith("**S28") and "бал ≥ 1" in p5
+    n30 = _BAND[30].findall(p5)
+    assert len(n30) == 1, n30
+    a, b, c, d = (_f(x) for x in n30[0])
+    bands: dict[int, Band] = {30: ((a, b), (c, d))}
+    rows = _S28_S1_ROW.findall(section(text, "Смуги n 50 / 100 (02.11, лише читання)"))
+    assert len(rows) == 1, rows
+    v = [_f(x) for x in rows[0]]
+    bands[50] = ((v[0], v[1]), (v[2], v[3]))
+    bands[100] = ((v[4], v[5]), (v[6], v[7]))
+    p1_share = re.findall(r"частка заповнення (\d+\.\d+) %", p5)
+    assert len(p1_share) == 1, p1_share  # descriptive: P1's share, close to the rule's, not the rule
+    rule = _RULE_SHARE.findall(section(text, "Загальне правило демо (S3 — за Q-20261030-3, S28 — за Q-20261030-2, решта — так)"))
+    assert len(rule) == 1, rule
+    p4 = _item(section(text, "Факти на 24.11 (тижневий аудит)"), 4)
+    floor = re.findall(rf"\*\*{_NUM}R\*\* на 30 заповнених \(Q-20261118-1", p4)
+    assert len(floor) == 1, floor
+    return bands, float(rule[0][0]) / 100, _f(floor[0])
+
+
 def test_demo_bands_in_code_match_the_checkpoint_table():
-    doc, skips, problems = parse_doc(DOC.read_text(encoding="utf-8"))
+    text = DOC.read_text(encoding="utf-8")
+    doc, skips, problems = parse_doc(text)
     assert problems == []
     assert sorted(doc) == sorted(s.setup for s in DEMO) == sorted(["S3", "S12", "S28", "S17", "S14", "S16", "S38", "S39", "S40"])
     # every pair is given since item 318 (S12 n 100); a new gap must be added here on purpose
     assert skips == []
-    assert compare(doc, DEMO) == []
+    # the table's «Демо S28» row is the score >= 2 band (before 10.11), the code holds the score >= 1 one (item 507)
+    assert re.search(r"^\| Демо S28 [^|]*для балу ≥ 2, до 10\.11", table_section(text), re.MULTILINE)
+    s1, _share, _floor = parse_s28_score1(text)
+    assert compare(doc | {"S28": s1}, DEMO) == []
+
+
+def test_s28_code_holds_the_score1_band_fill_share_and_threshold_of_the_doc():
+    """Item 507: n 30 / 50 / 100 (i.i.d. and rolling) and the -0.501R threshold of S28 for score >= 1 are the
+    document's; the threshold is the i.i.d. p5 of n 30 (Q-20261118-1). The fill share stays the rule's 61 % (review C of
+    item 507, remark 1: Q-20261118-1 changed only the R threshold), not P1's descriptive 61.5 %."""
+    bands, share, floor = parse_s28_score1(DOC.read_text(encoding="utf-8"))
+    s28 = next(s for s in DEMO if s.setup == "S28")
+    assert sorted(s28.bands) == sorted(bands) == [30, 50, 100]
+    for n, ((il, ih), (rl, rh)) in bands.items():
+        (gil, gih), (grl, grh) = s28.bands[n]
+        assert max(abs(gil - il), abs(gih - ih), abs(grl - rl), abs(grh - rh)) <= TOL, n
+    assert abs((s28.fill_share or 0.0) - share) <= TOL and abs(share - 0.61) < 1e-9
+    assert abs(S28_FLOOR_30 - floor) <= TOL and abs(floor - bands[30][0][0]) <= TOL
+    assert s28.signal_from == S28_SCORE1_MS
 
 
 def test_s28_n30_is_the_filled_band_not_the_placements_one():

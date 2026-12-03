@@ -204,6 +204,21 @@ if [[ -s "$PARKED" ]]; then
   PARKED_NOTE="$(cut -d' ' -f1 "$PARKED" | paste -sd' ' - || true)"
   [[ -s "$PARKED" ]] || rm -f "$PARKED"
 fi
+# Waiting branches whose last commit is older than STALE_OPEN seconds no longer hold a slot in the loop
+# (scripts/agents_loop.sh, open_branches; owner 2026-11-27), so the coordinator must not count them either: on
+# 03.12 two PRs stuck for 8 h made the loop start runs that the coordinator's own limit stopped at once (idle doctor).
+STALE_OPEN="${TRADEDESK_AGENTS_STALE_OPEN_SECONDS:-21600}"
+stale_branches() {
+  local b now
+  now="$(date +%s)"
+  while read -r b; do
+    [[ -z "$b" || "$b" == *-fix-* || "$b" == "${WORK_BR:-}" ]] && continue
+    if (($(git log -1 --format=%ct "origin/$b" 2>/dev/null || echo "$now") < now - STALE_OPEN)); then
+      printf '%s\n' "$b"
+    fi
+  done < <(git branch -r --no-merged origin/main --list 'origin/agent/*' | sed 's#^ *origin/##')
+}
+STALE_NOTE="$(stale_branches | paste -sd' ' - || true)"
 
 MODE=fresh
 if [[ $DRY -eq 1 ]]; then
@@ -402,6 +417,11 @@ if [[ -n "$PARKED_NOTE" ]]; then
   PROMPT="$PROMPT
 
 PARKED: $PARKED_NOTE — work set aside until a set time (a later run resumes it). Do not take their cards or items, and do not count their branches in the work-in-progress limit."
+fi
+if [[ -n "$STALE_NOTE" ]]; then
+  PROMPT="$PROMPT
+
+STALE: $STALE_NOTE — waiting branches whose last commit is older than $((STALE_OPEN / 3600)) h. Do not count them in the work-in-progress limit (the loop does not either; their PRs stay open and scripts/pr_watch.py reports them), but still skip the cards and items they change (step 2)."
 fi
 if [[ $DRY -eq 1 ]]; then
   PROMPT="$PROMPT

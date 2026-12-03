@@ -99,26 +99,49 @@ def underlying_of(instrument: Any) -> str:
     * A Hyperliquid HIP-3 name 'dex:NAME' (a ':' and no '/') is kept whole: xyz:TSLA -> XYZ:TSLA. One dex lists many
       assets (stocks, gold), so the dex alone would read xyz:TSLA and xyz:NVDA as one asset.
     * Otherwise the leading token before '-' or '_': BTC-30OCT26-82000-C, BTC-PERPETUAL and BTC_USDC-PERPETUAL give BTC.
-
-    A name without a separator (BTCUSDT) is returned whole, so it never matches BTC: two spellings of one coin read as
-    two underlyings, which only makes the spot check stricter."""
+    * A name with none of '/', ':', '-', '_' that ends in USDT or USDC after a non-empty base (Binance / Bybit
+      spelling) gives that base: BTCUSDT -> BTC, 1000PEPEUSDT -> 1000PEPE, so a BTCUSDT spot nets with a BTC/USDT:USDT
+      perp. No other quote is guessed (ETHBTC could be ETH/BTC or ETHB/TC), so such a name, a bare USDT and a dated
+      BTCUSDT-26DEC26 (leading token BTCUSDT) stay whole; two spellings of one coin then read as two underlyings,
+      which only makes the spot check stricter. A stablecoin wrapper spelled joined reads the same way: SUSDC is S,
+      AUSDC is A, so it would net with an S / A perp; store such a token with a '/' name (SUSDC/USD) to keep it apart."""
     s = str(instrument or "").strip().upper()
     if "/" in s:
         return s.split("/", 1)[0].replace("-", ":")
     if ":" in s:
         return s
+    if joined := _joined_usd_pair(s):
+        return joined[0]
     return re.split(r"[-_]", s, maxsplit=1)[0]
+
+
+# Quote suffixes read off a name with no separator (BTCUSDT). Only these two: other quotes are ambiguous (ETHBTC).
+_JOINED_QUOTES = ("USDT", "USDC")
+
+
+def _joined_usd_pair(s: str) -> tuple[str, str] | None:
+    """(base, quote) of an upper-cased name with no '/', ':', '-' or '_' that ends in USDT / USDC after a non-empty
+    base; else None."""
+    if any(c in s for c in "/:-_"):
+        return None
+    for q in _JOINED_QUOTES:
+        if s.endswith(q) and len(s) > len(q):
+            return s[: -len(q)], q
+    return None
 
 
 def quote_of(instrument: Any) -> str | None:
     """Quote asset when the name states one: ETH/BTC -> BTC, BTC/USDT:USDT -> USDT, Deribit ETH_BTC and
-    BTC_USDC-PERPETUAL -> BTC, USDC. None when the name has no quote (BTC-PERPETUAL, a HIP-3 xyz:TSLA): its mark is
-    taken as USD, the convention of positions_add."""
+    BTC_USDC-PERPETUAL -> BTC, USDC, a joined BTCUSDT / BTCUSDC -> USDT / USDC (see ``underlying_of``). None when the
+    name has no quote (BTC-PERPETUAL, a HIP-3 xyz:TSLA, ETHBTC): its mark is taken as USD, the convention of
+    positions_add."""
     s = str(instrument or "").strip().upper()
     if "/" in s:
         return s.split("/", 1)[1].split(":", 1)[0] or None
     if ":" in s:
         return None
+    if joined := _joined_usd_pair(s):
+        return joined[1]
     head = s.split("-", 1)[0]
     if "_" not in head:
         return None

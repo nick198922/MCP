@@ -111,7 +111,7 @@ def _leg(instrument, kind, mark=None, delta=1.0):
         ([_leg("ETH-30OCT26-3000-C", "option", 0.05), _leg("ETH/BTC", "spot", 0.035), _leg("ETH/USDC", "spot", 3000.0)], 3000.0, None),
         ([_leg("ETH_USDC-PERPETUAL", "perp", 3001.0)], 3001.0, None),
         # item 515: spot before perp before future, whatever the order (a dated future's mark carries its basis)
-        ([_leg("BTC-27MAR26", "future", 90000.0), _leg("BTC/USDT:USDT", "perp", 83000.0)], 83000.0, None),
+        ([_leg("BTC-27MAR26", "future", 84000.0), _leg("BTC/USDT:USDT", "perp", 83000.0)], 83000.0, None),
         ([_leg("BTC/USDT:USDT", "perp", 83000.0), _leg("BTC/USDC", "spot", 82900.0)], 82900.0, None),
         ([_leg("BTC-27MAR26", "future", 90000.0), _leg("BTC-30OCT26-82000-C", "option", 0.07)], 90000.0, None),
         # item 515: USDT0 (Hyperliquid's bridged USDT) is a USD quote
@@ -154,6 +154,39 @@ def test_spot_basis_legs_without_delta_are_named_not_zero():
     # names are capped at ten
     many = spot_basis([_leg("BTC/USDT:USDT", "perp", 83000.0)] + [{**opt, "id": i} for i in range(12)])
     assert "and 2 more" in many["partial"] and "(id 9)" in many["partial"] and "(id 10)" not in many["partial"]
+    assert "original opened_ts" in many["partial"]
+
+
+def test_spot_basis_only_zero_delta_legs_beside_legs_without_delta_is_unknown():
+    # Review 515, remark 1: a spot leg with delta 0 beside a 5 BTC perp without delta gave total_pnl 0.0 for -10 %.
+    spot = _leg("BTC/USDC", "spot", 80000.0, delta=0.0)
+    perp = {**_leg("BTC/USDT:USDT", "perp", 80000.0, delta=None), "size": 5.0, "id": 2}
+    for ref in (None, 80000.0):
+        out = spot_basis([spot, perp], ref)
+        assert out["problem_field"] == "delta" and out["partial"] is None
+        assert out["problem"].startswith("1 of 2 open positions have no delta stored (BTC/USDT:USDT (id 2)) and the others")
+        assert "original opened_ts" in out["problem"]
+    # a gamma on the leg with a delta is a spot exposure: partial, not unknown
+    out = spot_basis([{**spot, "gamma": 0.001}, perp])
+    assert out["problem"] is None and out["partial"] is not None
+
+
+def test_spot_basis_warns_when_stored_linear_marks_diverge():
+    # Review 515, remark 2: an old spot mark of 40000 beat a perp marked 83000 without a word.
+    legs = [_leg("BTC/USDC", "spot", 40000.0, delta=0.0), _leg("BTC/USDT:USDT", "perp", 83000.0)]
+    out = spot_basis(legs)
+    assert out["spot"] == 40000.0 and out["source"] == "mark of BTC/USDC (spot)"  # the order is unchanged
+    assert "differ by 107.5% (BTC/USDC 40000, BTC/USDT:USDT 83000)" in out["warning"]
+    assert spot_basis(legs, 83000.0)["warning"] is None  # an explicit spot does not use the marks
+    near = [_leg("BTC/USDC", "spot", 80000.0, delta=0.0), _leg("BTC/USDT:USDT", "perp", 84000.0)]  # exactly 5 %
+    assert spot_basis(near)["warning"] is None
+    # only USD marks of the same underlying count: an ETH/BTC mark or an ETH perp is not compared with a BTC spot
+    other = [
+        _leg("BTC/USDT:USDT", "perp", 83000.0),
+        _leg("ETH/BTC", "spot", 0.035, delta=0.0),
+        _leg("ETH/USDT:USDT", "perp", 3000.0, delta=0.0),
+    ]
+    assert spot_basis(other)["warning"] is None
 
 
 @pytest.mark.parametrize(
@@ -424,6 +457,61 @@ async def test_positions_risk_some_legs_without_delta_are_named(state, tmp_path)
         assert env["ok"] is True and env["missing"] == []
         assert env["data"]["scenarios"][0]["pnl_usd"] == pytest.approx(2 * 1.0 * 8000.0)  # the perp only
         assert any("1 of 2 open positions have no delta stored (BTC-30OCT26-82000-C (id 2))" in w for w in env["warnings"])
+        # Review 515, remark 4: scenarios without a spot move do not use the delta, so no partial warning
+        vol_only = await _call(srv, "positions_risk", scenarios=[{"d_spot_pct": 0.0, "d_vol_points": 1.0}])
+        assert vol_only["missing"] == [] and vol_only["warnings"] == []
+        assert vol_only["data"]["scenarios"][0]["pnl_usd"] == pytest.approx(200.0)
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_partial_cover_over_two_underlyings_warns_twice(state, tmp_path):
+    # Review 515, remark 4: partial delta cover and a reference_spot over BTC and ETH must both be warned about.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="long", size=1.0, mark=80000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="ETH/USDT:USDT", kind="perp", side="long", size=1.0, mark=3000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="BTC-30OCT26-82000-C", kind="option", side="long", size=1.0, mark=0.07, vega=100.0)
+        env = await _call(srv, "positions_risk", reference_spot=80000.0, scenarios=SPOT_UP)
+        assert env["ok"] is True and env["missing"] == []
+        assert env["data"]["scenarios"][0]["pnl_usd"] == pytest.approx(2 * 8000.0)
+        assert any("several underlyings (BTC, ETH)" in w for w in env["warnings"])
+        assert any("1 of 3 open positions have no delta stored (BTC-30OCT26-82000-C (id 3))" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_zero_delta_legs_beside_legs_without_delta_is_null(state, tmp_path):
+    # Review 515, remark 1: this book answered pnl_usd 0.0 for a -10 % move, with only a "partial" warning.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        await _call(srv, "positions_add", instrument="BTC/USDC", kind="spot", side="long", size=1.0, mark=80000.0, delta=0.0)
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="long", size=5.0, mark=80000.0)
+        env = await _call(srv, "positions_risk", scenarios=[{"d_spot_pct": -0.10, "d_vol_points": 0.0}])
+        assert env["ok"] is True and env["data"]["scenarios"][0]["pnl_usd"] is None
+        assert [m["field"] for m in env["missing"]] == ["delta"]
+        assert any("pnl_usd null" in w and "the others have delta and gamma 0" in w and "(id 2)" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_warns_when_stored_linear_marks_diverge(state, tmp_path):
+    # Review 515, remark 2: an old spot holding marked 40000 set the spot beside a perp marked 83000, without a word.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        await _call(srv, "positions_add", instrument="BTC/USDC", kind="spot", side="long", size=1.0, mark=40000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="short", size=1.0, mark=83000.0, delta=1.0)
+        env = await _call(srv, "positions_risk", scenarios=SPOT_UP)
+        assert env["ok"] is True and env["missing"] == []
+        assert env["data"]["reference_spot"] == 40000.0 and env["data"]["reference_spot_source"] == "mark of BTC/USDC (spot)"
+        assert any("differ by 107.5%" in w and "pass reference_spot" in w for w in env["warnings"])
+        given = await _call(srv, "positions_risk", reference_spot=83000.0, scenarios=SPOT_UP)
+        assert given["warnings"] == []
+        vol_only = await _call(srv, "positions_risk", scenarios=[{"d_spot_pct": 0.0, "d_vol_points": 1.0}])
+        assert vol_only["warnings"] == []
     finally:
         await rt.aclose()
 

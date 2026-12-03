@@ -79,6 +79,17 @@ LINEAR_KINDS = ("spot", "perp", "future")
 USD_QUOTES = frozenset({"USD", "USDT", "USDT0", "USDC", "USDE", "USDH", "FDUSD"})
 
 
+# Stored marks of the linear legs of one underlying that differ by more than this (highest / lowest - 1) get a warning:
+# a mark is entered by hand with positions_add and never refreshed, so an old spot holding can sit far from a new perp.
+MARK_DIVERGENCE = 0.05
+
+# How to give a position its delta: the store has no update, so it is closed and added again.
+_READD = (
+    "close them and add them again with delta (positions_close, then positions_add with the original opened_ts, or the "
+    "new row reads as opened now; the closed row stays in the history)"
+)
+
+
 def underlying_of(instrument: Any) -> str:
     """Underlying asset of an instrument name, upper-cased.
 
@@ -138,14 +149,16 @@ def spot_basis(positions: Iterable[dict[str, Any]], reference_spot: float | None
     not all, legs have no delta, else None).
 
     * Every open leg moves with spot (perp, future, spot and option alike), so a leg with no delta stored (None, not an
-      explicit 0) has an unknown spot move, not a zero one. When no leg has a delta, spot scenarios cannot be computed
-      (``problem``, whatever the spot). When some legs have one, spot scenarios cover only those legs (``partial``).
+      explicit 0) has an unknown spot move, not a zero one. When no leg has a delta, or every leg that has one has delta
+      and gamma 0, spot scenarios cannot be computed (``problem``, whatever the spot). Otherwise, when some legs lack a
+      delta, spot scenarios cover only the others (``partial``).
     * An explicit ``reference_spot`` is always used; legs on several underlyings get a warning, because every leg then
       gets the same USD move.
     * Otherwise a spot is derived only from the stored mark of a spot / perp / future leg (in that order of preference:
       a dated future's mark carries its basis) when every spot-sensitive leg has that one underlying. An option's mark
       is its premium, never the underlying's price, and the mark of a pair quoted in another coin (ETH/BTC) is not a
-      USD price either.
+      USD price either. When the USD marks of that underlying's spot / perp / future legs differ by more than
+      ``MARK_DIVERGENCE``, the spot is still taken in that order, with a ``warning``.
     """
     legs = _legs(positions)
     sensitive = [p for p in legs if _spot_sensitive(p)]
@@ -163,18 +176,23 @@ def spot_basis(positions: Iterable[dict[str, Any]], reference_spot: float | None
     }
     if reference_spot is not None:
         out.update(spot=float(reference_spot), source="reference_spot")
-    if legs and len(no_delta) == len(legs):
+    # Review 515, remark 1: when every leg with a delta has delta and gamma 0, the covered part moves by exactly 0, and
+    # a spot leg with delta 0 beside a 5 BTC perp without delta read as a flat book.
+    if no_delta and not any(_spot_sensitive(p) for p in legs if _f(p.get("delta")) is not None):
         out["problem_field"] = "delta"
-        out["problem"] = (
-            f"no open position has a delta stored ({_leg_names(no_delta)}), so the PnL of a spot move is unknown, not "
-            "zero; close them and add them again with delta (positions_close, positions_add)"
+        who = (
+            f"no open position has a delta stored ({_leg_names(no_delta)})"
+            if len(no_delta) == len(legs)
+            else f"{len(no_delta)} of {len(legs)} open positions have no delta stored ({_leg_names(no_delta)}) and the "
+            "others have delta and gamma 0"
         )
+        out["problem"] = f"{who}, so the PnL of a spot move is unknown, not zero; {_READD}"
         return out
     if no_delta:
         out["partial"] = (
             f"{len(no_delta)} of {len(legs)} open positions have no delta stored ({_leg_names(no_delta)}): spot-move "
             "pnl_usd leaves out their delta term (their stored gamma, vega and theta still count), so it covers only "
-            "part of the spot exposure; close them and add them again with delta (positions_close, positions_add)"
+            f"part of the spot exposure; {_READD}"
         )
     if reference_spot is not None:
         if len(unds) > 1:
@@ -194,19 +212,31 @@ def spot_basis(positions: Iterable[dict[str, Any]], reference_spot: float | None
         )
         return out
     und = unds[0]
-    for kind in LINEAR_KINDS:  # spot before perp before future; within a kind, the first leg (newest first from the store)
-        for p in legs:
-            mark = _f(p.get("mark"))
-            usd = (quote := quote_of(p.get("instrument"))) is None or quote in USD_QUOTES
-            if p.get("kind") == kind and underlying_of(p.get("instrument")) == und and usd and mark and mark > 0:
-                out.update(spot=mark, source=f"mark of {p.get('instrument')} ({kind})")
-                return out
-    out["problem_field"] = "reference_spot"
-    out["problem"] = (
-        f"no perp / future / spot position on {und or 'the underlying'} carries a mark in USD (an option's mark is its "
-        "premium, and a pair quoted in another coin such as ETH/BTC is not a USD price); pass reference_spot (the "
-        "underlying's price in USD)"
-    )
+    linear: list[tuple[dict[str, Any], float]] = []  # (leg, USD mark) of the spot / perp / future legs of und
+    for p in legs:
+        mark = _f(p.get("mark"))
+        usd = (quote := quote_of(p.get("instrument"))) is None or quote in USD_QUOTES
+        if p.get("kind") in LINEAR_KINDS and underlying_of(p.get("instrument")) == und and usd and mark and mark > 0:
+            linear.append((p, mark))
+    if not linear:
+        out["problem_field"] = "reference_spot"
+        out["problem"] = (
+            f"no perp / future / spot position on {und or 'the underlying'} carries a mark in USD (an option's mark is its "
+            "premium, and a pair quoted in another coin such as ETH/BTC is not a USD price); pass reference_spot (the "
+            "underlying's price in USD)"
+        )
+        return out
+    # spot before perp before future; within a kind, the first leg (newest first from the store): min keeps the first
+    p, mark = min(linear, key=lambda pm: LINEAR_KINDS.index(pm[0]["kind"]))
+    out.update(spot=mark, source=f"mark of {p.get('instrument')} ({p['kind']})")
+    (lo, lo_mark), (hi, hi_mark) = min(linear, key=lambda pm: pm[1]), max(linear, key=lambda pm: pm[1])
+    if hi_mark > lo_mark * (1 + MARK_DIVERGENCE):  # review 515, remark 2: an old spot mark beat a fresh perp silently
+        out["warning"] = (
+            f"stored marks of the {und} spot / perp / future positions differ by {hi_mark / lo_mark - 1:.1%} "
+            f"({lo.get('instrument')} {lo_mark:g}, {hi.get('instrument')} {hi_mark:g}): spot scenarios use {mark:g} from "
+            f"{p.get('instrument')}, a mark entered with positions_add, not a live price, so it may be stale (a dated "
+            "future's mark also carries its basis); pass reference_spot (the underlying's current price in USD)"
+        )
     return out
 
 

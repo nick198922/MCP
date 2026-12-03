@@ -243,6 +243,17 @@ def test_an_option_past_its_expiry_is_out_of_rule_2_and_named_for_closing(journa
     assert "Прострочені" not in jt.build_reply(trade("/trade BTC long 84000 size 0.05 stop 82000"), 99, NOW, [])
 
 
+def test_the_expired_line_names_at_most_ten_ids_and_counts_the_rest():
+    def line(n):
+        return jt.expired_line({"expired": [{"id": i, "symbol": f"BTC-17OCT26-{i}-C"} for i in range(1, n + 1)]})
+
+    tail = " (опціони після експірації, у ризик правила 2 не входять)."
+    assert line(10) == "Прострочені в журналі, закрийте: id 1, 2, 3, 4, 5, 6, 7, 8, 9, 10" + tail  # exactly 10: no suffix
+    assert line(11) == "Прострочені в журналі, закрийте: id 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 …ще 1" + tail
+    assert line(47).endswith("id 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 …ще 37" + tail) and ", 11" not in line(47)
+    assert jt.expired_line({"expired": []}) is None and jt.expired_line(None) is None
+
+
 def test_rules_2_4_5_unknown_without_a_stop_or_the_journal(journal_db, monkeypatch):
     seed(journal_db, {"symbol": "SOLUSDT", "opened": NOW - H, "tags": ["bybit", "import", "linear"]})  # an import: no stop
     out = jt.handle("/trade ETH short 2400 size 0.1", journal_db, NOW)

@@ -182,6 +182,9 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "Etherscan V2 verified source (contract/getsourcecode, all seven EVM chains, needs ETHERSCAN_API_KEY in "
             "the server environment) under the same rule: the worse verdict wins, Etherscan's explicit 'not "
             "verified' fails, a pass vs fail split is listed in `source_verification.disagreements` and `warnings`. "
+            "That 'not verified' reflects only Etherscan's own verification database (Etherscan-family explorers): "
+            "a contract verified only elsewhere (e.g. Sourcify, Blockscout or Routescan) may still fail here, and "
+            "`warnings` then say to check other verifiers by hand. "
             "It covers the queried address only: for a proxy (source_verification.proxy, implementation) the "
             "implementation's source is not checked. Without an Etherscan answer (no key or a failed request, "
             "shown in `missing`) open_source keeps the GoPlus verdict alone and sources.etherscan is unknown. "
@@ -288,6 +291,13 @@ def register(server: MCPServer, rt: Runtime) -> None:
         else:
             if es["verified"] is None:
                 b.warn("Etherscan's source answer was not recognised, so its open_source verdict is unknown.")
+            elif es["verified"] is False:
+                b.warn(
+                    "Etherscan answered 'not verified', so open_source fails; that reflects only Etherscan's own "
+                    "verification database: a contract verified only on another verifier (e.g. Sourcify, Blockscout "
+                    "or Routescan) may still show as not verified here. Check other verifiers by hand before "
+                    "rejecting the token on open_source alone; if no verifier has the source, treat the code as closed."
+                )
             if es["proxy"] is True:
                 b.warn(
                     "Etherscan detects a proxy: open_source covers the proxy's own code only; the implementation's "

@@ -23,6 +23,8 @@ DAY = 86_400_000
 T = cp._ms(2026, 10, 18)  # a carry entry cycle
 NOW = cp._ms(2026, 11, 2, 12)
 V9 = cp._ms(2026, 10, 31, 10)  # after S12's v9 epoch
+S1 = cp._ms(2026, 11, 12)  # S28 with score >= 1: its row counts signals from 10.11 only (item 507)
+NOW_S1 = cp._ms(2026, 12, 3)
 BENCH = json.loads((Path(__file__).resolve().parent.parent / "docs/paper/bench.json").read_text(encoding="utf-8"))
 
 
@@ -43,8 +45,10 @@ def test_decision_band_takes_largest_n_prime_and_the_wider_end():
     s28 = next(s for s in cp.DEMO if s.setup == "S28").bands
     assert cp.decision_band(s28, 45)["n_ref"] == 30
     b = cp.decision_band(s28, 120)
-    assert b["n_ref"] == 100 and b["decision"] == (-0.350, 0.091)  # rolling lower end, i.i.d. upper end
+    assert b["n_ref"] == 100 and b["decision"] == (-0.660, 0.109)  # score >= 1: both ends rolling
     assert cp.decision_band(s28, 3)["n_ref"] == 30  # below every n: shown, verdict stays «рано»
+    s17 = next(s for s in cp.DEMO if s.setup == "S17").bands
+    assert cp.decision_band(s17, 100)["decision"] == (-0.217, 0.229)  # rolling lower end, i.i.d. upper end
 
 
 def test_demo_labels_early_consistent_and_no():
@@ -76,18 +80,18 @@ def test_demo_keeps_the_current_version_and_timeframe_only():
 
 def test_s28_first_30_floor_and_fill_share():
     s28 = next(s for s in cp.DEMO if s.setup == "S28")
-    first = [_trade(i, "S28", -0.5, rest_until=V9, opened=V9 + i * H) for i in range(30)]
-    later = [_trade(30 + i, "S28", 0.5, rest_until=V9, opened=V9 + (30 + i) * H) for i in range(4)]
-    rows = cp.demo_forward(s28, later + first, NOW)  # order of the input does not matter: by entry time
+    first = [_trade(i, "S28", -0.6, rest_until=S1, opened=S1 + i * H) for i in range(30)]
+    later = [_trade(30 + i, "S28", 0.5, rest_until=S1, opened=S1 + (30 + i) * H) for i in range(4)]
+    rows = cp.demo_forward(s28, later + first, NOW_S1)  # order of the input does not matter: by entry time
     main, fill = rows
-    assert main["n"] == 34 and main["verdict"] == cp.OK  # whole sample: general rule, band n' 30
-    assert any("перших 30" in x and "-0.500" in x and "зняти S28" in x for x in main["notes"])
+    assert main["n"] == 34 and main["verdict"] == cp.OK  # whole sample: general rule, band n' 30 (−0.797 … +0.278)
+    assert any("перших 30" in x and "-0.600" in x and "нижче -0.501 → зняти S28" in x for x in main["notes"])
     assert fill["key"] == "demo:S28:fill" and fill["n"] == 34 and fill["side"] == "вище"  # all filled: CI ≈ [0.90; 1] ∌ 61 %
     missed = [
         {"link_id": f"m{i}", "setup": "S28", "timeframe": "4h", "status": "missed", "signal_ts": V9, "rest_until": V9 + H}
         for i in range(40)
     ]
-    fill = cp.fill_forward(s28, missed[:20] + first[:10], NOW)
+    fill = cp.fill_forward(s28, missed[:20] + first[:10], NOW_S1)
     assert (fill["n"], fill["verdict"], fill["side"]) == (30, cp.NO, "нижче")  # 10 / 30, CI excludes 61 %
     pending = [dict(m, rest_until=NOW + DAY) for m in missed]  # deadline not passed: not counted
     assert cp.fill_forward(s28, pending, NOW)["n"] == 0
@@ -95,10 +99,10 @@ def test_s28_first_30_floor_and_fill_share():
 
 def test_s28_first_30_filled_waits_while_one_is_still_open():
     s28 = next(s for s in cp.DEMO if s.setup == "S28")
-    first = [_trade(i, "S28", -0.5, rest_until=V9, opened=V9 + i * H) for i in range(30)]
+    first = [_trade(i, "S28", -0.5, rest_until=S1, opened=S1 + i * H) for i in range(30)]
     first[3] = dict(first[3], status="open", closed_ts=None, r_multiple=None)  # an early filled trade still open
-    later = [_trade(30 + i, "S28", 0.5, rest_until=V9, opened=V9 + (30 + i) * H) for i in range(4)]
-    main = cp.demo_forward(s28, first + later, NOW)[0]
+    later = [_trade(30 + i, "S28", 0.5, rest_until=S1, opened=S1 + (30 + i) * H) for i in range(4)]
+    main = cp.demo_forward(s28, first + later, NOW_S1)[0]
     assert main["n"] == 33  # whole sample: closed trades only
     assert any("ще відкрито (або без R) 1" in x for x in main["notes"])
     assert not any("за часом входу:" in x for x in main["notes"])  # the 31st trade does not stand in for the open one
@@ -223,9 +227,9 @@ def test_fill_share_counts_a_resting_limit_whose_fill_left_no_position():
     only_expired = cp.fill_forward(s28, [expired], NOW)
     assert only_expired["metric"] == pytest.approx(0.0) and not any("позиції вже не було" in x for x in only_expired["notes"])
     # the S28 first-30 rule is unchanged: a lost fill (no R) is not one of the first 30 filled trades
-    first = [_trade(i, "S28", -0.5, rest_until=V9, opened=V9 + i * H) for i in range(30)]
-    early_lost = lost[0] | {"opened_ts": V9 - 2 * H}
-    main = cp.demo_forward(s28, [early_lost, *first], NOW)[0]
+    first = [_trade(i, "S28", -0.5, rest_until=S1, opened=S1 + i * H) for i in range(30)]
+    early_lost = lost[0] | {"signal_ts": S1 - 8 * H, "opened_ts": S1 - 2 * H}
+    main = cp.demo_forward(s28, [early_lost, *first], NOW_S1)[0]
     assert any("за часом входу: -0.500" in x for x in main["notes"])
 
 
@@ -251,26 +255,67 @@ def test_demo_row_names_a_fill_without_position_outside_its_sample():
 def test_s28_first_30_filled_skips_pending_rows_with_a_placement_time():
     """Item 501: a ``pending`` S28 limit has ``opened_ts`` (its placement) but no fill: it is not one of the first 30."""
     s28 = next(s for s in cp.DEMO if s.setup == "S28")
-    first = [_trade(i, "S28", -0.5, rest_until=V9, opened=V9 + i * H) for i in range(30)]
-    early_pending = {"link_id": "p0", "setup": "S28", "timeframe": "4h", "status": "pending", "signal_ts": V9 - 9 * H}
-    early_pending |= {"opened_ts": V9 - H, "rest_until": NOW + DAY}  # placed before every fill, not filled
-    main = cp.demo_forward(s28, [early_pending, *first], NOW)[0]
+    first = [_trade(i, "S28", -0.5, rest_until=S1, opened=S1 + i * H) for i in range(30)]
+    early_pending = {"link_id": "p0", "setup": "S28", "timeframe": "4h", "status": "pending", "signal_ts": S1 - 9 * H}
+    early_pending |= {"opened_ts": S1 - H, "rest_until": NOW_S1 + DAY}  # placed before every fill, not filled
+    main = cp.demo_forward(s28, [early_pending, *first], NOW_S1)[0]
     assert any("за часом входу: -0.500" in x for x in main["notes"])  # checked on the 30 fills
     assert not any("ще відкрито" in x for x in main["notes"])
 
 
-def test_s28_row_names_the_score1_band_it_does_not_apply():
-    """Item 501: S28 trades after 10.11 are score >= 1, whose band and the -0.501R threshold (Q-20261118-1) the row's
-    code does not hold; the row says so and keeps its label. Trades before 10.11 get no such note."""
+def test_s28_first_30_between_the_score1_and_score2_floors_is_within():
+    """Item 507: S28 trades from 10.11 are score >= 1; the first-30 check takes -0.501R (Q-20261118-1), not the score >= 2
+    -0.438R, and the upper end of the n 30 decision band +0.278 («Факти на 17.11», п. 5)."""
     s28 = next(s for s in cp.DEMO if s.setup == "S28")
-    now = cp._ms(2026, 11, 28)
-    late = [_trade(i, "S28", -0.9, opened=cp._ms(2026, 11, 14) + i * H) for i in range(2)]
-    r = cp.demo_forward(s28, late, now)[0]
-    note = next(x for x in r["notes"] if x.startswith("смуга й поріг"))
-    assert "−0.501R (Q-20261118-1" in note and "−0.797 … +0.278" in note and "із сигналом після 10.11: 2 з 2" in note
-    assert r["verdict"] == cp.EARLY and r["band"]["iid"] == (-0.438, 0.247)  # label and band unchanged
-    early = cp.demo_forward(s28, [_trade(0, "S28", -0.9)], now)[0]  # signal 31.10: score >= 2 era
-    assert not any(x.startswith("смуга й поріг") for x in early["notes"])
+    first = [_trade(i, "S28", -0.47, rest_until=S1, opened=S1 + i * H) for i in range(30)]
+    main = cp.demo_forward(s28, first, NOW_S1)[0]
+    assert (main["n"], main["verdict"], main["band"]["iid"], main["band"]["decision"]) == (30, cp.OK, (-0.501, 0.177), (-0.797, 0.278))
+    assert any(x.endswith("за часом входу: -0.470, у межах") for x in main["notes"])
+    assert not any("зняти S28" in x for x in main["notes"])  # -0.438 would have printed it
+    assert not any("на межі" in x for x in main["notes"])  # inside the i.i.d. band too
+    high = cp.demo_forward(s28, [dict(t, r_multiple=0.3) for t in first], NOW_S1)[0]
+    assert any("за часом входу: +0.300, вище +0.278 → як у загальному правилі" in x for x in high["notes"])
+    assert (high["verdict"], high["side"]) == (cp.NO, "вище")
+
+
+def test_s28_sample_is_signals_from_10_11_earlier_ones_are_named_outside_it():
+    """Item 507: rows of S28's current version whose signal is before 10.11 (score >= 2) or unknown are outside n, the
+    mean, the label, the fill share and the first-30 check; the row names them with their count."""
+    s28 = next(s for s in cp.DEMO if s.setup == "S28")
+    late = [_trade(i, "S28", -0.2, rest_until=S1, opened=S1 + i * H, symbol=f"NEW{i}/USDT:USDT") for i in range(30)]
+    # score >= 2 era (signal 31.10): entered before every late trade, so it would lead the first 30 if it counted
+    early = [_trade(i, "S28", 3.0, rest_until=V9, symbol=f"OLD{i}/USDT:USDT") for i in range(3)]
+    early_missed = {"link_id": "om", "setup": "S28", "timeframe": "4h", "status": "missed", "symbol": "OLDM/USDT:USDT"}
+    early_missed |= {"signal_ts": V9, "opened_ts": V9 + H, "rest_until": V9 + 2 * H, "closed_ts": V9 + 2 * H}
+    unsigned = _trade(40, "S28", 5.0, rest_until=S1, opened=S1 + 40 * H, symbol="NOSIG/USDT:USDT", signal_ts=None)
+    main, fill = cp.demo_forward(s28, [*early, early_missed, unsigned, *late], NOW_S1)
+    base_main, base_fill = cp.demo_forward(s28, late, NOW_S1)
+    assert (main["n"], main["verdict"]) == (base_main["n"], base_main["verdict"]) == (30, cp.OK)
+    assert main["metric"] == pytest.approx(base_main["metric"]) == pytest.approx(-0.2)
+    assert (fill["n"], fill["metric"]) == (base_fill["n"], base_fill["metric"]) == (30, pytest.approx(1.0))
+    assert any(x.endswith("за часом входу: -0.200, у межах") for x in main["notes"])
+    note = next(x for x in main["notes"] if x.startswith("поза вибіркою — угоди чинної версії"))
+    assert "із сигналом до 2026-11-10: 4 (закритих із R 3) — OLD0 (closed, сигнал 2026-10-31)" in note
+    assert "OLDM (missed, сигнал 2026-10-31)" in note and "без часу сигналу (відбір невідомий): 1 — NOSIG (closed)" in note
+    assert "бал ≥ 2" in note and "−0.438R" in note and "частку заповнення" in note and "NEW" not in note
+    assert not any("інших версій" in x for x in main["notes"])  # all v8: not another version
+    assert not any(x.startswith("поза вибіркою — угоди") for x in base_main["notes"])
+    # a report dated before 10.11: no score >= 1 trade yet, the earlier ones are named, nothing is counted
+    before = cp.demo_forward(s28, [*early, *late], NOW)[0]
+    assert before["n"] == 0 and any(": 3 (закритих із R 3)" in x for x in before["notes"])
+
+
+def test_s28_signal_exactly_at_10_11_0000_utc_is_inside_the_sample():
+    """Review C of item 507: the boundary is inclusive (signal bar opening at 2026-11-10 00:00 UTC counts); one
+    millisecond earlier is outside it and named."""
+    s28 = next(s for s in cp.DEMO if s.setup == "S28")
+    assert cp.S28_SCORE1_MS == cp._ms(2026, 11, 10) == s28.signal_from
+    edge = _trade(0, "S28", 0.4, opened=S1, rest_until=S1, signal_ts=cp.S28_SCORE1_MS, symbol="EDGE/USDT:USDT")
+    prior = _trade(1, "S28", -0.9, opened=S1 + H, rest_until=S1, signal_ts=cp.S28_SCORE1_MS - 1, symbol="PRIOR/USDT:USDT")
+    main = cp.demo_forward(s28, [edge, prior], NOW_S1)[0]
+    assert main["n"] == 1 and main["metric"] == pytest.approx(0.4)
+    note = next(x for x in main["notes"] if x.startswith("поза вибіркою — угоди чинної версії"))
+    assert ": 1 (закритих із R 1) — PRIOR (closed, сигнал 2026-11-09)" in note and "EDGE" not in note
 
 
 def test_open_questions_parse_and_note():

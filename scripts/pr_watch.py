@@ -298,7 +298,23 @@ def hand_back(pr: dict, failed: str, now: datetime) -> bool:
     return True
 
 
-def message(pr: dict, kind: str, detail: str, held: bool = False) -> str:
+def why_stale(ready: bool, check_runs: list[dict], merge_note: str) -> str:
+    """What keeps a PR from the automatic merge, as far as the watch can see: told with the stale message and kept in
+    pr_watch.json, which the doctor can read (it has no GitHub access: PR #1735, 02–03.12, could not be explained)."""
+    if not ready:
+        return "немає позначки «ready»"
+    if not check_runs:
+        return "CI не запускався на останньому коміті"
+    bad = failed_checks(check_runs)
+    if bad:
+        return f"CI червоний: {', '.join(bad)}"
+    if not all_passed(check_runs):
+        waiting = sorted({c.get("name", "?") for c in check_runs if c.get("status") != "completed"})
+        return f"CI не завершився: {', '.join(waiting) or '?'}"
+    return f"злиття не вдалося: {merge_note or '?'}"
+
+
+def message(pr: dict, kind: str, detail: str, held: bool = False, why: str = "") -> str:
     title = f"#{pr['number']} {pr.get('title', '')}".strip()
     if kind == "conflict":
         return f"⚔️ <b>Конфлікт з main у PR</b> {title}: {detail}. Сам не розвʼязав, потрібен Claude або агенти."
@@ -306,7 +322,8 @@ def message(pr: dict, kind: str, detail: str, held: bool = False) -> str:
         return f"🔴 <b>CI впав у PR</b> {title}: {detail} (і після перезапуску). Автозлиття не буде, доки не виправлять."
     if held:
         return f"⏳ <b>PR чекає рев'ю Claude</b> {detail} год (код демо-трейдера або правила злиття): {title}."
-    return f"⏳ <b>PR застряг</b> {detail} год без руху, хоча мав злитись сам: {title}."
+    reason = f" Причина: {why}." if why else ""
+    return f"⏳ <b>PR застряг</b> {detail} год без руху, хоча мав злитись сам: {title}.{reason}"
 
 
 def watch(
@@ -362,13 +379,16 @@ def watch(
             if verdict == "fixed":
                 new_state[str(pr["number"])] = told
                 continue
+        merge_note = ""
         if ready and all_passed(check_runs):
             try:
                 result = merge(call, repo, pr["number"], sha)  # a 'claude:' hold waits for scripts/trader_review.py
+                merge_note = result
                 print(result)
                 if result.startswith(f"PR #{pr['number']} merged"):
                     continue
             except RuntimeError as e:  # e.g. merged meanwhile by the workflow, or a conflict: the stale check tells
+                merge_note = str(e)[:200]
                 print(e, file=sys.stderr)
         rerun = failed_run_ids(check_runs) if ready and not told.get("rerun") else []
         if ready and told.get("rerun") and rerun_due(told, now):
@@ -384,10 +404,14 @@ def watch(
             new_state[str(pr["number"])] = told
             continue
         for kind, detail in findings(pr, check_runs, now):
+            why = why_stale(ready, check_runs, merge_note) if kind == "stale" else ""
+            if why:
+                told["why"] = why  # refreshed on every pass, also after the message went out
+                print(f"PR #{pr['number']} ({ref}) stale: {why}")
             if kind in told["kinds"]:
                 continue
             hold = kind == "stale" and classify(pr_files(call, repo, pr["number"])).startswith("claude:")
-            out.append((message(pr, kind, detail, hold), pr["html_url"]))
+            out.append((message(pr, kind, detail, hold, why), pr["html_url"]))
             told["kinds"].append(kind)
         failed = failed_checks(check_runs)
         if (

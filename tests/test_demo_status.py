@@ -271,3 +271,21 @@ async def test_demo_status_skips_a_corrupt_row_with_a_warning(tmp_path):
     s3 = next(s for s in env["data"]["setups"] if s["setup"] == "S3")
     assert s3["n"] == 30  # the corrupt row is left out, the rest answers
     assert any("1 stored demo_trade rows skipped" in w for w in env["warnings"])
+
+
+async def test_demo_status_description_names_the_s28_signal_from_filter(tmp_path):
+    """Review C of item 507, remark 2: the compact answer has no S28 name or notes, so the description must say that
+    S28's n, mean_r and fill count only signals from 10.11 (score >= 1); the date and threshold are the code's."""
+    rt = demo_rt(str(tmp_path / "demo.sqlite"))
+    try:
+        srv, _ = build_server(rt)
+        desc = next(t.description or "" for t in await srv.list_tools() if t.name == "demo_status")
+    finally:
+        await rt.aclose()
+    since = datetime.fromtimestamp(cp.S28_SCORE1_MS / 1000, UTC).strftime("%Y-%m-%d %H:%M UTC")
+    assert since == "2026-11-10 00:00 UTC"
+    assert (
+        f"S28 counts only trades whose signal bar is from {since} (the score >= 1 selection, with its own band and "
+        f"first-30 drop threshold {cp.S28_FLOOR_30:.3f}R) in `n`, `mean_r` and `fill`; earlier (score >= 2) trades and "
+        "ones without a signal time are left out and named in its notes (include_details=true)."
+    ) in " ".join(desc.split())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from mcp import Client
@@ -109,6 +110,13 @@ def _leg(instrument, kind, mark=None, delta=1.0):
         ([_leg("ETH-30OCT26-3000-C", "option", 0.05), _leg("ETH_BTC", "spot", 0.035, delta=0.0)], None, "carries a mark in USD"),
         ([_leg("ETH-30OCT26-3000-C", "option", 0.05), _leg("ETH/BTC", "spot", 0.035), _leg("ETH/USDC", "spot", 3000.0)], 3000.0, None),
         ([_leg("ETH_USDC-PERPETUAL", "perp", 3001.0)], 3001.0, None),
+        # item 515: spot before perp before future, whatever the order (a dated future's mark carries its basis)
+        ([_leg("BTC-27MAR26", "future", 90000.0), _leg("BTC/USDT:USDT", "perp", 83000.0)], 83000.0, None),
+        ([_leg("BTC/USDT:USDT", "perp", 83000.0), _leg("BTC/USDC", "spot", 82900.0)], 82900.0, None),
+        ([_leg("BTC-27MAR26", "future", 90000.0), _leg("BTC-30OCT26-82000-C", "option", 0.07)], 90000.0, None),
+        # item 515: USDT0 (Hyperliquid's bridged USDT) is a USD quote
+        ([_leg("HYPE-30OCT26-40-C", "option", 1.2), _leg("HYPE/USDT0", "spot", 40.0, delta=0.0)], 40.0, None),
+        ([_leg("CASH-TSLA/USDT0:USDT0", "perp", 400.0)], 400.0, None),
     ],
 )
 def test_spot_basis_derives_spot_only_from_a_linear_mark_of_one_underlying(legs, spot, problem):
@@ -127,6 +135,27 @@ def test_spot_basis_explicit_spot_over_several_underlyings_warns():
     assert "several underlyings (XYZ:NVDA, XYZ:TSLA)" in spot_basis(hip3, 400.0)["warning"]
 
 
+def test_spot_basis_legs_without_delta_are_named_not_zero():
+    # Item 515: a leg with no delta (None) moved by 0 in every spot scenario, without a word.
+    perp = {**_leg("BTC/USDT:USDT", "perp", 83000.0, delta=None), "id": 7}
+    opt = {**_leg("BTC-30OCT26-82000-C", "option", 0.07, delta=None), "vega": 100.0, "id": 8}
+    for spot in (None, 83000.0):  # no delta: a given spot does not help
+        out = spot_basis([perp, opt], spot)
+        assert out["problem_field"] == "delta" and out["partial"] is None
+        assert "no open position has a delta stored (BTC/USDT:USDT (id 7), BTC-30OCT26-82000-C (id 8))" in out["problem"]
+        assert out["no_delta"] == ["BTC/USDT:USDT", "BTC-30OCT26-82000-C"]
+    # some legs have a delta: spot scenarios run, the others are named
+    out = spot_basis([_leg("BTC/USDT:USDT", "perp", 83000.0), opt])
+    assert out["spot"] == 83000.0 and out["problem"] is None and out["problem_field"] is None
+    assert out["partial"].startswith("1 of 2 open positions have no delta stored (BTC-30OCT26-82000-C (id 8))")
+    # an explicit delta of 0 is a stated value, not a missing one
+    zero = spot_basis([_leg("BTC/USDT:USDT", "perp", 83000.0, delta=0.0)])
+    assert zero["problem"] is None and zero["partial"] is None and zero["no_delta"] == []
+    # names are capped at ten
+    many = spot_basis([_leg("BTC/USDT:USDT", "perp", 83000.0)] + [{**opt, "id": i} for i in range(12)])
+    assert "and 2 more" in many["partial"] and "(id 9)" in many["partial"] and "(id 10)" not in many["partial"]
+
+
 @pytest.mark.parametrize(
     "name, und, quote",
     [
@@ -140,6 +169,7 @@ def test_spot_basis_explicit_spot_over_several_underlyings_warns():
         ("xyz:TSLA", "XYZ:TSLA", None),
         ("xyz:NVDA", "XYZ:NVDA", None),
         ("XYZ-TSLA/USDC:USDC", "XYZ:TSLA", "USDC"),
+        ("CASH-TSLA/USDT0:USDT0", "CASH:TSLA", "USDT0"),
     ],
 )
 def test_underlying_and_quote_of_names(name, und, quote):
@@ -250,7 +280,8 @@ async def test_positions_risk_default_vol_scenarios_are_five_vol_points(state, t
         vol = {s["d_vol_points"]: s["pnl_usd"] for s in risk["scenarios"] if s["d_spot_pct"] == 0.0}
         assert vol == {5.0: pytest.approx(2 * 120.0 * 5), -5.0: pytest.approx(-2 * 120.0 * 5)}
         crash = next(s for s in risk["scenarios"] if s["d_spot_pct"] == -0.10 and s["d_vol_points"] != 0.0)
-        assert crash["d_vol_points"] == 5.0 and crash["pnl_usd"] == pytest.approx(2 * 120.0 * 5)  # no delta / gamma stored
+        # No delta stored: the -10 % leg of the crash is unknown, not zero (item 515; it used to give vega * 5 alone).
+        assert crash["d_vol_points"] == 5.0 and crash["pnl_usd"] is None
     finally:
         await rt.aclose()
 
@@ -354,6 +385,99 @@ async def test_positions_risk_hip3_assets_of_one_dex_are_separate_underlyings(st
         assert any("several underlyings (XYZ:NVDA, XYZ:TSLA)" in w for w in two["warnings"])
     finally:
         await rt.aclose()
+
+
+SPOT_UP = [{"d_spot_pct": 0.10, "d_vol_points": 0.0}]
+
+
+@pytest.mark.parametrize("ref", [None, 80000.0])
+async def test_positions_risk_no_delta_anywhere_is_null_not_zero(state, tmp_path, ref):
+    # Item 515: a perp with a mark and an option, both without delta, gave pnl_usd 0 for every spot move.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="long", size=1.0, mark=80000.0)
+        await _call(srv, "positions_add", instrument="BTC-30OCT26-82000-C", kind="option", side="long", size=2.0, mark=0.07, vega=100.0)
+        args = {} if ref is None else {"reference_spot": ref}
+        env = await _call(srv, "positions_risk", **args)
+        assert env["ok"] is True
+        rows = _spot_rows(env["data"])
+        assert all(rows[k] is None for k in rows if k[0] != 0.0)
+        assert rows[(0.0, 5.0)] == pytest.approx(2 * 100.0 * 5)  # vol-only scenarios as before
+        assert [m["field"] for m in env["missing"]] == ["delta"]
+        assert any("pnl_usd null" in w and "no open position has a delta stored" in w and "(id 1)" in w for w in env["warnings"])
+        # vol-only scenarios need no delta: no missing entry, no warning
+        vol_only = await _call(srv, "positions_risk", scenarios=[{"d_spot_pct": 0.0, "d_vol_points": 1.0}], **args)
+        assert vol_only["missing"] == [] and vol_only["warnings"] == []
+        assert vol_only["data"]["scenarios"][0]["pnl_usd"] == pytest.approx(200.0)
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_some_legs_without_delta_are_named(state, tmp_path):
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="long", size=2.0, mark=80000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="BTC-30OCT26-82000-C", kind="option", side="long", size=2.0, mark=0.07, vega=100.0)
+        env = await _call(srv, "positions_risk", scenarios=SPOT_UP)
+        assert env["ok"] is True and env["missing"] == []
+        assert env["data"]["scenarios"][0]["pnl_usd"] == pytest.approx(2 * 1.0 * 8000.0)  # the perp only
+        assert any("1 of 2 open positions have no delta stored (BTC-30OCT26-82000-C (id 2))" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_spot_prefers_the_perp_mark_to_a_newer_future(state, tmp_path):
+    # Review 03.12, remark 3: the newest linear leg won, so a dated future's mark (with its basis) beat the perp.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    now = int(NOW.timestamp())
+    try:
+        await _call(
+            srv,
+            "positions_add",
+            instrument="BTC/USDT:USDT",
+            kind="perp",
+            side="long",
+            size=1.0,
+            mark=83000.0,
+            delta=1.0,
+            opened_ts=now - 100,
+        )
+        await _call(
+            srv, "positions_add", instrument="BTC-27MAR26", kind="future", side="short", size=1.0, mark=90000.0, delta=0.5, opened_ts=now
+        )
+        env = await _call(srv, "positions_risk", scenarios=SPOT_UP)
+        assert env["data"]["reference_spot"] == 83000.0 and env["data"]["reference_spot_source"] == "mark of BTC/USDT:USDT (perp)"
+        assert env["data"]["scenarios"][0]["pnl_usd"] == pytest.approx((1.0 - 0.5) * 8300.0)
+    finally:
+        await rt.aclose()
+
+
+async def test_morning_briefing_runs_positions_risk_per_underlying_with_real_arguments(state, tmp_path):
+    # Review 03.12, remark 4: the prompt called positions_risk() with no arguments, which is null for options only or
+    # for BTC with ETH. Every argument it names must exist on the tool.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        async with Client(srv) as c:
+            tools = {t.name: t for t in (await c.list_tools()).tools}
+            texts = [
+                (await c.get_prompt("morning_briefing", {})).messages[0].content.text,
+                (await c.get_prompt("pre_trade_checklist", {"symbol": "BTC/USDT:USDT"})).messages[0].content.text,
+            ]
+    finally:
+        await rt.aclose()
+    params = set(tools["positions_risk"].input_schema["properties"])
+    assert {"tag", "instrument_filter", "reference_spot"} <= params
+    morning = texts[0]
+    assert "positions_risk()" not in morning
+    calls = re.findall(r"positions_risk\(([^)]*)\)", morning)
+    assert calls and all({"tag", "reference_spot"} <= set(re.findall(r"(\w+)=", call)) <= params for call in calls)
+    for text in texts:
+        after = text.split("positions_risk", 1)[1][:600]
+        assert all(re.search(rf"[`(, ]{name}[`=]", after) for name in ("tag", "instrument_filter", "reference_spot")), text[:80]
 
 
 async def test_positions_risk_reference_spot_over_two_underlyings_warns(state, tmp_path):

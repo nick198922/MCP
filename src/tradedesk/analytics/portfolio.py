@@ -69,12 +69,14 @@ def aggregate_greeks(positions: Iterable[dict[str, Any]]) -> dict[str, Any]:
     return {"totals": totals, "per_instrument": per_instrument}
 
 
-# Kinds whose mark is the price of the underlying itself (an option's mark is its premium).
-LINEAR_KINDS = ("perp", "future", "spot")
+# Kinds whose mark is the price of the underlying itself (an option's mark is its premium), in the order a spot is
+# taken from them: a spot mark is the price itself, a perp mark stays near it, a dated future's mark carries its basis.
+LINEAR_KINDS = ("spot", "perp", "future")
 
 
-# Quotes whose price is a USD price (a stablecoin counts as USD, as elsewhere in the desk).
-USD_QUOTES = frozenset({"USD", "USDT", "USDC", "USDE", "USDH", "FDUSD"})
+# Quotes whose price is a USD price (a stablecoin counts as USD, as elsewhere in the desk; USDT0 is the bridged USDT
+# that Hyperliquid pairs and HIP-3 dexes quote in).
+USD_QUOTES = frozenset({"USD", "USDT", "USDT0", "USDC", "USDE", "USDH", "FDUSD"})
 
 
 def underlying_of(instrument: Any) -> str:
@@ -120,25 +122,61 @@ def _spot_sensitive(p: dict[str, Any]) -> bool:
     return bool(_f(p.get("delta")) or _f(p.get("gamma")))
 
 
+def _leg_names(legs: list[dict[str, Any]], cap: int = 10) -> str:
+    names = [f"{p.get('instrument') or '<unknown>'}" + (f" (id {p['id']})" if p.get("id") is not None else "") for p in legs]
+    more = f" and {len(names) - cap} more" if len(names) > cap else ""
+    return ", ".join(names[:cap]) + more
+
+
 def spot_basis(positions: Iterable[dict[str, Any]], reference_spot: float | None = None) -> dict[str, Any]:
     """The spot that turns d_spot_pct into a USD move, and whether it can be trusted.
 
     Only legs with a non-zero delta or gamma need a spot. Returns ``spot`` (None when none can be trusted),
-    ``source``, ``underlyings`` (of those legs), ``problem`` (why spot scenarios cannot be computed, else None) and
-    ``warning`` (a caveat on a spot that is used anyway, else None).
+    ``source``, ``underlyings`` (of those legs), ``problem`` (why spot scenarios cannot be computed, else None),
+    ``problem_field`` (what is missing: ``reference_spot`` or ``delta``), ``warning`` (a caveat on a spot that is used
+    anyway, else None), ``no_delta`` (names of the open legs with no delta stored) and ``partial`` (a caveat when some,
+    not all, legs have no delta, else None).
 
+    * Every open leg moves with spot (perp, future, spot and option alike), so a leg with no delta stored (None, not an
+      explicit 0) has an unknown spot move, not a zero one. When no leg has a delta, spot scenarios cannot be computed
+      (``problem``, whatever the spot). When some legs have one, spot scenarios cover only those legs (``partial``).
     * An explicit ``reference_spot`` is always used; legs on several underlyings get a warning, because every leg then
       gets the same USD move.
-    * Otherwise a spot is derived only from the mark of a perp / future / spot leg when every spot-sensitive leg has
-      that one underlying. An option's mark is its premium, never the underlying's price, and the mark of a pair
-      quoted in another coin (ETH/BTC) is not a USD price either.
+    * Otherwise a spot is derived only from the stored mark of a spot / perp / future leg (in that order of preference:
+      a dated future's mark carries its basis) when every spot-sensitive leg has that one underlying. An option's mark
+      is its premium, never the underlying's price, and the mark of a pair quoted in another coin (ETH/BTC) is not a
+      USD price either.
     """
     legs = _legs(positions)
     sensitive = [p for p in legs if _spot_sensitive(p)]
     unds = sorted({underlying_of(p.get("instrument")) for p in sensitive})
-    out: dict[str, Any] = {"spot": None, "source": None, "underlyings": unds, "problem": None, "warning": None}
+    no_delta = [p for p in legs if _f(p.get("delta")) is None]
+    out: dict[str, Any] = {
+        "spot": None,
+        "source": None,
+        "underlyings": unds,
+        "problem": None,
+        "problem_field": None,
+        "warning": None,
+        "no_delta": [p.get("instrument") for p in no_delta],
+        "partial": None,
+    }
     if reference_spot is not None:
         out.update(spot=float(reference_spot), source="reference_spot")
+    if legs and len(no_delta) == len(legs):
+        out["problem_field"] = "delta"
+        out["problem"] = (
+            f"no open position has a delta stored ({_leg_names(no_delta)}), so the PnL of a spot move is unknown, not "
+            "zero; close them and add them again with delta (positions_close, positions_add)"
+        )
+        return out
+    if no_delta:
+        out["partial"] = (
+            f"{len(no_delta)} of {len(legs)} open positions have no delta stored ({_leg_names(no_delta)}): spot-move "
+            "pnl_usd leaves out their delta term (their stored gamma, vega and theta still count), so it covers only "
+            "part of the spot exposure; close them and add them again with delta (positions_close, positions_add)"
+        )
+    if reference_spot is not None:
         if len(unds) > 1:
             out["warning"] = (
                 f"reference_spot {reference_spot:g} is applied to legs on several underlyings ({', '.join(unds)}): every leg "
@@ -149,18 +187,21 @@ def spot_basis(positions: Iterable[dict[str, Any]], reference_spot: float | None
     if not sensitive:
         return out  # no delta / gamma: the spot term is zero whatever the spot
     if len(unds) > 1:
+        out["problem_field"] = "reference_spot"
         out["problem"] = (
             f"legs with delta / gamma span several underlyings ({', '.join(unds)}), and one spot cannot turn a percent move "
             "into USD for all of them; filter by instrument or tag to one underlying and pass reference_spot"
         )
         return out
     und = unds[0]
-    for p in legs:
-        mark = _f(p.get("mark"))
-        usd = (quote := quote_of(p.get("instrument"))) is None or quote in USD_QUOTES
-        if p.get("kind") in LINEAR_KINDS and underlying_of(p.get("instrument")) == und and usd and mark and mark > 0:
-            out.update(spot=mark, source=f"mark of {p.get('instrument')} ({p.get('kind')})")
-            return out
+    for kind in LINEAR_KINDS:  # spot before perp before future; within a kind, the first leg (newest first from the store)
+        for p in legs:
+            mark = _f(p.get("mark"))
+            usd = (quote := quote_of(p.get("instrument"))) is None or quote in USD_QUOTES
+            if p.get("kind") == kind and underlying_of(p.get("instrument")) == und and usd and mark and mark > 0:
+                out.update(spot=mark, source=f"mark of {p.get('instrument')} ({kind})")
+                return out
+    out["problem_field"] = "reference_spot"
     out["problem"] = (
         f"no perp / future / spot position on {und or 'the underlying'} carries a mark in USD (an option's mark is its "
         "premium, and a pair quoted in another coin such as ETH/BTC is not a USD price); pass reference_spot (the "

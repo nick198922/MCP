@@ -48,7 +48,16 @@
 
 ## 8. Позиції й ризик
 - `positions_list(status='open')` — скільки відкрито.
-- `positions_risk()` — net δ/γ/vega/θ і стрес ±10 %.
+- `positions_risk` — net δ/γ/vega/θ і стрес ±10 %, **по одному базовому активу**:
+  `positions_risk(tag='<тег активу>', reference_spot=<ціна активу в USD>)` (одна нога —
+  `instrument_filter='<точна назва>'`; фільтра за активом нема, тож ноги одного активу мають
+  спільний тег). Ціну брати з розділу 1 (`coin_snapshot`) або поточного mark перпа: без
+  `reference_spot` інструмент бере збережений, не живий mark. Без `tag` / `instrument_filter` — лише коли всі
+  відкриті позиції на одному активі (`reference_spot` передавати й тоді); позиції без тегу виклик
+  з `tag` пропускає — звірити з `positions_list`.
+- `pnl_usd = null` у спот-сценаріях — це «невідомо» (нема спот-ціни чи delta), не 0: так і
+  писати, з причиною з `warnings`. Якщо `warnings` називає позиції без delta — стрес їх не
+  покриває, назвати їх.
 
 ## 9. Journal summary
 - `journal_stats()` — win-rate, expectancy, avg R за усю історію

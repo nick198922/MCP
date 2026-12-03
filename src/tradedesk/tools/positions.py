@@ -209,31 +209,43 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "matching vega in USD per 1 vol point; days in calendar days; pnl_usd in USD. Greeks are taken "
             "as stored (delta in coins, gamma = change of delta per $1, theta in USD per day). "
             "`reference_spot` is the underlying's price in USD that converts d_spot_pct → dSpot (USD). "
-            "When omitted, it is taken from the `mark` of a perp / future / spot position only if every "
+            "When omitted, it is taken from the stored `mark` of a spot, else perp, else dated-future position "
+            "(the mark entered with positions_add, not a live price, and possibly stale; a future's mark "
+            "includes its basis) only if every "
             "position with a delta or gamma has that one underlying (the leading token of the instrument "
             "name: BTC-30OCT26-82000-C and BTC/USDT:USDT are both BTC; a Hyperliquid HIP-3 name keeps its "
             "asset, so xyz:TSLA and xyz:NVDA are two underlyings); an option's mark is its premium and is "
-            "never used, nor is the mark of a pair quoted in another coin (ETH/BTC). If no such spot exists "
+            "never used, nor is the mark of a pair quoted in a non-USD coin (ETH/BTC; USD, USDT, USDT0, USDC "
+            "and other USD stablecoins count as USD). If no such spot exists "
             "(options only, or several underlyings), scenarios "
             "with a spot move return pnl_usd = null with a `missing` entry and a warning, while scenarios "
             "without a spot move are still computed; the spot used and its source come back as "
             "`reference_spot` / `reference_spot_source`. One spot applies to every leg, so a reference_spot "
             "over positions on several underlyings is used but warned about: filter by instrument or tag "
-            "to one underlying. Pass `scenarios` to replace the "
+            "to one underlying. A position stored without delta has an unknown spot move, not a zero one: "
+            "if no open position has a delta, spot-move scenarios return pnl_usd = null (`missing` delta) "
+            "even with reference_spot; if only some lack it, pnl_usd covers the positions with a delta and a "
+            "warning names the ones left out (their gamma / vega / theta still count). An explicit delta of 0 "
+            "is taken as given. Pass `scenarios` to replace the "
             "defaults with your own list. A second-order approximation: it does not re-price options."
         ),
     )
     async def positions_risk(
-        instrument_filter: Annotated[str | None, Field(description="Only include positions matching this exact instrument.")] = None,
-        tag: Annotated[str | None, Field(description="Only include positions carrying this tag.")] = None,
+        instrument_filter: Annotated[
+            str | None, Field(description="Only include positions matching this exact instrument (one instrument, not an underlying).")
+        ] = None,
+        tag: Annotated[
+            str | None, Field(description="Only include positions carrying this tag (tag legs per underlying to run one underlying).")
+        ] = None,
         reference_spot: Annotated[
             float | None,
             Field(
                 gt=0,
                 description=(
-                    "Underlying price in USD used to convert d_spot_pct → USD for every leg. Default: the mark of a perp / "
-                    "future / spot position when all legs with delta or gamma share one underlying; otherwise spot-move "
-                    "scenarios return pnl_usd null. With several underlyings it is still applied to all legs, with a warning."
+                    "Underlying price in USD used to convert d_spot_pct → USD for every leg. Default: the stored (not live) "
+                    "mark of a spot, else perp, else future position when all legs with delta or gamma share one "
+                    "underlying; otherwise spot-move scenarios return pnl_usd null. With several underlyings it is still "
+                    "applied to all legs, with a warning."
                 ),
             ),
         ] = None,
@@ -275,9 +287,13 @@ def register(server: MCPServer, rt: Runtime) -> None:
             basis = spot_basis(rows, reference_spot)
             if basis["warning"]:
                 b.warn(basis["warning"])
-            if basis["problem"] and any(float(s.get("d_spot_pct", 0.0)) != 0 for s in scen_list):
-                b.miss("reference_spot", "tradedesk", "data_unavailable", basis["problem"])
+            # Item 515: an open position with no delta stored moved by 0 in every spot scenario, without a word.
+            spot_moves = any(float(s.get("d_spot_pct", 0.0)) != 0 for s in scen_list)
+            if basis["problem"] and spot_moves:
+                b.miss(basis["problem_field"], "tradedesk", "data_unavailable", basis["problem"])
                 b.warn(f"spot-move scenarios have pnl_usd null: {basis['problem']}")
+            elif basis["partial"] and spot_moves:
+                b.warn(basis["partial"])
             scen_out: list[dict[str, Any]] = []
             for s in scen_list:
                 d_spot_pct = float(s.get("d_spot_pct", 0.0))
@@ -290,12 +306,14 @@ def register(server: MCPServer, rt: Runtime) -> None:
                     reference_spot=basis["spot"],
                     days=scen_days,
                 )
+                # With no delta on any position, scenario_pnl would sum the vega / theta terms and call it the spot PnL.
+                pnl = None if basis["problem"] and d_spot_pct != 0 else res["total_pnl"]
                 scen_out.append(
                     {
                         "d_spot_pct": d_spot_pct,
                         "d_vol_points": d_vol_points,
                         "days": scen_days,
-                        "pnl_usd": r(res["total_pnl"], 2),
+                        "pnl_usd": r(pnl, 2),
                     }
                 )
             nums = {

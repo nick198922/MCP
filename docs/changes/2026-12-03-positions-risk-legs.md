@@ -1,0 +1,9 @@
+### Виправлено — `positions_risk`: ноги без delta, вибір mark, USDT0, промпти (03.12, пункт 515 standing-improvements)
+
+Залишок [рев'ю 513](../reviews/2026-12-03-positions-risk-spot.md), зауваження 2, 3, 4 і A.
+
+- Позиція без `delta` (поле не задане; явний `0` — це значення, а не пропуск) мовчки давала нульовий рух у кожному спот-сценарії. Тепер: якщо `delta` нема в жодної відкритої позиції, сценарії з `d_spot_pct ≠ 0` дають `pnl_usd = null`, `missing: delta` і попередження з переліком позицій (навіть із `reference_spot`). Якщо `delta` нема лише в частини, `pnl_usd` рахується по позиціях із delta, а попередження називає решту (інструмент і id, до 10), бо їхній рух спота не врахований. Сценарії без руху спота — як раніше, без попереджень.
+- Спот без `reference_spot` береться зі збереженого `mark` у порядку spot → perp → future (раніше — найновіша лінійна позиція, тож mark датованого ф'ючерса з базисом перемагав перп). В описі інструмента сказано, що це збережений, а не живий mark.
+- `USDT0` (місток USDT на Hyperliquid) — доларове котирування: `HYPE/USDT0`, `CASH-TSLA/USDT0:USDT0` дають спот.
+- `prompts/morning_briefing.md` і `prompts/pre_trade_checklist.md`: `positions_risk` викликати по одному базовому активу (`tag` або `instrument_filter`) з `reference_spot`, а `pnl_usd = null` читати як «невідомо», не 0. Фільтра за базовим активом в інструмента нема, тому ноги одного активу треба тегувати спільним тегом.
+- `analytics/portfolio.spot_basis` повертає нові поля `problem_field`, `no_delta`, `partial`. Тест `test_positions_risk_default_vol_scenarios_are_five_vol_points` оновлено: crash-сценарій без delta тепер `null` (раніше лише vega × 5). Нові тести в `tests/test_positions.py`; на старому `spot_basis` (з `origin/main`) відтворено: ф'ючерс 90000 перемагав перп 83000, перп перемагав спот, пари `USDT0` не давали спот, а позиції без delta давали `0.0` без `problem`.

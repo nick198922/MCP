@@ -109,6 +109,23 @@ def test_a_failed_merge_falls_back_to_the_stale_message():
     assert "мав злитись сам" in msg
 
 
+@pytest.mark.parametrize(
+    ("ready", "runs", "why"),
+    [
+        (False, GREEN, "немає позначки «ready»"),
+        (True, [], "CI не запускався"),
+        (True, [{"name": "test", "status": "in_progress"}], "CI не завершився: test"),
+        (True, GREEN, "злиття не вдалося: GitHub did not merge PR #1: HTTP 405"),
+    ],
+)
+def test_a_stale_pr_names_what_holds_it_and_keeps_it_in_the_state(ready, runs, why):
+    call = fake([pr(updated="2026-10-20T08:00:00Z", ready=ready)], {"abc": runs}, merge_status=405)
+    ((msg, _),), state = pw.watch(call, "o/r", {}, NOW)
+    assert why in msg and why in state["1"]["why"]
+    again, state = pw.watch(call, "o/r", state, NOW)
+    assert again == [] and why in state["1"]["why"]
+
+
 def test_a_green_pr_not_marked_ready_is_not_merged():
     calls = []
     pw.watch(fake([pr()], {"abc": GREEN}, calls=calls), "o/r", {}, NOW)

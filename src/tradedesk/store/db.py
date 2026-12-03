@@ -746,7 +746,10 @@ class Store:
         return None if row is None or row[0] is None else int(row[0])
 
     async def coinalyze_history_rows(self, symbol: str, metric: str, since_ts: int = 0) -> list[dict[str, Any]]:
-        """Stored bars of one series with ts >= ``since_ts``, oldest first."""
+        """Stored bars of one series with ts >= ``since_ts``, oldest first.
+
+        ``liq_usd`` rows have level breaks (schema 45 comment): ``.6`` rows before 2025-03-07 are not comparable with
+        later ones nor with each other across ~2024-10-31; ``.A`` levels across ~2026-04-13 may not be comparable."""
         cur = await self.conn.execute(
             "SELECT * FROM coinalyze_history WHERE symbol = ? AND metric = ? AND ts >= ? ORDER BY ts", (symbol, metric, since_ts)
         )

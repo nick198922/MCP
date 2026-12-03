@@ -64,6 +64,15 @@ series pass, 4 approximate); Binance ``.A`` = the public, throttled Binance stre
 exactly), a lower bound whose day-to-day shape is not verified; USD = coins x the day's close on 17 of 17 days;
 closed bars unchanged over 1.5 h, later revisions not checked yet.
 
+Level breaks in the stored ``liq_usd`` rows (docs/verification/2026-11-28-coinalyze-bybit-break.md; card
+IDEA-20261017-doubletop-to-ours, item 4f). The rows are kept as Coinalyze sent them; the caveat is on the reader:
+``BTCUSDT.6`` / ``ETHUSDT.6`` rows with ``ts`` before 2025-03-07 are NOT comparable with later rows (a level break at
+2025-02-20, liquidations per unit of OI about 3.9x higher after it relative to Binance) nor with each other across
+~2024-10-31 (another step up, post hoc): do not take levels, ratios or ``.A`` + ``.6`` sums across those dates; a
+single older day is at most a lower bound, and only if the later level is the full flow (not verified). Binance ``.A``
+steps up at ~2026-04-13 (post hoc, cause not verified, item 4e): levels across that date may not be comparable, and
+the ``.A`` = public-stream check of 2026-11-28 above applies only after that step.
+
 Off by default: TRADEDESK_COLLECT_COINALYZE_HISTORY_ENABLED=1 (and the collector); without COINALYZE_API_KEY the job
 logs one warning and does nothing.
 """

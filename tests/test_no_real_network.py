@@ -58,6 +58,10 @@ ALLOWED: dict[str, str] = {
     "test_dashboard_stablecoins.py": (
         "httpx only for a 503 handler (httpx.Response); the server and its httpx.MockTransport come from test_stablecoin_supply.make_server"
     ),
+    "test_contract_risk_etherscan.py": (
+        "httpx only for handlers (httpx.Response); the server and its httpx.MockTransport per provider come from "
+        "test_contract_risk.make_server"
+    ),
 }
 
 

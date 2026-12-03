@@ -239,7 +239,21 @@ def test_spot_basis_warns_when_stored_linear_marks_diverge():
         ("BTC/USDT:USDT", "BTC", "USDT"),
         ("ETH/BTC", "ETH", "BTC"),
         ("ETH_BTC", "ETH", "BTC"),
-        ("BTCUSDT", "BTCUSDT", None),
+        # Item 523: a joined Binance / Bybit name ending in USDT / USDC gives its base and that quote
+        ("BTCUSDT", "BTC", "USDT"),
+        ("btcusdc", "BTC", "USDC"),
+        ("1000PEPEUSDT", "1000PEPE", "USDT"),
+        ("USDCUSDT", "USDC", "USDT"),
+        # an '_' blocks the joined reading: Deribit / Gate BTC_USDC keeps the base BTC, not BTC_
+        ("BTC_USDC", "BTC", "USDC"),
+        ("BTC_USDT", "BTC", "USDT"),
+        # nothing else is guessed: a bare quote, other quotes, dated and option names keep their old results
+        ("USDT", "USDT", None),
+        ("USDC", "USDC", None),
+        ("ETHBTC", "ETHBTC", None),
+        ("BTCUSD", "BTCUSD", None),
+        ("BTCUSDT-26DEC26", "BTCUSDT", None),
+        ("BTC-26DEC26-80000-C-USDT", "BTC", None),
         ("xyz:TSLA", "XYZ:TSLA", None),
         ("xyz:NVDA", "XYZ:NVDA", None),
         ("XYZ-TSLA/USDC:USDC", "XYZ:TSLA", "USDC"),
@@ -556,6 +570,27 @@ async def test_positions_risk_hedged_pair_beside_a_leg_without_delta_is_null(sta
             assert env["ok"] is True and env["data"]["scenarios"][0]["pnl_usd"] is None
             assert [m["field"] for m in env["missing"]] == ["delta"]
             assert any("pnl_usd null" in w and "net to 0 (they hedge each other)" in w and "(id 3)" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_joined_spot_symbol_is_the_same_asset_as_the_perp(state, tmp_path):
+    # Item 523 (review of item 519, remark 3): a spot BTCUSDT long and a BTC/USDT:USDT short read as two underlyings,
+    # so the pair needed a reference_spot and was not seen as a hedge.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    down = [{"d_spot_pct": -0.10, "d_vol_points": 0.0}]
+    try:
+        await _call(srv, "positions_add", instrument="BTCUSDT", kind="spot", side="long", size=1.0, mark=80000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="short", size=1.0, mark=80000.0, delta=1.0)
+        hedged = await _call(srv, "positions_risk", scenarios=down)
+        assert hedged["ok"] is True and hedged["missing"] == [] and hedged["warnings"] == []
+        assert hedged["data"]["reference_spot"] == 80000.0 and hedged["data"]["reference_spot_source"] == "mark of BTCUSDT (spot)"
+        assert hedged["data"]["scenarios"][0]["pnl_usd"] == 0.0
+        await _call(srv, "positions_add", instrument="BTC-30OCT26-82000-C", kind="option", side="long", size=1.0, mark=0.07, vega=100.0)
+        env = await _call(srv, "positions_risk", scenarios=down)
+        assert env["data"]["scenarios"][0]["pnl_usd"] is None and [m["field"] for m in env["missing"]] == ["delta"]
+        assert any("net to 0 (they hedge each other)" in w for w in env["warnings"])
     finally:
         await rt.aclose()
 

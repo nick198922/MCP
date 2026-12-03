@@ -173,6 +173,128 @@ def test_evaluate_no_gold_draw_reuses_coins(monkeypatch: pytest.MonkeyPatch) -> 
     assert row2["pool_gold"] == 0 and row2["placebo_ng"] == row2["placebo"]
 
 
+def _trade() -> dict:
+    t = {"link_id": "L1", "symbol": "SOL/USDT:USDT", "side": "short", "setup": "S39", "timeframe": "4h", "signal_ts": 10 * DAY}
+    return t | {"entry": 100.0, "stop": 101.5, "target": 97.0, "r_multiple": 1.0, "status": "closed", "closed_ts": 11 * DAY}
+
+
+def test_collect_splits_provider_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from tradedesk.core.envelope import Builder
+    from tradedesk.core.errors import ProviderError
+
+    coins = [f"C{i:02d}/USDT:USDT" for i in range(20)]
+    perps = [(c, "") for c in [*coins, "XAUT/USDT:USDT", "PAXG/USDT:USDT"]]
+    turn = {c: {9 * DAY: 1e7} for c, _ in perps}
+    pool = M.pool_for(10 * DAY, perps, turn, "SOL/USDT:USDT")
+    main, ng = M.draw_coins("L1", pool, 10), M.draw_coins("L1", [c for c in pool if not M.dp.is_gold(c)], 10)
+    main_only, both, ng_only = sorted(set(main) - set(ng)), sorted(set(main) & set(ng)), sorted(set(ng) - set(main))
+    assert main_only and both and ng_only and len(set(main)) == len(set(ng)) == 10
+    # rate-limited requests: the signal coin's 4h, a main-only coin's 1h, both fetches of a coin the no-gold draw
+    # reuses (counted once, under main), the 4h of a coin only the no-gold draw fetches
+    bad = {("SOL/USDT:USDT", "4h"), (main_only[0], "1h"), (both[0], "4h"), (both[0], "1h"), (ng_only[0], "4h")}
+    b = Builder()
+
+    async def boom() -> None:
+        raise ProviderError("ccxt:bybit", "rate_limited", "retCode 10006 Too many visits")
+
+    async def fetch(sym: str, tf: str, since: int, until: int) -> list:
+        if (sym, tf) in bad:
+            assert await b.guard(f"ohlcv:bybit:{sym}:{tf}", "ccxt:bybit", boom()) is None
+        return []
+
+    class Rt:
+        async def aclose(self) -> None:
+            pass
+
+    async def listing(rt: object, bb: Builder) -> list:
+        bb.miss("markets:bybit", "ccxt:bybit", "rate_limited")
+        return perps
+
+    async def turnovers(*a: object) -> dict:
+        return turn
+
+    monkeypatch.setattr(M, "open_sources", lambda cache, pause_s: (Rt(), b, fetch, None))
+    monkeypatch.setattr(M, "crypto_perps", listing)
+    monkeypatch.setattr(M, "day_turnovers", turnovers)
+    monkeypatch.setattr(M.dp, "atr_at", lambda bars, s: 1.0)
+    monkeypatch.setattr(M.dp, "placebo_outcome", lambda *a, **k: M.dp.PlaceboOutcome(None, "no_bar"))
+    t = _trade()
+    (row,), meta = asyncio.run(M.collect([t], tmp_path, 20 * DAY, (1.0,), M.day_span([t])))
+    assert row["provider_failures"] == {"signal": 1, "main": 3, "no_gold": 1, "main_slots": 2, "no_gold_slots": 2}
+    sp = meta["missing_split"]
+    assert meta["n_missing"] == 6 == sp["listing_turnover"] + sp["signal"] + sp["main"] + sp["no_gold"]
+    assert sp == {
+        "listing_turnover": 1,
+        "signal": 1,
+        "main": 3,
+        "no_gold": 1,
+        "main_slots": 2,
+        "main_slots_n": 10,
+        "no_gold_slots": 2,
+        "no_gold_slots_n": 10,
+    }
+    assert meta["pause_s"] == M.PAUSE_S
+    txt = "\n".join(M.failures_lines(meta))
+    assert "provider failures 6 (main draw 3, no-gold draw 1; signal coin 1, listing + daily turnover 1)" in txt
+    assert "main 2 of 10, no-gold 2 of 10" in txt and "failed provider requests" in txt
+    # the bookkeeping does not touch the draw or the outcomes
+    plain = asyncio.run(M.evaluate(t, perps, turn, fetch, 20 * DAY, (1.0,)))
+    assert {k: v for k, v in row.items() if k != "provider_failures"} == {k: v for k, v in plain.items() if k != "provider_failures"}
+    assert [p["coin"] for p in row["placebo"]] == main and [p["coin"] for p in row["placebo_ng"]] == ng
+
+
+def test_report_v2_failures_line_new_and_old_meta() -> None:
+    rows = [
+        {**_row(i, "S39", (-1) ** i * 1.0, [_pl(0.1 * (i % 3))] * 10, f"C{i % 4}/USDT:USDT"), "closed_ts_raw": i * DAY} for i in range(32)
+    ]
+    split = M.failure_split(rows, 0)
+    assert split["main_slots_n"] == split["no_gold_slots_n"] == 320 and split["listing_turnover"] == 0  # rows without the field
+    meta = {"perps": 3, "n_missing": 4, "missing_split": {**split, "main": 2, "no_gold": 2, "listing_turnover": 0}}
+    new = M.report_v2(rows, meta, 100 * DAY, "t", ("S39",))
+    old = M.report_v2(rows, {"perps": 3, "n_missing": 4}, 100 * DAY, "t", ("S39",))  # rows.json of 28.11
+    older = M.report_v2(rows, {"perps": 3}, 100 * DAY, "t", ("S39",))
+    assert "provider failures 4 (main draw 2, no-gold draw 2; signal coin 0, listing + daily turnover 0)" in new
+    assert "provider failures 4 (main draw —, no-gold draw —: this run's meta has the total only) — failed provider requests" in old
+    assert "provider failures — (not recorded in this run's meta)" in older
+    keep = lambda txt: [x for x in txt if "provider failures" not in x and not x.startswith("  counted:") and "draw slots" not in x]  # noqa: E731
+    assert keep(new) == keep(old) == keep(older)  # tables and verdicts do not depend on the failure lines
+
+
+def test_paced_waits_only_between_requests_that_reach_the_venue(tmp_path: Path) -> None:
+    import asyncio
+
+    clock = [100.0]
+    slept: list[float] = []
+    calls: list[str] = []
+
+    async def sleep(s: float) -> None:
+        slept.append(s)
+        clock[0] += s
+
+    async def venue(sym: str, tf: str, since: int, until: int) -> list:
+        calls.append(sym)
+        clock[0] += 0.05
+        return [] if sym == "BAD/USDT:USDT" else [[since, 1.0, 1.0, 1.0, 1.0]]  # [] = a failed request (not cached)
+
+    async def go(f: M.dvb.Fetch) -> None:
+        await f("A/USDT:USDT", "1h", 0, 10)  # first request: no wait
+        await f("A/USDT:USDT", "1h", 0, 10)  # cache hit: no request, no wait
+        await f("B/USDT:USDT", "1h", 0, 10)  # waits the full pause after A ended
+        clock[0] += 1.0
+        await f("BAD/USDT:USDT", "1h", 0, 10)  # a second passed: no wait; the failure still counts as a request
+        await f("C/USDT:USDT", "1h", 0, 10)
+
+    asyncio.run(go(M.v12.cached(M.paced(venue, 0.25, sleep=sleep, clock=lambda: clock[0]), tmp_path / "c", "bybit")))
+    assert calls == ["A/USDT:USDT", "B/USDT:USDT", "BAD/USDT:USDT", "C/USDT:USDT"]
+    assert slept == [pytest.approx(0.25), pytest.approx(0.25)]
+    calls.clear()
+    slept.clear()
+    asyncio.run(go(M.v12.cached(M.paced(venue, 0.0, sleep=sleep, clock=lambda: clock[0]), tmp_path / "c0", "bybit")))
+    assert slept == [] and len(calls) == 4  # --pause-s 0: never sleeps
+
+
 def test_counts_prints_counts_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert M.hold_ms("S39", "4h") == 7 * DAY
     db = _db(

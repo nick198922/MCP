@@ -37,7 +37,8 @@ BodyCheck = Callable[[Any], tuple[str, str] | None]
 class _Absent:
     """A cached HTTP 404 (`data_unavailable`): the resource is not there, which is an answer like any other. Kept for
     the call's own TTL so callers on a timer (snapshot every 10 min, ForexFactory's next week until it is published)
-    do not hit the host again and count a new failure each time. Other failures are never cached."""
+    do not hit the host again and count a new failure each time (with `expect_404` it is not a failure at all, see
+    `request_json`). Other failures are never cached."""
 
     __slots__ = ("detail",)
 
@@ -145,7 +146,9 @@ class Http:
             self._health.error(self.provider, reason, detail)
         return ProviderError(self.provider, reason, detail)
 
-    async def _once(self, method: str, path: str, params: Any, json: Any, *, raw: bool = False) -> tuple[Any, float]:
+    async def _once(
+        self, method: str, path: str, params: Any, json: Any, *, raw: bool = False, expect_404: bool = False
+    ) -> tuple[Any, float]:
         last: ProviderError | None = None
         for attempt in range(self._retries + 1):
             await self._limiter.acquire()
@@ -176,6 +179,11 @@ class Http:
                 if code == 402:
                     raise self._fail("provider_tier", f"HTTP 402: {snippet}")
                 if code == 404:
+                    if expect_404:
+                        # Still data_unavailable for the caller (and cached as _Absent), but not a failure in health.
+                        if self._health:
+                            self._health.answered(self.provider)
+                        raise ProviderError(self.provider, "data_unavailable", self.scrub(f"HTTP 404: {snippet}"))
                     raise self._fail("data_unavailable", f"HTTP 404: {snippet}")
                 if code not in _RETRY_STATUS:
                     raise self._fail("backend_error", f"HTTP {code}: {snippet}")
@@ -204,16 +212,20 @@ class Http:
         tool: str | None = None,
         args: dict[str, Any] | None = None,
         check: BodyCheck | None = None,
+        expect_404: bool = False,
     ) -> Fetched:
+        """`expect_404`: a 404 means "not published yet" (ForexFactory's next week), not a broken provider. It still
+        raises `data_unavailable` and is cached for the TTL, but health counts it via `answered` (a call, not a
+        failure). Every other status, a network error and a non-JSON body are failures as usual."""
         key = (self.provider, method, path, tuple(sorted((params or {}).items())), jsonlib.dumps(json, sort_keys=True))
         eff_ttl = ttl * self._scale
 
         async def fetch() -> Fetched | _Absent:
             try:
-                data, ms = await self._once(method, path, params, json)
+                data, ms = await self._once(method, path, params, json, expect_404=expect_404)
             except ProviderError as e:
                 if e.reason == "data_unavailable" and eff_ttl > 0:
-                    return _Absent(e.detail)  # already recorded in health once by _once
+                    return _Absent(e.detail)  # already recorded in health once by _once (as a failure or as answered)
                 raise
             bad = check(data) if check is not None else None
             if bad is not None:

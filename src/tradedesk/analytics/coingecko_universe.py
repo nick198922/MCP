@@ -10,6 +10,10 @@ Pure functions over rows already in memory; reading the files (``~/private/data/
   known only by 00:00 of the next day: it becomes the point of ``date(ts) + 1``. ``merge_series`` keeps history points
   before ``SNAPSHOT_FROM`` and collector points (by that point day) from it on, so the snapshot of 2026-11-01 is the
   point of 2026-11-02. With ``only_ids`` (the ``daily.csv`` coins) the collector adds no coin the history lacks.
+  The history's own last row (dated 2026-11-02 in both files) is not a 00:00 value: it is CoinGecko's live value at
+  pull time (BTC matches the Binance 21:00-22:00 UTC hour of 2026-11-02, about 2 % off the 00:00 open), so it is a
+  lookahead point; ``merge_series`` drops it with every history point dated from the cutover on. Earlier BTC points
+  match the Binance 00:00 open of their date within 0.16 % (checked 2026-12-03 on 2026-10-23..11-01).
 - ``universe_at``: top-N coins by market cap as known on a date. Only points with ``day <= on`` are looked at (no
   lookahead), and a coin counts only while its last point is at most ``max_age_days`` old, so a delisted / dead coin is
   in the universe up to its last point and drops out after it. Dead coins are present in the pull only if they had a
@@ -21,12 +25,20 @@ Pure functions over rows already in memory; reading the files (``~/private/data/
 - ``supply_series`` / ``supply_at``: circulating supply of one coin as one series: ``mcap / price`` from the history
   before ``SNAPSHOT_FROM`` (CoinGecko revises supply retroactively, so this part can hold later corrections: lookahead-
   prone), then the collector's point-in-time ``circulating_supply``. The two methods can differ at the seam; every point
-  carries its ``source`` so a jump across the seam can be told apart from a real one.
+  carries its ``source`` so a jump across the seam can be told apart from a real one. Measured on 2026-11-02 (955
+  coins in both): median ratio 1.0000, 5-95 % range 0.992-1.002, but 12 coins have max(ratio, 1/ratio) > 1.1: a supply
+  jump on the seam day is a method change until checked, not an unlock.
 - ``dominance_at``: BTC / ETH share of the total crypto market cap (decimals, 0.57 = 57 %): from the weekly history
-  (coin mcap / ``_global`` mcap on the same day), and from ``global_snapshot`` from ``SNAPSHOT_FROM`` on. CoinGecko's own
-  ``/global`` dominance and our ratio may differ slightly at the seam (``source`` says which one was used).
+  (coin mcap / ``_global`` mcap on the same day), and from ``global_snapshot`` from ``SNAPSHOT_FROM`` on. The two differ
+  in level at the seam (``source`` says which one was used): on 2026-11-02, at about the same hour, the history ratio
+  gave BTC 0.5735 / ETH 0.1018 and CoinGecko's ``/global`` 0.5927 / 0.1054 (``/global``'s total market cap is ~3.6 %
+  lower than the history ``_global``), so BTC dominance steps up by ~0.02 across the seam with no market move behind
+  it. ``global_snapshot`` starts with the snapshot of 2026-11-02 (point 2026-11-03), so on 2026-11-02 itself
+  dominance is the 2026-10-26 history value.
 - ``perp_id_map``: perp ticker (base) -> CoinGecko id, keeping only price-checked mappings (``price_ok``,
-  ``price_ok_current``); a base mapped to two different ids is dropped as ambiguous.
+  ``price_ok_current``); a base mapped to two different ids is dropped as ambiguous. In the real file (2026-11-02) bases
+  are lower-case, ``venue`` is ``binance`` or ``hl_or_bybit``, and 281 of 719 rows are price-checked (``price_ok`` 238,
+  ``price_ok_current`` 43); the 425 ``top1000_symbol`` rows are not trusted.
 
 Timing: a CoinGecko point at date D 00:00 UTC is about the exchange daily close of D-1.
 """
@@ -143,6 +155,14 @@ def snapshot_point_day(ts: int) -> date:
     """Point day of a collector snapshot taken at unix second ``ts``: its UTC date + 1, i.e. the value is treated as
     known at 00:00 UTC of the next day, like a history point (dated D = CoinGecko's value at 00:00 D)."""
     return datetime.fromtimestamp(ts, UTC).date() + timedelta(days=1)
+
+
+def collector_days(on: date, today: date, cutover: date = SNAPSHOT_FROM) -> tuple[date, date]:
+    """UTC snapshot days (the collector's ``day`` column) to read for a run on ``on``, inclusive: from ``cutover - 1``
+    (its snapshot is the point of the cutover day) to ``min(on, today) - 1``. Today's row is partial and still changes,
+    so it is never read, even for an ``on`` after ``today`` (such a run sees points up to ``today`` only and stays
+    reproducible). ``lo > hi`` (nothing to read) when ``on`` is before the cutover."""
+    return cutover - timedelta(days=1), min(on, today) - timedelta(days=1)
 
 
 def merge_series(

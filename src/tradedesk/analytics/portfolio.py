@@ -13,6 +13,7 @@ of IV; theta in \\$ per calendar day) — the aggregator does not try to transla
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -68,6 +69,106 @@ def aggregate_greeks(positions: Iterable[dict[str, Any]]) -> dict[str, Any]:
     return {"totals": totals, "per_instrument": per_instrument}
 
 
+# Kinds whose mark is the price of the underlying itself (an option's mark is its premium).
+LINEAR_KINDS = ("perp", "future", "spot")
+
+
+# Quotes whose price is a USD price (a stablecoin counts as USD, as elsewhere in the desk).
+USD_QUOTES = frozenset({"USD", "USDT", "USDC", "USDE", "USDH", "FDUSD"})
+
+
+def underlying_of(instrument: Any) -> str:
+    """Underlying asset of an instrument name, upper-cased.
+
+    * A ccxt name gives its whole base before '/': BTC/USDT:USDT -> BTC. ccxt spells a Hyperliquid HIP-3 perp
+      'XYZ-TSLA/USDC:USDC' (the dex's ':' turned into '-'), which gives XYZ:TSLA, as the native name does.
+    * A Hyperliquid HIP-3 name 'dex:NAME' (a ':' and no '/') is kept whole: xyz:TSLA -> XYZ:TSLA. One dex lists many
+      assets (stocks, gold), so the dex alone would read xyz:TSLA and xyz:NVDA as one asset.
+    * Otherwise the leading token before '-' or '_': BTC-30OCT26-82000-C, BTC-PERPETUAL and BTC_USDC-PERPETUAL give BTC.
+
+    A name without a separator (BTCUSDT) is returned whole, so it never matches BTC: two spellings of one coin read as
+    two underlyings, which only makes the spot check stricter."""
+    s = str(instrument or "").strip().upper()
+    if "/" in s:
+        return s.split("/", 1)[0].replace("-", ":")
+    if ":" in s:
+        return s
+    return re.split(r"[-_]", s, maxsplit=1)[0]
+
+
+def quote_of(instrument: Any) -> str | None:
+    """Quote asset when the name states one: ETH/BTC -> BTC, BTC/USDT:USDT -> USDT, Deribit ETH_BTC and
+    BTC_USDC-PERPETUAL -> BTC, USDC. None when the name has no quote (BTC-PERPETUAL, a HIP-3 xyz:TSLA): its mark is
+    taken as USD, the convention of positions_add."""
+    s = str(instrument or "").strip().upper()
+    if "/" in s:
+        return s.split("/", 1)[1].split(":", 1)[0] or None
+    if ":" in s:
+        return None
+    head = s.split("-", 1)[0]
+    if "_" not in head:
+        return None
+    return head.split("_", 1)[1] or None
+
+
+def _legs(positions: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Positions that count: a long / short side and size > 0 (as in aggregate_greeks)."""
+    return [p for p in positions if _sign(p.get("side")) != 0 and (_f(p.get("size")) or 0.0) > 0]
+
+
+def _spot_sensitive(p: dict[str, Any]) -> bool:
+    return bool(_f(p.get("delta")) or _f(p.get("gamma")))
+
+
+def spot_basis(positions: Iterable[dict[str, Any]], reference_spot: float | None = None) -> dict[str, Any]:
+    """The spot that turns d_spot_pct into a USD move, and whether it can be trusted.
+
+    Only legs with a non-zero delta or gamma need a spot. Returns ``spot`` (None when none can be trusted),
+    ``source``, ``underlyings`` (of those legs), ``problem`` (why spot scenarios cannot be computed, else None) and
+    ``warning`` (a caveat on a spot that is used anyway, else None).
+
+    * An explicit ``reference_spot`` is always used; legs on several underlyings get a warning, because every leg then
+      gets the same USD move.
+    * Otherwise a spot is derived only from the mark of a perp / future / spot leg when every spot-sensitive leg has
+      that one underlying. An option's mark is its premium, never the underlying's price, and the mark of a pair
+      quoted in another coin (ETH/BTC) is not a USD price either.
+    """
+    legs = _legs(positions)
+    sensitive = [p for p in legs if _spot_sensitive(p)]
+    unds = sorted({underlying_of(p.get("instrument")) for p in sensitive})
+    out: dict[str, Any] = {"spot": None, "source": None, "underlyings": unds, "problem": None, "warning": None}
+    if reference_spot is not None:
+        out.update(spot=float(reference_spot), source="reference_spot")
+        if len(unds) > 1:
+            out["warning"] = (
+                f"reference_spot {reference_spot:g} is applied to legs on several underlyings ({', '.join(unds)}): every leg "
+                "gets the same USD move, so spot-scenario PnL is wrong for legs whose underlying trades at another price; "
+                "filter by instrument or tag and run one underlying at a time"
+            )
+        return out
+    if not sensitive:
+        return out  # no delta / gamma: the spot term is zero whatever the spot
+    if len(unds) > 1:
+        out["problem"] = (
+            f"legs with delta / gamma span several underlyings ({', '.join(unds)}), and one spot cannot turn a percent move "
+            "into USD for all of them; filter by instrument or tag to one underlying and pass reference_spot"
+        )
+        return out
+    und = unds[0]
+    for p in legs:
+        mark = _f(p.get("mark"))
+        usd = (quote := quote_of(p.get("instrument"))) is None or quote in USD_QUOTES
+        if p.get("kind") in LINEAR_KINDS and underlying_of(p.get("instrument")) == und and usd and mark and mark > 0:
+            out.update(spot=mark, source=f"mark of {p.get('instrument')} ({p.get('kind')})")
+            return out
+    out["problem"] = (
+        f"no perp / future / spot position on {und or 'the underlying'} carries a mark in USD (an option's mark is its "
+        "premium, and a pair quoted in another coin such as ETH/BTC is not a USD price); pass reference_spot (the "
+        "underlying's price in USD)"
+    )
+    return out
+
+
 def scenario_pnl(
     positions: Iterable[dict[str, Any]],
     *,
@@ -81,34 +182,35 @@ def scenario_pnl(
     PnL = Σ_i sign_i · size_i · (delta_i · dSpot + ½ · gamma_i · dSpot²
           + vega_i · d_vol_points + theta_i · days)
 
-    * ``d_spot_pct`` is the move in percent (0.10 = +10 %). We convert to an
-      absolute USD move using ``reference_spot`` (the first position's mark if
-      not given). This is an approximation; it does NOT re-price option legs.
+    * ``d_spot_pct`` is the move as a decimal fraction (0.10 = +10 %). It is
+      converted to an absolute USD move with ``reference_spot`` (see
+      ``spot_basis`` for choosing one). Without it, a spot move on legs with a
+      delta or gamma has no USD size: their ``pnl`` and ``total_pnl`` are None
+      (never a silent zero move). This is an approximation; it does NOT
+      re-price option legs.
     * ``d_vol_points`` is the IV shift in vol points, i.e. percentage points of
       IV (5.0 = 50 % -> 55 %), matching vega per 1 vol point; not a decimal.
     * ``days`` optionally decays positions via their theta.
     """
     rows = list(positions)
-    if reference_spot is None:
-        marks = [_f(p.get("mark")) for p in rows if _f(p.get("mark"))]
-        reference_spot = marks[0] if marks else None
-    d_spot = (reference_spot or 0.0) * d_spot_pct
+    no_spot = reference_spot is None and d_spot_pct != 0
+    d_spot = None if no_spot else (reference_spot or 0.0) * d_spot_pct
 
-    total = 0.0
+    total: float | None = 0.0
     per_leg: list[dict[str, Any]] = []
-    for p in rows:
+    for p in _legs(rows):
         sign = _sign(p.get("side"))
-        if sign == 0:
-            continue
         size = _f(p.get("size")) or 0.0
-        if size <= 0:
-            continue
         d = _f(p.get("delta")) or 0.0
         g = _f(p.get("gamma")) or 0.0
         v = _f(p.get("vega")) or 0.0
         th = _f(p.get("theta")) or 0.0
-        pnl = sign * size * (d * d_spot + 0.5 * g * d_spot * d_spot + v * d_vol_points + th * days)
-        total += pnl
+        if d_spot is None and (d or g):
+            pnl = None
+        else:
+            ds = d_spot or 0.0
+            pnl = sign * size * (d * ds + 0.5 * g * ds * ds + v * d_vol_points + th * days)
+        total = None if total is None or pnl is None else total + pnl
         per_leg.append({"instrument": p.get("instrument"), "pnl": pnl})
     return {
         "d_spot_pct": d_spot_pct,

@@ -17,6 +17,12 @@ and sell_tax: the worse verdict wins, a disagreement is reported, and without a 
 checks cannot pass. TAX_GAP_MAX (2 percentage points) is our own threshold. honeypot.is's holder sell fail-rate
 flags are a separate check of their own (holder_sell_fail_rate), with the source's own severity.
 
+`cross_check_source` adds Etherscan V2 (contract/getsourcecode) as a second source for open_source, with the same
+rule: the worse verdict wins and pass vs fail is a disagreement. Only Etherscan's explicit answer counts: verified
+source passes, its "not verified" answer fails, anything else is unknown. It covers the queried address only (for a
+proxy, the proxy's own code, not the implementation). Without an Etherscan answer (no key, request failed) the check
+keeps the GoPlus verdict, as before the cross-check, and says so in `detail` and `sources`.
+
 `assess_solana` reads GoPlus's Solana schema with the same thresholds and rules: the SPL token-program powers that
 can block a sale or dilute holders (non-transferable, frozen by default, freeze / mint / close authority, permanent
 delegate, transfer hook, transfer fee and the authorities that can change them) replace the EVM contract flags;
@@ -31,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .dex import clean_text, num
+from .evm import NOT_VERIFIED_ABI
 
 TAX_MAX = 0.05  # course: buy/sell tax <= 5 %
 LIQ_MCAP_MIN = 0.10  # course: liquidity >= 10 % of market cap
@@ -851,3 +858,79 @@ def cross_check(result: dict[str, Any], second: dict[str, Any] | None) -> dict[s
     if second is not None:
         src |= {k: second.get(k) for k in ("simulation_success", "risk", "risk_level", "flags")}
     return {**result, **_summary(checks), "checks": checks, "second_source": src}
+
+
+# ---------- second source for open_source: Etherscan V2 verified source ----------
+
+
+def parse_etherscan_source(item: Any) -> dict[str, Any]:
+    """Etherscan contract/getsourcecode item -> {'verified': True / False / None, 'proxy', 'implementation'}.
+
+    True needs a non-empty SourceCode with an ABI other than Etherscan's "Contract source code not verified" text;
+    False needs exactly that text with an empty SourceCode (Etherscan's own "not verified" answer); any other shape
+    is None (unknown), never read as either. `proxy` and `implementation` are Etherscan's own proxy detection of the
+    queried address; the implementation's source is not looked up here."""
+    it = item if isinstance(item, dict) else {}
+    code, abi = it.get("SourceCode"), it.get("ABI")
+    has_code = isinstance(code, str) and bool(code.strip())
+    if has_code and isinstance(abi, str) and abi.strip() and abi.strip() != NOT_VERIFIED_ABI:
+        verified: bool | None = True
+    elif not has_code and isinstance(code, str) and isinstance(abi, str) and abi.strip() == NOT_VERIFIED_ABI:
+        verified = False
+    else:
+        verified = None
+    return {"verified": verified, "proxy": _flag(it.get("Proxy")), "implementation": _addr(it.get("Implementation"))}
+
+
+def _etherscan_verdict(es: dict[str, Any]) -> tuple[str, str]:
+    v = es.get("verified")
+    if v is None:
+        return "unknown", "Etherscan answered, but not in a shape read as verified or not verified"
+    if v is False:
+        return "fail", "Etherscan: source of this address is not verified"
+    detail = "Etherscan: source of this address is verified"
+    if es.get("proxy") is True:
+        impl = es.get("implementation") or "not reported"
+        detail += f"; it is a proxy (implementation {impl}), whose own source is not checked here"
+    return "pass", detail
+
+
+def cross_check_source(result: dict[str, Any], es: dict[str, Any] | None) -> dict[str, Any]:
+    """A new result where open_source takes the worse verdict of GoPlus is_open_source and Etherscan's verified
+    source (`es` = parse_etherscan_source(...), or None when Etherscan gave no answer: no key or a failed request).
+    An Etherscan pass never upgrades a GoPlus verdict; pass vs fail is a disagreement. Without an Etherscan answer
+    the GoPlus verdict stands, as before this cross-check, and `sources.etherscan` is unknown. Adds
+    `source_verification` with Etherscan's answer and the disagreements."""
+    checks, disagreements = [], []
+    for c in result["checks"]:
+        if c["name"] == "open_source":
+            g, gv = c["verdict"], c["value"]
+            if es is None:
+                e, ev = "unknown", None
+                detail = (
+                    f"GoPlus: {c['detail']}; Etherscan gave no answer (no API key or the request failed, see missing), "
+                    "so this rests on GoPlus alone"
+                )
+                merged, value = g, gv
+            else:
+                ev = es.get("verified")
+                e, ed = _etherscan_verdict(es)
+                by_es = _RANK[e] > _RANK[g]
+                merged, value = (e, ev) if by_es else (g, gv)
+                if by_es:
+                    detail = f"verdict from {ed}; GoPlus: {g} ({c['detail']}); the worse verdict of the two is kept"
+                else:
+                    detail = f"verdict from GoPlus: {c['detail']}; {ed} ({e}); the worse verdict of the two is kept"
+                if {g, e} == {"pass", "fail"}:
+                    disagreements.append({"check": "open_source", "goplus": [g, gv], "etherscan": [e, ev]})
+            c = {
+                **c,
+                "verdict": merged,
+                "value": value,
+                "detail": detail,
+                "sources": {"goplus": {"verdict": g, "value": gv}, "etherscan": {"verdict": e, "value": ev}},
+            }
+        checks.append(c)
+    info: dict[str, Any] = {"provider": "etherscan", "available": es is not None, "disagreements": disagreements}
+    info |= {k: (es or {}).get(k) for k in ("verified", "proxy", "implementation")}
+    return {**result, **_summary(checks), "checks": checks, "source_verification": info}

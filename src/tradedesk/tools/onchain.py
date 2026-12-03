@@ -149,7 +149,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
         annotations=READ_ONLY,
         description=(
             "Token contract safety filter for one token address; EVM part (GoPlus Security token_security, free tier, "
-            "cross-checked with honeypot.is; liquidity and market cap from DexScreener). Each check returns verdict pass / fail / unknown with its "
+            "cross-checked with honeypot.is and Etherscan; liquidity and market cap from DexScreener). Each check returns verdict pass / fail / unknown with its "
             "value and threshold: honeypot, cannot_sell_all, cannot_buy, selfdestruct, buy_tax, sell_tax and "
             "transfer_tax (decimals, 0.05 = 5 %; > 0.05 fails), tax_modifiable, open_source, proxy, hidden_owner, "
             "mintable, pausable, blacklist, whitelist, owner_change_balance, external_call, trading_cooldown, "
@@ -178,8 +178,15 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "medium_fail_rate fails as a red flag, no flag after a successful simulation passes. When honeypot.is "
             "gives no answer (outage, token not found, or a chain it does not cover) these five checks cannot pass, "
             "so `overall` cannot be pass on arbitrum, polygon, optimism or avalanche. honeypot.is simulates on a "
-            "pair it picks itself, not necessarily the pool you would trade in. Caveats: heuristics from two checkers that can lag "
-            "or both be wrong, not advice and not proof of safety; it reduces the -100 % tail, it is not a trading "
+            "pair it picks itself, not necessarily the pool you would trade in. open_source is cross-checked with "
+            "Etherscan V2 verified source (contract/getsourcecode, all seven EVM chains, needs ETHERSCAN_API_KEY in "
+            "the server environment) under the same rule: the worse verdict wins, Etherscan's explicit 'not "
+            "verified' fails, a pass vs fail split is listed in `source_verification.disagreements` and `warnings`. "
+            "It covers the queried address only: for a proxy (source_verification.proxy, implementation) the "
+            "implementation's source is not checked. Without an Etherscan answer (no key or a failed request, "
+            "shown in `missing`) open_source keeps the GoPlus verdict alone and sources.etherscan is unknown. "
+            "Caveats: heuristics from third-party checkers that can lag "
+            "or all be wrong, not advice and not proof of safety; it reduces the -100 % tail, it is not a trading "
             "signal. Top-10 holders without wallet clustering understate concentration. Token name and symbol are "
             "untrusted third-party text. "
             "Chains: ethereum, bsc, base, arbitrum, polygon, optimism, avalanche, solana. "
@@ -229,10 +236,12 @@ def register(server: MCPServer, rt: Runtime) -> None:
         if addr is None:
             b.miss("address", "goplus", "invalid_argument", err or "invalid address")
             return b.build(None, ok=False)
-        sec, rows, hp_body = await asyncio.gather(
+        # Etherscan without ETHERSCAN_API_KEY raises a `config` ProviderError before any request: guard records it.
+        sec, rows, hp_body, es_item = await asyncio.gather(
             b.guard("contract_risk", "goplus", rt.goplus.token_security(chain_id, addr)),
             b.guard("liquidity_to_mcap", "dexscreener", rt.dexscreener.token_pairs([addr])),
             b.guard("honeypot_is", "honeypot_is", rt.honeypot_is.token_check(chain_id, addr)),
+            b.guard("open_source", "etherscan", rt.etherscan.source_code(int(chain_id), addr)),
         )
         if sec is None:
             _explain_no_goplus_data(b, rows, dex_chain)
@@ -241,11 +250,14 @@ def register(server: MCPServer, rt: Runtime) -> None:
         if rows is not None:
             liq, mcap, n_fake = cr.liquidity_from_pairs(summarise_pairs(rows, chain=dex_chain, limit=100)["pairs"], addr)
         hp = cr.parse_honeypot_is(hp_body) if hp_body is not None else None
+        es = cr.parse_etherscan_source(es_item) if es_item is not None else None
         data = cr.cross_check(cr.assess(sec["token"], now=rt.now(), liquidity_usd=liq, market_cap_usd=mcap), hp)
+        data = cr.cross_check_source(data, es)
         data["chain"] = dex_chain
         data["address"] = addr
         b.warn(
-            "Heuristic from two checkers (GoPlus flags, honeypot.is buy/sell simulation) that lag and can both be wrong; "
+            "Heuristic from third-party checkers (GoPlus flags, honeypot.is buy/sell simulation, Etherscan verified "
+            "source) that lag and can all be wrong; "
             "pass is not proof of safety and not advice; the filter only cuts the worst (-100 %) outcomes."
         )
         if hp is None:
@@ -267,6 +279,24 @@ def register(server: MCPServer, rt: Runtime) -> None:
             b.warn(
                 f"GoPlus and honeypot.is disagree on {d['check']} (GoPlus {d['goplus'][0]}, value {d['goplus'][1]}; "
                 f"honeypot.is {d['honeypot_is'][0]}, value {d['honeypot_is'][1]}); the worse verdict is kept."
+            )
+        if es is None:
+            b.warn(
+                "Etherscan gave no answer (see missing: no ETHERSCAN_API_KEY or the request failed): open_source rests "
+                "on GoPlus alone, without the verified-source cross-check."
+            )
+        else:
+            if es["verified"] is None:
+                b.warn("Etherscan's source answer was not recognised, so its open_source verdict is unknown.")
+            if es["proxy"] is True:
+                b.warn(
+                    "Etherscan detects a proxy: open_source covers the proxy's own code only; the implementation's "
+                    "source is not checked here (onchain_contract_source on the implementation address)."
+                )
+        for d in data["source_verification"]["disagreements"]:
+            b.warn(
+                f"GoPlus and Etherscan disagree on open_source (GoPlus {d['goplus'][0]}, value {d['goplus'][1]}; "
+                f"Etherscan {d['etherscan'][0]}, verified {d['etherscan'][1]}); the worse verdict is kept."
             )
         if sec["code"] != 1:
             b.warn("GoPlus returned partial data (code 2); some checks may be unknown.")

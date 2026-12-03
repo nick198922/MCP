@@ -171,6 +171,47 @@ def test_spot_basis_only_zero_delta_legs_beside_legs_without_delta_is_unknown():
     assert out["problem"] is None and out["partial"] is not None
 
 
+def _short(leg, size=1.0):
+    return {**leg, "side": "short", "size": size}
+
+
+def test_spot_basis_hedged_pair_beside_a_leg_without_delta_is_unknown():
+    # Item 519 (review 517, remark 1): spot long + perp short (delta 1 each) + a leg without delta gave 0.0 at -10 %.
+    spot = _leg("BTC/USDC", "spot", 80000.0)
+    perp = _short(_leg("BTC/USDT:USDT", "perp", 80000.0))
+    opt = {**_leg("BTC-30OCT26-82000-C", "option", 0.07, delta=None), "id": 3}
+    for ref in (None, 80000.0):
+        out = spot_basis([spot, perp, opt], ref)
+        assert out["problem_field"] == "delta" and out["partial"] is None
+        assert out["problem"].startswith("1 of 3 open positions have no delta stored (BTC-30OCT26-82000-C (id 3))")
+        assert "net to 0 (they hedge each other)" in out["problem"]
+    # float noise is zero: 0.1 + 0.2 long against 0.3 short nets to 5.6e-17, not 0
+    split = [{**spot, "size": 0.1}, {**spot, "size": 0.2}, _short(perp, 0.3), opt]
+    assert spot_basis(split)["problem_field"] == "delta"
+    # gamma is netted too: short options whose gammas cancel a long one's
+    g = {**_leg("BTC-30OCT26-90000-C", "option", 0.03, delta=0.3), "gamma": 2e-5}
+    gamma_flat = [g, _short(g, 0.5), _short(g, 0.5), opt]
+    assert spot_basis(gamma_flat, 80000.0)["problem_field"] == "delta"
+
+
+def test_spot_basis_net_exposure_or_full_cover_is_not_flagged():
+    # No false positives: a real net exposure beside a leg without delta stays partial, and a fully covered hedged book
+    # (no leg without delta) has a known spot PnL of 0.
+    spot = _leg("BTC/USDC", "spot", 80000.0)
+    perp = _short(_leg("BTC/USDT:USDT", "perp", 80000.0))
+    opt = _leg("BTC-30OCT26-82000-C", "option", 0.07, delta=None)
+    near = spot_basis([spot, _short(perp, 0.999), opt])  # net delta 0.001 BTC
+    assert near["problem"] is None and near["partial"] is not None
+    gamma_left = spot_basis([spot, {**perp, "gamma": 1e-5}, opt])  # delta nets out, gamma does not
+    assert gamma_left["problem"] is None and gamma_left["partial"] is not None
+    full = spot_basis([spot, perp])
+    assert full["problem"] is None and full["partial"] is None and full["spot"] == 80000.0
+    assert scenario_pnl([spot, perp], d_spot_pct=-0.10, reference_spot=full["spot"])["total_pnl"] == 0.0
+    # a net in coins means nothing across underlyings: BTC long against ETH short is an exposure, not a hedge
+    cross = spot_basis([spot, _short(_leg("ETH/USDT:USDT", "perp", 3000.0)), opt], 80000.0)
+    assert cross["problem"] is None and cross["partial"] is not None
+
+
 def test_spot_basis_warns_when_stored_linear_marks_diverge():
     # Review 515, remark 2: an old spot mark of 40000 beat a perp marked 83000 without a word.
     legs = [_leg("BTC/USDC", "spot", 40000.0, delta=0.0), _leg("BTC/USDT:USDT", "perp", 83000.0)]
@@ -493,6 +534,51 @@ async def test_positions_risk_zero_delta_legs_beside_legs_without_delta_is_null(
         assert env["ok"] is True and env["data"]["scenarios"][0]["pnl_usd"] is None
         assert [m["field"] for m in env["missing"]] == ["delta"]
         assert any("pnl_usd null" in w and "the others have delta and gamma 0" in w and "(id 2)" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_hedged_pair_beside_a_leg_without_delta_is_null(state, tmp_path):
+    # Item 519 (review 517, remark 1): a carry book (spot long, perp short) plus an option without delta answered
+    # pnl_usd 0.0 at -10 % with only a "partial" warning.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    down = [{"d_spot_pct": -0.10, "d_vol_points": 0.0}]
+    try:
+        await _call(srv, "positions_add", instrument="BTC/USDC", kind="spot", side="long", size=1.0, mark=80000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="short", size=1.0, mark=80000.0, delta=1.0)
+        hedged = await _call(srv, "positions_risk", scenarios=down)  # fully covered: a known 0, no caveat
+        assert hedged["ok"] is True and hedged["missing"] == [] and hedged["warnings"] == []
+        assert hedged["data"]["scenarios"][0]["pnl_usd"] == 0.0
+        await _call(srv, "positions_add", instrument="BTC-30OCT26-82000-C", kind="option", side="long", size=1.0, mark=0.07, vega=100.0)
+        for args in ({}, {"reference_spot": 80000.0}):
+            env = await _call(srv, "positions_risk", scenarios=down, **args)
+            assert env["ok"] is True and env["data"]["scenarios"][0]["pnl_usd"] is None
+            assert [m["field"] for m in env["missing"]] == ["delta"]
+            assert any("pnl_usd null" in w and "net to 0 (they hedge each other)" in w and "(id 3)" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.parametrize(
+    "legs",
+    [
+        [("long", 1.0, 1e308), ("long", 1.0, 1e308)],  # the gross |delta| overflows (fsum: OverflowError)
+        [("long", 1e200, 1e200), ("short", 1e200, 1e200)],  # size * delta is +inf and -inf (fsum: ValueError)
+        [("long", 1e200, 1e200)],  # one leg with size * delta = inf must not read as hedged
+    ],
+)
+async def test_positions_risk_overflowing_covered_legs_beside_a_leg_without_delta_is_invalid_input(state, tmp_path, legs):
+    # Review of item 519, blocker 1: the hedged-pair check raised out of the tool instead of returning an envelope.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    try:
+        for side, size, delta in legs:
+            await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side=side, size=size, mark=80000.0, delta=delta)
+        await _call(srv, "positions_add", instrument="BTC-30OCT26-82000-C", kind="option", side="long", size=1.0, mark=0.07, vega=100.0)
+        env = await _call(srv, "positions_risk", scenarios=[{"d_spot_pct": -0.10, "d_vol_points": 0.0}])
+        assert env["ok"] is False and env["data"] is None
+        assert [(m["field"], m["reason"]) for m in env["missing"]] == [("result", "invalid_input")]
     finally:
         await rt.aclose()
 

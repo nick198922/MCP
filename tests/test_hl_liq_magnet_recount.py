@@ -287,14 +287,19 @@ def _shifted_store(path, mode, ended_days_ago=1):
     """Hourly runs over a 42-day period that ended ``ended_days_ago`` days ago. a: BTC short $4M (40 000 x mark 100),
     liq_px written at every run, 3 % from the mark (in the band) in the first 3 h of each period day, else 10 %;
     b: ok markers, no rows ever (a flat book). 'incomplete': a's markers are not ok and it has no rows from day 30.
+    'gap': as 'complete', but the collector did not run at all on days 10..14 (no markers, no rows).
     'flat': only b and c (both markers only). Returns (start, end, number of runs)."""
     now = int(time.time())
     p = (now - (42 + ended_days_ago) * DAY) // H * H + 15 * 60
     end = p + 42 * DAY
     pos = [(p - 2 * H, "a", "BTC", "short", BIG, 110.0), (p - H, "a", "ETH", "closed", 0.0, None)] if mode != "flat" else []
     polls = []
+    n = 0
     for t in range(p, end + 2 * H, H):  # also two runs past the end (excluded)
         day, ok_a = (t - p) // DAY, 1
+        if mode == "gap" and 10 <= day <= 14:
+            continue
+        n += t < end
         if mode == "incomplete" and day >= 30:
             ok_a = 0
         if mode == "flat":
@@ -304,7 +309,7 @@ def _shifted_store(path, mode, ended_days_ago=1):
         if ok_a:
             pos.append((t, "a", "BTC", "short", BIG, 103.0 if (t - p) % DAY < 3 * H else 110.0))
     _store(path, pos, polls)
-    return p, end, 42 * 24
+    return p, end, n
 
 
 def _count(db, tmp_path, monkeypatch, capsys, universe=_universe, **kw):
@@ -323,7 +328,9 @@ def test_recount_count_end_to_end_complete(tmp_path, monkeypatch, capsys):
     assert "COMPLETENESS: polled=100.00%" in out and "-> complete" in out and "\nvariant" in out and "GATE" in out
     # observed by the markers from polls_from on: a and b (markers, no rows ever) at every run of the period
     c = res["counters"]
-    assert res["polls_from"] == start and res["period"] == [start, end] and res["runs"] == n
+    assert res["polls_from"] == start and res["period"] == [start, end] and res["runs"] == n == 42 * 24
+    # the v12 cutover from the whole log: the run before the first 'closed' (p - H), not the first closed run itself
+    assert res["delta_start"] == start - 2 * H
     assert c["observed_runs"] == 2 * n and c.get("unpolled_runs", 0) == 0 and c.get("rows_unmarked", 0) == 0
     assert c["in_scope"] == n and c["in_scope_fresh"] == n
     assert res["completeness"]["complete"] is True and res["late"] is False and res["allow_late"] is False
@@ -350,6 +357,23 @@ def test_recount_count_end_to_end_incomplete_withholds_the_table(tmp_path, monke
     assert res["counters"]["observed_runs"] == 2 * n and res["counters"]["unpolled_runs"] == unpolled
     assert res["completeness"]["polled"] == pytest.approx(1 - unpolled / (2 * n))
     assert res["completeness"]["failed"] == ["polled"] and "INCOMPLETE ['polled']" in out
+    assert "GATE" not in out and "\nvariant" not in out and res["variants"] == {} and "decision" not in res
+    assert res["outcome"] == "incomplete" and "RECOUNT OUTCOME: INCOMPLETE" in out
+
+
+def test_recount_count_end_to_end_collector_gap_fails_exposure(tmp_path, monkeypatch, capsys):
+    """Five days without any run (no markers, no rows): every run is fully polled and known, so only the exposure
+    share (calendar time minus gaps, not calendar time) can make the period incomplete."""
+    db = tmp_path / "gap.sqlite"
+    start, end, n = _shifted_store(db, "gap")
+    code, out, res = _count(db, tmp_path, monkeypatch, capsys)
+    assert code == 0 and res["runs"] == n == 37 * 24
+    assert res["counters"]["observed_runs"] == 2 * n and res["counters"].get("unpolled_runs", 0) == 0
+    # one gap from the last run of day 9 to the first of day 15: 5 days + 1 h, of which only 1 h counts
+    assert res["gaps"] == [[start + 10 * DAY - H, start + 15 * DAY]]
+    assert res["exposure_s"] < 0.9 * 42 * DAY and res["exposure_s"] == pytest.approx(37 * DAY)
+    assert res["completeness"]["exposure"] == pytest.approx(37 / 42)
+    assert res["completeness"]["failed"] == ["exposure"] and "INCOMPLETE ['exposure']" in out
     assert "GATE" not in out and "\nvariant" not in out and res["variants"] == {} and "decision" not in res
     assert res["outcome"] == "incomplete" and "RECOUNT OUTCOME: INCOMPLETE" in out
 

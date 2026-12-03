@@ -7,6 +7,7 @@ import copy
 import json
 
 import httpx
+from mcp import Client
 
 from test_contract_risk import (
     ES_TEST_KEY,
@@ -166,6 +167,14 @@ NOT_VERIFIED_HINT = "only Etherscan's own verification database"
 
 def hints(env):
     return [w for w in env["warnings"] if NOT_VERIFIED_HINT in w]
+
+
+async def test_description_states_not_verified_scope():
+    # The tool description carries the same scope caveat as the warning, so a model reads it before calling.
+    async with Client(make_server()) as c:
+        desc = {t.name: t.description for t in (await c.list_tools()).tools}["contract_risk"]
+    assert NOT_VERIFIED_HINT in desc
+    assert "Sourcify" in desc and "check other verifiers by hand" in desc
 
 
 async def test_tool_not_verified_hint_once_with_and_without_disagreement():

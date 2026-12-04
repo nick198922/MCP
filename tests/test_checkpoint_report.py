@@ -179,7 +179,7 @@ def test_fill_share_counts_closing_as_filled_and_notes_stale_pending():
 def test_fill_share_notes_placements_still_within_their_deadline():
     """Item 543: S17 rests 90 days, so 4 closed trades showed «рано: 0 з 30» with nothing else. A note counts the
     placements whose deadline is ahead (any status the share reads, a missed kill-switch cancel included), how many of
-    them filled (closed / open / orphaned by the fill time, or a missed FILL_LOST) and the nearest deadline; n, the
+    them filled (closed / open / orphaned / closing by the fill time, or a missed FILL_LOST) and the nearest deadline; n, the
     share and the label are unchanged, a rejected row is not counted."""
     s17 = next(s for s in cp.DEMO if s.setup == "S17")
     base = {"setup": "S17", "timeframe": "1d", "signal_ts": V9 - DAY}
@@ -188,6 +188,7 @@ def test_fill_share_notes_placements_still_within_their_deadline():
     ahead += [
         base | {"link_id": "op", "status": "open", "opened_ts": V9, "rest_until": late},
         base | {"link_id": "or", "status": "orphaned", "opened_ts": V9, "rest_until": late},
+        base | {"link_id": "cl", "status": "closing", "opened_ts": V9, "rest_until": late},  # item 547
         base | {"link_id": "fut", "status": "open", "opened_ts": NOW + H, "rest_until": late},  # fill after now: not yet
         base | {"link_id": "pe", "status": "pending", "opened_ts": V9, "rest_until": soon},
         base | {"link_id": "ks", "status": "missed", "note": "kill-switch: the resting limit is cancelled", "rest_until": late},
@@ -202,9 +203,21 @@ def test_fill_share_notes_placements_still_within_their_deadline():
     )
     assert f["notes"] == [
         "рано: 1 з 30 розміщень, чий строк минув",
-        "розміщень, чий строк ще не минув (у частці поки не враховані): 8, з них уже заповнені 5; найближчий строк минає 2027-01-20 UTC",
+        "розміщень, чий строк ще не минув (у частці поки не враховані): 9, з них уже заповнені 6; найближчий строк минає 2027-01-20 UTC",
     ]
     assert old["notes"] == ["рано: 1 з 30 розміщень, чий строк минув"]  # none ahead: no note
+
+
+def test_fill_share_deadline_equal_to_now_has_passed():
+    """Item 547: ``rest_until == now`` is past (``<=``): the placement enters the share and not the «ahead» note. With
+    ``<`` it would fall out of both, and n would be 0."""
+    s28 = next(s for s in cp.DEMO if s.setup == "S28")
+    base = {"setup": "S28", "timeframe": "4h", "signal_ts": V9, "rest_until": NOW}
+    rows = [_trade(0, "S28", 0.5, rest_until=NOW), base | {"link_id": "m", "status": "missed", "opened_ts": V9}]
+    f = cp.fill_forward(s28, rows, NOW)
+    assert (f["n"], f["metric"]) == (2, pytest.approx(0.5))
+    assert f["notes"] == ["рано: 2 з 30 розміщень, чий строк минув"]
+    assert cp.fill_forward(s28, rows, NOW - 1)["n"] == 0  # a millisecond earlier the deadline is still ahead
 
 
 def test_fill_share_counts_an_orphaned_placement_as_filled():

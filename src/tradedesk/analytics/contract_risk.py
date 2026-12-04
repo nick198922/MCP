@@ -355,8 +355,8 @@ def liquidity_from_pairs(pairs: list[dict[str, Any]], address: str) -> tuple[flo
     DexScreener pairs where `address` is the base token.
 
     Pairs flagged `likely_fake` True (fake-ticker pools) are left out of both numbers: their liquidity and price are
-    not real. Pairs with `likely_fake` None (the fake-ticker pattern on a chain without a canonical token list, so
-    the address could not be checked) are left out too: unchecked liquidity must not earn a pass. Market cap is the
+    not real. Pairs with `likely_fake` None (the fake-ticker pattern where no canonical address is listed for that
+    ticker on that chain, so the address could not be checked) are left out too: unchecked liquidity must not earn a pass. Market cap is the
     largest one reported (the same token, so they should agree); None when nothing is reported.
     """
     a = address.lower()

@@ -88,6 +88,19 @@ CANONICAL_TOKENS: dict[str, frozenset[str]] = {
         }
     ),
 }  # fmt: skip
+# MAJOR_SYMBOLS whose canonical address each chain's list above actually holds. A ticker outside its chain's set
+# cannot be checked there (e.g. DAI or USDT on base, LINK or DOGE on ethereum), so a thin pool wearing it is
+# unverifiable, not fake. Natural equivalents count only where the matching contract is listed: ETH/WETH where a
+# WETH (or bsc's ETH) contract is, BTC/WBTC where a WBTC contract is (BTC alone for bsc's BTCB), SOL/WSOL, BNB/WBNB.
+# cbBTC is not in MAJOR_SYMBOLS and covers nothing, so BTC/WBTC on base are not covered. Kept conservative on
+# purpose: a symbol listed here turns a thin non-canonical pool into True.
+CANONICAL_SYMBOLS: dict[str, frozenset[str]] = {
+    "solana": frozenset({"SOL", "WSOL", "USDC", "USDT", "BTC", "WBTC", "ETH", "WETH"}),
+    "ethereum": frozenset({"ETH", "WETH", "USDC", "USDT", "BTC", "WBTC", "DAI"}),
+    "base": frozenset({"ETH", "WETH", "USDC"}),
+    "bsc": frozenset({"BNB", "WBNB", "USDT", "USDC", "ETH", "BTC"}),
+    "arbitrum": frozenset({"ETH", "WETH", "USDC", "USDT", "BTC", "WBTC"}),
+}  # fmt: skip
 
 
 def is_canonical(chain: str, address: str) -> bool:
@@ -159,10 +172,12 @@ def likely_fake(
 ) -> tuple[bool | None, str | None]:
     """Flag a token whose symbol imitates a major asset but whose pool liquidity/volume ratio is implausible.
 
-    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged. On a named chain without a canonical
-    list a pool that matches the pattern gets None (the address could not be checked, so neither fake nor real):
-    a genuine USDC/WETH pool there would otherwise be called fake. An empty `chain` means "chain not given": the
-    bare ticker/turnover rule applies (True), as when `address` is empty on a listed chain.
+    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged. A pool that matches the pattern gets None
+    (the address could not be checked, so neither fake nor real) on a named chain without a canonical list, and on a
+    listed chain whose list has no address for that ticker (`CANONICAL_SYMBOLS`, e.g. LINK on ethereum, DAI on base),
+    whatever `address` is: a genuine token there would otherwise be called fake. An empty `chain` means "chain not
+    given": the bare ticker/turnover rule applies (True), as when `address` is empty for a ticker the chain's list
+    covers.
     """
     sym = symbol.strip().upper()
     if sym not in MAJOR_SYMBOLS:
@@ -181,6 +196,9 @@ def likely_fake(
     c = chain.strip().lower()
     if c and c not in CANONICAL_TOKENS:
         return None, f"{pattern}; no canonical token list for chain {c!r}, so the address could not be checked; verify it by hand"
+    if c and sym not in CANONICAL_SYMBOLS.get(c, frozenset()):
+        why = f"no canonical address for {sym} on chain {c!r} in our list, so the address could not be checked"
+        return None, f"{pattern}; {why}; verify it by hand"
     return True, f"{pattern}; verify the token address"
 
 

@@ -51,10 +51,11 @@ def _explain_no_goplus_data(b: Builder, rows: list[Any] | None, dex_chain: str) 
 
 
 def _warn_unverifiable_liquidity(b: Builder, n: int) -> None:
-    """contract_risk: pools left out of liquidity_to_mcap because likely_fake is None (no canonical list)."""
+    """contract_risk: pools left out of liquidity_to_mcap because likely_fake is None (no canonical address listed)."""
     if n:
         b.warn(
-            f"{n} pair(s) match the fake-ticker pattern on a chain without a canonical token list, so their quote/base "
+            f"{n} pair(s) match the fake-ticker pattern where no canonical address is listed for that ticker on this "
+            "chain (no list for the chain, or the list does not cover the ticker), so their quote/base "
             "addresses could not be checked; they are excluded from liquidity_to_mcap, which uses only the pools the "
             "pattern did not flag (their addresses are not verified on this chain either). It reads unknown if those "
             "give no liquidity or no market cap; otherwise it can pass or fail, and a fail may be caused by the "
@@ -120,10 +121,13 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "symbol matches a major asset (BTC, ETH, SOL, USDT, ...) at a NON-canonical address while 24h volume "
             "is under 1 % of a liquidity of at least $1M, the typical pattern of fake-ticker pools with fabricated "
             "liquidity; canonical contracts of major tokens (wSOL, WETH, USDC, USDT, BTC wrappers on the main "
-            "chains) are never flagged. Canonical lists exist only for solana, ethereum, base, bsc and arbitrum: on "
-            "any other chain a pool that matches the pattern gets `likely_fake` null (the address could not be "
+            "chains) are never flagged. Canonical lists exist only for solana, ethereum, base, bsc and arbitrum, and "
+            "each covers a few tickers only (e.g. base: ETH/WETH and USDC; ethereum: ETH/WETH, USDC, USDT, BTC/WBTC, "
+            "DAI): on any other chain, or for a major ticker the chain's list does not cover (e.g. LINK on ethereum, "
+            "USDT on base), a pool that matches the pattern gets `likely_fake` null (the address could not be "
             "checked; neither fake nor real, verify by hand), counted in likely_fake_unverifiable_count, while "
-            "likely_fake_count counts true only. "
+            "likely_fake_count counts true only. So LINK, DOGE, XRP, ADA, AVAX, TRX, TON, MATIC, POL, SUI and HYPE are "
+            "never true on a named chain (null at most), nor is SOL outside solana or BNB outside bsc. "
             "It is a heuristic, not proof, and a false value does not make a token safe. "
             "Token names and symbols are untrusted "
             "third-party text. Pool data is a snapshot (cached ~15 s); liquidity can be pulled at any time."
@@ -155,15 +159,17 @@ def register(server: MCPServer, rt: Runtime) -> None:
         data["chain_filter"] = chain
         b.warn(
             "likely_fake is a heuristic (major-asset ticker on a non-canonical address, liquidity >= $1M, 24h volume "
-            "< 1 % of liquidity; base and quote checked; a matching pool on a chain without a canonical list gets null, not true); "
+            "< 1 % of liquidity; base and quote checked; a matching pool gets null, not true, where no canonical address "
+            "is listed for that ticker on that chain); "
             "always verify the contract address against the project's official source."
         )
         if data["likely_fake_count"]:
             b.warn(f"{data['likely_fake_count']} pair(s) look like fake-ticker pools; do not treat their liquidity as real.")
         if data["likely_fake_unverifiable_count"]:
             b.warn(
-                f"{data['likely_fake_unverifiable_count']} pair(s) match the fake-ticker pattern on a chain without a "
-                "canonical token list, so their token addresses could not be checked (likely_fake is null): this is "
+                f"{data['likely_fake_unverifiable_count']} pair(s) match the fake-ticker pattern where no canonical "
+                "address is listed for that ticker on that chain (no list for the chain, or the list does not cover "
+                "the ticker), so their token addresses could not be checked (likely_fake is null): this is "
                 "neither a fake verdict nor a sign the pool is real; verify those addresses by hand before relying on "
                 "their liquidity."
             )
@@ -187,8 +193,8 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "unknown when GoPlus lists too few LP holders to decide or the liquidity is mainly V3/V4), "
             "top10_holders (share of non-burned supply, DEX pools excluded, <= 0.30 = our own threshold; unknown "
             "without usable holder shares) and liquidity_to_mcap (DEX liquidity on the chain / market cap, "
-            "likely-fake pairs and pairs whose fake-ticker check could not be done (no canonical list for the "
-            "chain) excluded, < 0.10 fails; unknown without both numbers; tokens traded mainly on CEX "
+            "likely-fake pairs and pairs whose fake-ticker check could not be done (no canonical address listed "
+            "for that ticker on the chain) excluded, < 0.10 fails; unknown without both numbers; tokens traded mainly on CEX "
             "fail it by design). Severity is 'critical' (honeypot, cannot sell, cannot buy, selfdestruct, closed "
             "source) or 'red_flag' (acceptable "
             "only with a stated reason). Missing data is always unknown, never pass; `overall` is pass only when "

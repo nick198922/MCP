@@ -280,6 +280,42 @@ def test_unverifiable_pairs_are_counted_apart_and_not_counted_as_liquidity():
     assert cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
 
 
+def test_uncovered_ticker_on_listed_chain_never_earns_a_pass():
+    """Review 2026-12-04 finding 2: a thin "DAI" quote pool on base (base lists no DAI) is now likely_fake None,
+    not True. It is still left out of liquidity_to_mcap exactly as the True pool was, so the verdict is unchanged:
+    unknown alone, fail next to a small real pool, never pass (with it counted the ratio would be 0.505 and pass)."""
+    from tradedesk.analytics.dex import summarise_pairs
+
+    dai_pool = {**FAKE_USDT_PAIR, "chainId": "base", "quoteToken": {"address": "0x" + "e" * 40, "symbol": "DAI"}}
+    usdt_pool = {**FAKE_USDT_PAIR, "chainId": "base"}  # base lists no USDT either
+    covered_fake = {**FAKE_USDT_PAIR, "chainId": "base", "quoteToken": {"address": "0x" + "e" * 40, "symbol": "USDC"}}
+    real = {
+        "chainId": "base",
+        "pairAddress": "0x" + "f" * 40,
+        "baseToken": {"address": TKN, "symbol": "TKN"},
+        "quoteToken": {"address": "0x4200000000000000000000000000000000000006", "symbol": "WETH"},
+        "liquidity": {"usd": 50_000.0},
+        "volume": {"h24": 20_000.0},
+        "marketCap": 10_000_000,
+    }
+    for pool in (dai_pool, usdt_pool):
+        pairs = summarise_pairs([pool], chain="base", limit=100)["pairs"]
+        assert pairs[0]["likely_fake"] is None
+        assert cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
+    fake_pairs = summarise_pairs([covered_fake], chain="base", limit=100)["pairs"]
+    assert fake_pairs[0]["likely_fake"] is True and cr.liquidity_from_pairs(fake_pairs, TKN) == (None, None, 1, 0)
+
+    verdicts = {}
+    for name, pool in (("none", dai_pool), ("true", covered_fake)):
+        for extra in ([], [real]):
+            pairs = summarise_pairs([pool, *extra], chain="base", limit=100)["pairs"]
+            liq, mcap, _, _ = cr.liquidity_from_pairs(pairs, TKN)
+            c = by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]
+            verdicts[(name, len(extra))] = (c["verdict"], c["value"])
+    assert verdicts[("none", 0)] == verdicts[("true", 0)] == ("unknown", None)
+    assert verdicts[("none", 1)] == verdicts[("true", 1)] == ("fail", pytest.approx(0.005))
+
+
 def test_top10_without_usable_shares_is_unknown():
     c = by_name(assess(clean_token(holders=[{"address": "0x" + "3" * 40, "percent": ""}])))["top10_holders"]
     assert c["verdict"] == "unknown" and c["value"] is None
@@ -495,6 +531,23 @@ async def test_contract_risk_unverifiable_pool_on_polygon_is_warned_apart():
     assert env["ok"] is True
     assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
     assert any(w.startswith("1 pair(s) match the fake-ticker pattern") and "could not be checked" in w for w in env["warnings"])
+    assert not any("look like fake-ticker pools" in w for w in env["warnings"])
+
+
+async def test_contract_risk_uncovered_ticker_on_ethereum_is_warned_as_unchecked():
+    """A thin "LINK"-quoted pool on ethereum (its list has no LINK address): excluded as before (unknown, not pass),
+    but warned as unchecked rather than as a fake-ticker pool."""
+    pool = {
+        **FAKE_USDT_PAIR,
+        "baseToken": {"address": SHIB, "symbol": "SHIB"},
+        "quoteToken": {"address": "0x514910771af9ca656af840dff83e8264ecf986ca", "symbol": "LINK"},
+    }
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": [pool]}))
+    env = await call(srv, "contract_risk", chain="ethereum", address=SHIB)
+    assert env["ok"] is True
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    w = _unverifiable_warning(env)
+    assert "the list does not cover the ticker" in w and "could not be checked" in w
     assert not any("look like fake-ticker pools" in w for w in env["warnings"])
 
 

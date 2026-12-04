@@ -153,7 +153,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
         data["chain_filter"] = chain
         b.warn(
             "likely_fake is a heuristic (major-asset ticker on a non-canonical address, liquidity >= $1M, 24h volume "
-            "< 1 % of liquidity; base and quote checked); "
+            "< 1 % of liquidity; base and quote checked; a matching pool on a chain without a canonical list gets null, not true); "
             "always verify the contract address against the project's official source."
         )
         if data["likely_fake_count"]:

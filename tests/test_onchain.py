@@ -404,6 +404,9 @@ async def test_dex_pairs_counts_and_warns_unverifiable_apart_from_fake():
     assert fake_w == ["1 pair(s) look like fake-ticker pools; do not treat their liquidity as real."]
     assert len(unver_w) == 1 and unver_w[0].startswith("1 pair(s) match the fake-ticker pattern on a chain without")
     assert "neither a fake verdict nor a sign the pool is real" in unver_w[0]
+    # The general heuristic warning names the null case too (review 2026-12-04 dex-pairs-unlisted-chain, remark 3).
+    gen_w = [w for w in env["warnings"] if w.startswith("likely_fake is a heuristic")]
+    assert len(gen_w) == 1 and "on a chain without a canonical list gets null, not true" in gen_w[0]
     # Filtered to polygon only: no fake-ticker warning at all, only the unverifiable one.
     env = await call(make_server(dex_handler=handler), "dex_pairs", addresses=[POLY_USDC], chain="polygon")
     assert env["data"]["likely_fake_count"] == 0 and env["data"]["likely_fake_unverifiable_count"] == 1

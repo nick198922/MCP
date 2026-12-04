@@ -427,7 +427,7 @@ async def stage_fetch(cache: Path, limit: int | None, lag: int) -> None:
                 if hist is None:
                     hist = json.loads(qp.read_text())["hist"]
                 qa = quote_at(hist, t0_of(m, k), lag=lag)
-                if qa and (BASKET[0] <= qa[0] <= BASKET[1] or CENTER[0] <= qa[0] <= CENTER[1]):
+                if qa and needs_trades(qa[0]):
                     jobs.append((m, k))
         if limit:
             jobs = jobs[:limit]
@@ -465,6 +465,7 @@ def build_rows(cache: Path, key: str = PRIMARY, lag: int = 60, fresh_required: b
     diag: Counter = Counter()
     mismatch: list[dict[str, Any]] = []
     rows = []
+    unfetched: list[str] = []
     for m in markets:
         t0 = t0_of(m, key)
         dp = paths.get(m["asset"], {}).get("days", {}).get(m["date"])
@@ -498,6 +499,8 @@ def build_rows(cache: Path, key: str = PRIMARY, lag: int = 60, fresh_required: b
         r["q"] = qa[0] if qa else None
         tp = tdir / f"{m['market_id']}_{key}.json"
         lt = last_trade_before(json.loads(tp.read_text())["trades"], t0, m["yes_token"]) if tp.exists() else None
+        if not tp.exists() and needs_trades(r["q"]):
+            unfetched.append(m["market_id"])
         r["last_trade"] = lt
         r["fresh"] = lt is not None and m["listed"] is not None and lt["t"] >= m["listed"]
         r["ambiguous"] = r["binance_outcome"] is not None and r["binance_outcome"] != m["outcome"]
@@ -509,11 +512,25 @@ def build_rows(cache: Path, key: str = PRIMARY, lag: int = 60, fresh_required: b
             and (r["fresh"] or not fresh_required)
         )
         rows.append(r)
+    if unfetched:
+        # A missing file means "never asked", not "no trade": read as stale, these rows would silently leave H1
+        # (fresh filter) or lose their last print (entry price), so the run stops instead of biasing the verdict.
+        raise SystemExit(
+            f"verify_pm_touch: {len(unfetched)} (market, t0 {key}) pairs with q in the OTM basket or the centre have no "
+            f"/trades file (first market {unfetched[0]}): freshness and last print are UNMEASURED, so no counts or means "
+            f"are reported. Run --stage fetch first. Note: data-api v1 /trades answers HTTP 410 since 2026-11-02 and "
+            f"/v2/trades ignores start/end with 'condition' (BACKLOG 6.13 (a))."
+        )
     return rows, {"diag": diag, "mismatch": mismatch}
 
 
 def in_basket(q: float | None, b: tuple[float, float] = BASKET) -> bool:
     return q is not None and b[0] <= q <= b[1]
+
+
+def needs_trades(q: float | None) -> bool:
+    """The fetch stage asks /trades for a (market, t0) exactly when q is in the OTM basket or the centre."""
+    return in_basket(q, BASKET) or in_basket(q, CENTER)
 
 
 def h1_values(rows: list[dict[str, Any]], pred=None) -> list[tuple[str, float]]:  # noqa: ANN001

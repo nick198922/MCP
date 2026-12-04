@@ -55,6 +55,10 @@ class PeriodicJob:
     name: str
     period_seconds: int
     fn: JobCallable
+    # False (default): wait period_seconds after a run ENDS, so the cadence is period + run time. True: wait only what
+    # is left of period_seconds since the run STARTED (at once after an overrun), so a long hourly job keeps one run per
+    # UTC hour instead of drifting past an hour boundary (trader_positions: ~4 min runs skipped 5 hours in 7 days, 2026-12-04).
+    fixed_rate: bool = False
     metrics: JobMetrics = field(init=False)
 
     def __post_init__(self) -> None:
@@ -120,8 +124,9 @@ class Scheduler:
                     # A failed run keeps what it dropped before failing: those rows were still lost.
                     job.metrics.last_rows_dropped = dropped.n
                     job.metrics.rows_dropped_total += dropped.n
+            delay = max(0.0, job.period_seconds - (time.perf_counter() - start)) if job.fixed_rate else job.period_seconds
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=job.period_seconds)
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
                 return  # stop was set
             except TimeoutError:
                 continue
@@ -829,7 +834,14 @@ def build_default_scheduler(rt: "Runtime") -> Scheduler | None:
     ]
     if s.collect_traders_enabled:
         jobs.append(PeriodicJob(name="traders", period_seconds=s.collect_traders_seconds, fn=_collect_traders))
-        jobs.append(PeriodicJob(name="trader_positions", period_seconds=s.collect_traders_positions_seconds, fn=_collect_trader_positions))
+        jobs.append(
+            PeriodicJob(
+                name="trader_positions",
+                period_seconds=s.collect_traders_positions_seconds,
+                fn=_collect_trader_positions,
+                fixed_rate=True,  # its runs take minutes: an end-to-start wait skipped UTC hours (item 541)
+            )
+        )
     if s.collect_supply_enabled:
         jobs.append(PeriodicJob(name="supply", period_seconds=s.collect_supply_seconds, fn=_collect_supply))
     if s.paper_carry_enabled:

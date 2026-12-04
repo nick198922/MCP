@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import importlib.util
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -10,6 +14,7 @@ import pytest
 from tradedesk.analytics.coinalyze_recon import (
     DAY,
     HOUR,
+    as_of_seconds,
     best_key,
     compare_pairs,
     compare_series,
@@ -21,6 +26,7 @@ from tradedesk.analytics.coinalyze_recon import (
     mismatch_breakdown,
     settlement_hours,
     settlements_per_day,
+    stale_reference,
     verdict,
     within,
 )
@@ -228,3 +234,73 @@ def test_hourly_funding_open_bar_head_and_mismatches():
 def test_hourly_funding_empty_rows():
     r = hourly_funding_check([], H_SETTLE, H_END, TOL)
     assert r["hours"]["rows"] == 0 and r["settlement"] == {} and r["fill"] == {} and r["open_bars"] == []
+
+
+# ---- stale Binance cache (review C 538, finding 4): the cache is keyed by coin only
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")
+
+
+def test_as_of_seconds_formats_and_garbage():
+    t = 1_796_373_600  # 2026-12-04 08:40 UTC
+    for v in ("2026-12-04T08:40:00+00:00", "2026-12-04T08:40:00Z", "2026-12-04T10:40:00+02:00", "2026-12-04T08:40:00", t):
+        assert as_of_seconds(v) == pytest.approx(t), v
+    for v in (None, "", "  ", "yesterday", True, [], {}):
+        assert as_of_seconds(v) is None, v
+
+
+def test_stale_reference_compares_times_not_strings():
+    saved = "2026-12-04T08:40:00+00:00"
+    # an older cache stops; one fetched at or after the saved response covers it
+    assert "before the saved response" in stale_reference("2026-12-04T08:39:59+00:00", saved)
+    assert stale_reference(saved, saved) is None
+    assert stale_reference("2026-12-04T08:40:19+00:00", 1_796_373_600) is None
+    # different offsets: a string comparison would get both of these wrong
+    assert stale_reference("2026-12-04T10:39:00+02:00", saved) is not None  # 08:39 UTC, "10:39" > "08:40" as text
+    assert stale_reference("2026-12-04T09:00:00Z", "2026-12-04T11:00:00+02:00") is None  # both 09:00 UTC
+    # a missing or unparseable time on either side never passes
+    assert "reference as_of missing" in stale_reference(None, saved)
+    assert "reference as_of missing" in stale_reference("n/a", saved)
+    assert "saved response as_of missing" in stale_reference(saved, None)
+
+
+_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "verify_coinalyze_hourly_funding.py"
+_spec = importlib.util.spec_from_file_location("verify_coinalyze_hourly_funding", _SCRIPT)
+vh = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(vh)
+
+
+def _run_script(tmp_path: Path, binance_as_of: object) -> dict:
+    cache = {"series": [list(x) for x in H_SETTLE]}
+    if binance_as_of is not None:
+        cache["as_of"] = binance_as_of
+    (tmp_path / "binance_BTC.json").write_text(json.dumps(cache))
+    saved = {"base": "BTC", "symbol": "BTCUSDT_PERP.A", "rows": H_ROWS, "as_of": H_END, "args": None}
+    a = argparse.Namespace(cache_dir=tmp_path, refresh=False)
+    return asyncio.run(vh.main_async(a, [saved]))
+
+
+def test_script_stops_on_a_cache_older_than_the_saved_response(tmp_path):
+    with pytest.raises(SystemExit, match="rerun with --refresh"):
+        _run_script(tmp_path, _iso(H_END - HOUR))
+
+
+def test_script_stops_on_a_cache_without_as_of(tmp_path):
+    with pytest.raises(SystemExit, match="reference as_of missing.*rerun with --refresh"):
+        _run_script(tmp_path, None)
+
+
+def test_script_uses_a_fresh_cache(tmp_path):
+    out = _run_script(tmp_path, _iso(H_END + 60))
+    r = out["symbols"]["BTCUSDT_PERP.A"]
+    assert r["settlement"]["close_eq_rate"] == 4 and r["fill"]["both"] == 21
+
+
+def test_script_load_saved_rejects_missing_as_of(tmp_path):
+    env = {"ok": True, "data": {"symbol": "BTCUSDT_PERP.A", "interval": "hourly", "rows": H_ROWS}, "evidence": []}
+    p = tmp_path / "BTC.json"
+    p.write_text(json.dumps(env))
+    with pytest.raises(SystemExit, match="as_of missing"):
+        vh.load_saved(p)
+    p.write_text(json.dumps({**env, "as_of": "2026-12-04T08:40:00Z"}))
+    assert vh.load_saved(p)["as_of"] == 1_796_373_600

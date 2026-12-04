@@ -19,7 +19,9 @@ SECONDS; a daily bar is keyed by its 00:00 UTC open. Rates are decimal fractions
 * :func:`hourly_funding_check`: hourly Coinalyze funding bars against venue settlements (does the bar of a settlement
   hour close at the settled rate, do the other bars repeat the last settled rate, what does the open of a settlement
   bar hold); used by ``scripts/verify_coinalyze_hourly_funding.py``
-  (docs/verification/2026-12-04-coinalyze-hourly-funding.md).
+  (docs/verification/2026-12-04-coinalyze-hourly-funding.md);
+* :func:`as_of_seconds` / :func:`stale_reference`: does a cached venue history (its envelope ``as_of``) cover a saved
+  response fetched later? Compared as times, not as strings.
 """
 
 from __future__ import annotations
@@ -258,6 +260,35 @@ def liquidation_sum_check(
 
 HOUR = 3_600
 MAX_LISTED = 10  # mismatches listed per check (the counts cover all of them)
+
+
+def as_of_seconds(value: Any) -> float | None:
+    """An envelope ``as_of`` -> unix seconds: ISO 8601 text (``Z`` or an offset; no offset is read as UTC) or a number
+    of unix seconds. None when missing or unparseable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())  # 3.11+: also takes "Z"
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+
+
+def stale_reference(reference_as_of: Any, saved_as_of: Any) -> str | None:
+    """None when the reference history (e.g. cached venue settlements) was fetched at or after the saved response, so
+    it covers every bar of it; otherwise the reason (older, or a missing / unparseable time on either side)."""
+    ref, saved = as_of_seconds(reference_as_of), as_of_seconds(saved_as_of)
+    if saved is None:
+        return f"saved response as_of missing or unparseable ({saved_as_of!r})"
+    if ref is None:
+        return f"reference as_of missing or unparseable ({reference_as_of!r})"
+    if ref < saved:
+        return f"reference fetched at {reference_as_of}, before the saved response ({saved_as_of})"
+    return None
 
 
 def settlement_hours(settlements_ms: Iterable[tuple[int, float]]) -> tuple[dict[int, float], dict[str, Any]]:

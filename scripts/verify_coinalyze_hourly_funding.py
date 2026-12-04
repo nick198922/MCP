@@ -9,7 +9,8 @@ JSON data only. The Coinalyze key stays with the MCP service: this script makes 
 
 Binance settlements come from ``perps_funding_history`` source="exchanges" (``binanceusdm``, ``include_series``,
 ``days_back`` 31) through ``build_server()`` in process (public data, no key), cached as JSON under ``--cache-dir``
-(``--refresh`` re-fetches). The comparison itself is ``analytics.coinalyze_recon.hourly_funding_check``: the bar that
+(``--refresh`` re-fetches; the script stops when a cached history was fetched before the saved response it is
+compared with, ``analytics.coinalyze_recon.stale_reference``). The comparison itself is ``analytics.coinalyze_recon.hourly_funding_check``: the bar that
 starts at a settlement hour should close at the settled rate; what the other bars and the opens hold is measured.
 The still-open last bar (its hour not over at the fetch time ``as_of``) and the bars before the first settlement in
 the rows are left out. Tolerance: float noise only (``ABS_TOL``).
@@ -23,13 +24,12 @@ import json
 import logging
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from mcp import Client
 
-from tradedesk.analytics.coinalyze_recon import hourly_funding_check, verdict
+from tradedesk.analytics.coinalyze_recon import as_of_seconds, hourly_funding_check, stale_reference, verdict
 from tradedesk.server import build_server
 
 ABS_TOL = 1e-12  # decimals per interval; Binance publishes 8 decimals (1e-8), so this only absorbs x0.01 float noise
@@ -48,7 +48,10 @@ def load_saved(path: Path) -> dict[str, Any]:
     symbol = str(d.get("symbol") or "")
     if not env.get("ok") or not d.get("rows") or not symbol.endswith("USDT_PERP.A") or d.get("interval") != "hourly":
         raise SystemExit(f"{path}: not a Binance '.A' hourly funding response with rows")
-    as_of = int(datetime.fromisoformat(env["as_of"]).timestamp())
+    as_of_s = as_of_seconds(env.get("as_of"))
+    if as_of_s is None:
+        raise SystemExit(f"{path}: as_of missing or unparseable ({env.get('as_of')!r})")
+    as_of = int(as_of_s)
     ev = next((e for e in env.get("evidence") or [] if e.get("provider") == "coinalyze"), {})
     return {"base": symbol.removesuffix("USDT_PERP.A"), "symbol": symbol, "rows": d["rows"], "as_of": as_of, "args": ev.get("args")}
 
@@ -118,6 +121,13 @@ async def main_async(a: argparse.Namespace, saved_all: list[dict[str, Any]]) -> 
     lines: list[str] = []
     for saved in saved_all:
         bn = await binance_settlements(saved["base"], a.cache_dir, a.refresh)
+        # the cache is keyed by coin only: a response saved after it would be compared with a stale "last rate"
+        stale = stale_reference(bn.get("as_of"), saved["as_of"])
+        if stale:
+            raise SystemExit(
+                f"{saved['symbol']}: the Binance cache ({a.cache_dir / ('binance_' + saved['base'] + '.json')}) does not cover "
+                f"the saved response of {hhmm(saved['as_of'])} UTC: {stale}; rerun with --refresh"
+            )
         res = hourly_funding_check(saved["rows"], [(t, r) for t, r in bn["series"]], saved["as_of"], ABS_TOL)
         out["symbols"][saved["symbol"]] = {
             "saved_as_of": saved["as_of"],

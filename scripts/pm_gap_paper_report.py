@@ -113,16 +113,16 @@ def load_owner(db: str) -> dict[str, Any]:
     "not checked" instead of claiming zero exclusions. Only the verdict modes call this."""
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    except sqlite3.Error as e:
-        return owner_not_checked(f"журнал не прочитано ({type(e).__name__}: {e})")
+    except sqlite3.Error as e:  # type name only: SQLite's message can quote the journal text (committed report)
+        return owner_not_checked(f"журнал не прочитано ({type(e).__name__})")
     try:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal'").fetchone():
             return owner_not_checked("у базі немає таблиці journal")
         cur = con.execute("SELECT symbol, tags, status, opened_ts FROM journal")
         names = [d[0] for d in cur.description]
         return owner_traded_markets([dict(zip(names, r, strict=True)) for r in cur])
-    except sqlite3.Error as e:
-        return owner_not_checked(f"журнал не прочитано ({type(e).__name__}: {e})")
+    except sqlite3.Error as e:  # e.g. invalid UTF-8 in symbol/tags: OperationalError whose text quotes the cell
+        return owner_not_checked(f"журнал не прочитано ({type(e).__name__})")
     finally:
         con.close()
 

@@ -1221,3 +1221,27 @@ async def test_runner_owner_sensitivity_without_a_readable_journal(tmp_path, mon
     code, text = script.build_verdict(str(db))
     assert code == 0 and "Вердикт: inconclusive" in text
     assert "- не перевірено: журнал не прочитано (OperationalError" in text and "(це не «0»)" in text
+
+
+async def test_owner_journal_error_never_quotes_the_journal_text(tmp_path, monkeypatch, migrated_store_template):
+    import sqlite3
+
+    db = tmp_path / "db.sqlite"
+    await _db(migrated_store_template, db)
+    marker = "OWNER-PRIVATE-NOTE"
+    raw = (marker.encode() + b"\xff").hex()  # outside the f-string: a backslash there is a SyntaxError on 3.11
+    con = sqlite3.connect(db)  # invalid UTF-8 in tags: SQLite's decode error quotes the column text itself
+    con.execute(
+        "INSERT INTO journal (opened_ts, symbol, side, size, entry, stop, tags, status) "
+        f"VALUES (?, 'PM:m1:YES', 'long', 100, 0.45, 0.001, CAST(x'{raw}' AS TEXT), 'closed')",
+        (T0 + 2 * H,),
+    )
+    con.commit()
+    con.close()
+    o = script.load_owner(str(db))  # never raises on undecodable text
+    assert o["checked"] is False and o["reason"] == "журнал не прочитано (OperationalError)"
+    assert marker not in o["reason"]
+    monkeypatch.setattr(script, "T0_TS", T0)
+    monkeypatch.setattr(script.time, "time", lambda: float(verdict_ts(T0) + 60))
+    code, text = script.build_verdict(str(db))
+    assert code == 0 and "- не перевірено: журнал не прочитано (OperationalError)" in text and marker not in text

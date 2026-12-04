@@ -11,8 +11,9 @@ included) is cut to entries before ``T0_V2G_TS``: those belong to v2-g's own for
 (docs/ideas/IDEA-20261101-polymarket-v2g-forward.md), whose one-time verdict is ``--verdict-v2g`` (same rules for the
 flags; gate max(T0 v2-g + 126 days, v1's verdict); refused when the DB has no snapshot at ``T0_V2G_TS``).
 
-Reads ``pm_gap_snapshot`` and ``pm_gap_outcome`` from the collector DB through a READ-ONLY connection (``mode=ro``: no
-migration, no write, no network) and applies the registration of
+Reads ``pm_gap_snapshot`` and ``pm_gap_outcome`` and, in the verdict modes only, ``journal`` (symbol, tags, status,
+opened_ts) from the collector DB through a READ-ONLY connection (``mode=ro``: no migration, no write, no network) and
+applies the registration of
 docs/ideas/IDEA-20261017-polymarket-vs-options-forward.md with the pure ``analytics/pm_gap_report.py``. The weekly report
 shows only what registration section 1 allows (counts, resolution days and weeks, CLV source shares, SD per position,
 skew and read-time shares); the mean of the main metric, its CI, the P&L and the Brier comparison exist only in
@@ -23,7 +24,12 @@ the largest summed CLV +24 h). ``--verdict`` also prints the
 main metric in a second, descriptive variant "поправка після часткового розкриття" (payout 1 / 0 as the +24 h value of
 positions resolved by then, from ``pm_gap_outcome.closed_ts``, schema 38) with the share of such positions, and the same
 for the closing CLV (payout as the closing value of positions resolved by end - 1 h); the decision stays on the
-registered first variants. Both modes append the labelled
+registered first variants. Both verdict modes (``--verdict``, ``--verdict-v2g``) add a labelled descriptive sensitivity
+block: the primary CLV and the P&L without the markets the owner traded (``journal`` of the same DB, read-only: tag
+``pm:<market_id>`` or symbol ``PM:<market_id>:<YES|NO>``; cancelled rows are no trade), with the journal ids never seen
+in ``pm_gap_snapshot`` (wrong format or a market outside the collector: the exclusion may be incomplete) and the number
+of journal rows read with the newest ``opened_ts``, or "not checked" when the journal cannot be read; the weekly mode
+never reads the journal. The weekly and ``--verdict`` modes append the labelled
 variant v2-g (forward x (1 + g), g = binance_last / spot - 1 of the same snapshot; IDEA-20261031-structural-edges-depth
 item 8a) as separate rows under the same limits: weekly = counts, entry edge, SD and the v1 positions whose edge held only
 thanks to the g shift; CLV, P&L and Brier of v2-g only in ``--verdict``. v1 and its verdict are unchanged.
@@ -52,6 +58,8 @@ from tradedesk.analytics.pm_gap_report import (  # noqa: E402
     final_metrics,
     final_metrics_v2g,
     final_metrics_v2g_own,
+    owner_not_checked,
+    owner_traded_markets,
     render_verdict,
     render_verdict_v2g,
     render_verdict_v2g_own,
@@ -99,6 +107,26 @@ def load(db: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         con.close()
 
 
+def load_owner(db: str) -> dict[str, Any]:
+    """Markets the owner traded (``owner_traded_markets`` of the ``journal`` table of the same DB, read-only), or
+    ``owner_not_checked(reason)`` when the table is missing or cannot be read. Never raises: the verdict then says
+    "not checked" instead of claiming zero exclusions. Only the verdict modes call this."""
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        return owner_not_checked(f"журнал не прочитано ({type(e).__name__}: {e})")
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal'").fetchone():
+            return owner_not_checked("у базі немає таблиці journal")
+        cur = con.execute("SELECT symbol, tags, status, opened_ts FROM journal")
+        names = [d[0] for d in cur.description]
+        return owner_traded_markets([dict(zip(names, r, strict=True)) for r in cur])
+    except sqlite3.Error as e:
+        return owner_not_checked(f"журнал не прочитано ({type(e).__name__}: {e})")
+    finally:
+        con.close()
+
+
 NO_ROWS = "no pm_gap_snapshot rows: the collector has not stored anything yet\n"
 
 
@@ -131,7 +159,8 @@ def build_verdict(db: str) -> tuple[int, str]:
     if first != T0_TS:
         return 2, f"refused: the DB's first snapshot is {first}, not the registered T0 {T0_TS}; wrong or altered database\n"
     v2g = render_verdict_v2g(final_metrics_v2g(rows, outcomes, now_ts, T0_TS, entry_before=T0_V2G_TS))
-    return 0, render_verdict(final_metrics(rows, outcomes, now_ts, T0_TS)) + "\n" + v2g
+    v1 = final_metrics(rows, outcomes, now_ts, T0_TS, owner=load_owner(db))
+    return 0, render_verdict(v1) + "\n" + v2g
 
 
 def build_verdict_v2g(db: str) -> tuple[int, str]:
@@ -151,7 +180,7 @@ def build_verdict_v2g(db: str) -> tuple[int, str]:
         return 2, f"refused: the DB's first snapshot is {first}, not the registered T0 {T0_TS}; wrong or altered database\n"
     if not any(int(r["ts"]) == T0_V2G_TS for r in rows):
         return 2, f"refused: the DB has no snapshot at the registered T0 v2-g {T0_V2G_TS}; wrong or altered database\n"
-    return 0, render_verdict_v2g_own(final_metrics_v2g_own(rows, outcomes, now_ts, T0_V2G_TS, T0_TS))
+    return 0, render_verdict_v2g_own(final_metrics_v2g_own(rows, outcomes, now_ts, T0_V2G_TS, T0_TS, owner=load_owner(db)))
 
 
 def main(argv: list[str] | None = None) -> int:

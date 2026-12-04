@@ -400,6 +400,63 @@ def test_parse_drops_bool_timestamp_and_empty_symbol():
     assert good_bybit["ts"] == 1_739_502_302 and good_okx["ts"] == 1_793_210_146
 
 
+# Implausibly old event times (ms): before 2026-12-04 (item 548) any 0 < T passed, so T = 1 stored a row in 1970 and
+# one malformed message stretched the history range of the liquidations table (review 2026-12-04-liq-parsers-bounds).
+# 1_700_000_000 is a seconds timestamp read as ms (1970-01-20); the last one is 1 ms before 2015-01-01 UTC.
+_OLD_TS = (1, 999, "1", 1_700_000_000, liq.MIN_TS_MS - 1)
+_BAD_TS = (True, *_OLD_TS)
+
+
+def test_min_ts_ms_is_2015_and_below_every_recorded_timestamp():
+    assert datetime.fromtimestamp(liq.MIN_TS_MS / 1000, UTC) == datetime(2015, 1, 1, tzinfo=UTC)
+    # Every timestamp of the live captures and documented examples sits well above it (earliest: Binance docs, 2019).
+    recorded = [m["T"] for m in BINANCE_LIVE["messages"]] + [_event()["o"]["T"], _BYBIT_ITEM["T"], int(_OKX_DETAIL["ts"])]
+    recorded += [i["T"] for m in [*WS["bybit_messages"], WS["documented_bybit"]] for i in m.get("data") or []]
+    recorded += [int(d["ts"]) for m in [*WS["okx_messages"], WS["documented_okx"]] for i in m.get("data") or [] for d in i["details"]]
+    assert len(recorded) > 40 and min(recorded) > liq.MIN_TS_MS + 4 * 365 * 86_400_000
+
+
+def test_parse_binance_drops_old_bool_timestamp_and_empty_symbol_only():
+    good = parse_binance_force_order(_event())
+    for ts in _BAD_TS:
+        assert parse_binance_force_order(_event(T=ts)) is None, ts
+        assert parse_binance_force_order(_event(T=ts, s="ETHUSDT", S="BUY")) is None, ts
+    assert parse_binance_force_order(_event(s="")) is None
+    # One event per message: a bad message never affects the next good one, and the lower bound itself is kept.
+    events = [_event(), _event(T=1), _event(s=""), _event(T=True), _event(S="BUY")]
+    rows = [parse_binance_force_order(e) for e in events]
+    assert [r is not None for r in rows] == [True, False, False, False, True] and rows[0] == good
+    assert parse_binance_force_order(_event(T=liq.MIN_TS_MS))["ts"] == liq.MIN_TS_MS // 1000
+    no_t = _event()
+    del no_t["o"]["T"]
+    no_t["E"] = 1
+    assert parse_binance_force_order(no_t) is None  # the fallback to the event time has the same lower bound
+
+
+def test_parse_bybit_drops_old_bool_timestamp_and_empty_symbol_only():
+    good = parse_bybit_liquidation(_bybit_msg(_BYBIT_ITEM))[0]
+    eth = {**_BYBIT_ITEM, "s": "ETHUSDT"}
+    for bad in [{"T": ts} for ts in _BAD_TS] + [{"s": ""}]:
+        assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, **bad})) == [], bad
+        rows = parse_bybit_liquidation(_bybit_msg(_BYBIT_ITEM, {**_BYBIT_ITEM, **bad}, eth))
+        assert [r["symbol"] for r in rows] == ["BTCUSDT", "ETHUSDT"] and rows[0] == good, bad
+    assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, "T": liq.MIN_TS_MS}))[0]["ts"] == liq.MIN_TS_MS // 1000
+
+
+def test_parse_okx_drops_old_bool_timestamp_and_empty_symbol_only():
+    good = parse_okx_liquidation(_okx_msg(_okx_inst(_OKX_DETAIL)), _OKX_SPECS)[0]
+    for ts in _BAD_TS:
+        bad = {**_OKX_DETAIL, "ts": ts}
+        assert parse_okx_liquidation(_okx_msg(_okx_inst(bad)), _OKX_SPECS) == [], ts
+        # A bad detail between good ones of the same instrument: only that detail is dropped.
+        assert parse_okx_liquidation(_okx_msg(_okx_inst(_OKX_DETAIL, bad, _OKX_DETAIL)), _OKX_SPECS) == [good, good], ts
+    specs = {**_OKX_SPECS, "": (0.01, False)}
+    rows = parse_okx_liquidation(_okx_msg(_okx_inst(_OKX_DETAIL), _okx_inst(_OKX_DETAIL, inst_id=""), _okx_inst(_OKX_DETAIL)), specs)
+    assert rows == [good, good]
+    edge = parse_okx_liquidation(_okx_msg(_okx_inst({**_OKX_DETAIL, "ts": str(liq.MIN_TS_MS)})), _OKX_SPECS)
+    assert edge[0]["ts"] == liq.MIN_TS_MS // 1000
+
+
 # ---------- collector jobs ----------
 
 
@@ -544,6 +601,8 @@ async def test_bybit_job_keeps_the_batch_when_one_row_is_absurd(state, tmp_path,
         _bybit_msg(_BYBIT_ITEM),
         _bybit_msg({**_BYBIT_ITEM, "s": None}),
         _bybit_msg({**_BYBIT_ITEM, "T": 1e30}),
+        # Item 548: these were stored (ts 0, 1970, or an empty symbol) and stretched the table's history range.
+        _bybit_msg({**_BYBIT_ITEM, "T": 1}, {**_BYBIT_ITEM, "T": True}, {**_BYBIT_ITEM, "s": ""}),
         _bybit_msg({**_BYBIT_ITEM, "s": "ETHUSDT"}),
     ]
 
@@ -558,6 +617,7 @@ async def test_bybit_job_keeps_the_batch_when_one_row_is_absurd(state, tmp_path,
         assert await sched_mod._collect_liquidations_bybit(rt) == 2
         rows = await rt.store.liquidations_in_window(since_ts=0, until_ts=2_000_000_000, venue="bybit")
         assert sorted(r["symbol"] for r in rows) == ["BTCUSDT", "ETHUSDT"]
+        assert min(r["ts"] for r in rows) == _BYBIT_ITEM["T"] // 1000
     finally:
         await rt.aclose()
 

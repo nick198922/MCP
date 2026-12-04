@@ -129,6 +129,9 @@ def full(db: str, cutoff_ms: int) -> tuple[list[str], list[dict[str, Any]]]:
         f"сота: {rv.base(s[-1]['symbol'])} {s[-1]['link_id']}, закрита {fmt_ms(last)} UTC (на цій мілісекунді угод {ties}); "
         f"перша {fmt_ms(int(s[0]['closed_ts']))}; хеш вибірки {rv.sample_hash(s)}; ефективний cutoff {eff}"
     )
+    in_s = {str(r["link_id"]) for r in s}
+    sec = [(rv.base(r["symbol"]), r["link_id"], "у вибірці" if str(r["link_id"]) in in_s else "поза") for r in rv.same_second(pop, last)]
+    out.append(f"у тій самій секунді, що сота (порядок — мс, потім opened_ts, link_id): {len(sec)} {sec}")
     after = pop[rv.REVIEW_N :]
     out.append(
         f"угоди вибірки, закриті після сотої до --cutoff (не входять): {[(rv.base(r['symbol']), fmt_ms(int(r['closed_ts']))) for r in after]}"

@@ -72,6 +72,11 @@ def first_n(rows: list[Mapping[str, Any]], n: int = REVIEW_N) -> list[Mapping[st
     return sorted((r for r in rows if in_review(r)), key=order_key)[:n]
 
 
+def same_second(rows: list[Mapping[str, Any]], ms: int) -> list[Mapping[str, Any]]:
+    """Review trades closed in the same UTC second as ``ms`` (descriptive: ``order_key`` still decides the sample)."""
+    return sorted((r for r in rows if in_review(r) and int(r["closed_ts"]) // 1000 == ms // 1000), key=order_key)
+
+
 def sample_hash(rows: list[Mapping[str, Any]]) -> str:
     """sha1 (12 hex) of the sorted link ids: the run prints it, the report quotes it."""
     return hashlib.sha1("|".join(sorted(str(r["link_id"]) for r in rows)).encode()).hexdigest()[:12]

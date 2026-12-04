@@ -78,6 +78,19 @@ def test_decision_strict_at_the_frozen_band() -> None:
     assert rv.band_label(-0.5).startswith("✗")
 
 
+def test_same_second_lists_neighbours_without_changing_the_order() -> None:
+    s0 = 1_800_000_000_000  # a whole UTC second
+    rows = [
+        _row(1, -1.0, closed_ts=s0 + 999),
+        _row(2, -1.0, closed_ts=s0 + 5),
+        _row(3, -1.0, closed_ts=s0 + 1000),  # next second: out
+        _row(4, -1.0, closed_ts=s0 - 1),  # previous second: out
+        _row(5, -1.0, closed_ts=s0 + 7, version="v4"),  # another tag: out
+    ]
+    assert [r["link_id"] for r in rv.same_second(rows, s0 + 999)] == ["td-S3-002", "td-S3-001"]
+    assert [r["link_id"] for r in rv.first_n(rows, 2)] == ["td-S3-004", "td-S3-002"]
+
+
 def test_helpers() -> None:
     assert rv.base("XAUT/USDT:USDT") == "XAUT" and rv.is_gold({"symbol": "PAXG/USDT:USDT"})
     rows = [_row(i, float(i)) for i in range(1, 7)]
@@ -131,6 +144,7 @@ def test_full_lists_other_tag_tie_and_orphaned(tmp_path: Path) -> None:
     ids = {r["link_id"] for r in kept}
     assert len(kept) == 100 and "td-S3-200" not in ids and "td-S3-151" not in ids
     assert "td-S3-100" in text and "(на цій мілісекунді угод 2)" in text
+    assert "у тій самій секунді, що сота" in text and "('BTC', 'td-S3-200', 'поза')" in text
     assert "закриті після сотої до --cutoff (не входять): [('BTC'," in text
     assert "інший тег до сотої (не входять): [('v4', 'td-S3-151')]" in text
     assert "orphaned із сигналом до ефективного cutoff: 1 [('BTC', 'td-S3-152')]" in text

@@ -502,6 +502,16 @@ def stage0(cache: Path, out: str, n_sim: int) -> None:
                 f"again. Note: data-api v1 /trades answers HTTP 410 since 2026-11-02 and /v2/trades ignores start/end "
                 f"with 'condition' (BACKLOG 6.13 (a))."
             )
+        if n_tf < len(pre):
+            # descriptive horizons (90, 7): a partial or failed --stage trades would print an undercount that reads as
+            # a real number, so the fresh-print, tail and event figures are withheld
+            p(
+                f"  UNMEASURED: /trades answer for {n_tf} of {len(pre)} prescreened markets (error or not fetched); "
+                f"fresh print, tail and event counts not shown (descriptive horizon, not used by the gates; "
+                f"data-api v1 /trades answers HTTP 410 since 2026-11-02, BACKLOG 6.13 (a))"
+            )
+            p("")
+            continue
         if n_tf == 0:
             p("  trades not fetched for this horizon (only h = 30 is needed for the gates)")
             p("")

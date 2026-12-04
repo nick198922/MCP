@@ -37,13 +37,17 @@ BINANCE_LIQ_STEP = int(datetime(2026, 4, 13, tzinfo=UTC).timestamp())
 def binance_step_warning(exchanges: Sequence[str], start: int, end: int) -> str | None:
     """Warning when Binance is among the exchanges whose data is in the answer and the window [start, end) (unix
     seconds) has time on both sides of BINANCE_LIQ_STEP; None otherwise (a window starting at the step or ending at it
-    lies wholly on one side). Pure: the window is passed in."""
+    lies wholly on one side). Pure: the window is passed in. The boundary date is approximate (read off 5-day
+    medians), so a window starting a few days after it gets no warning although the step may lie later; research item
+    4e is to refine the date. The step was measured on BTC and ETH only, so the text says other symbols were not
+    checked (it is shown for any symbol)."""
     if "binance" not in exchanges or not start < BINANCE_LIQ_STEP < end:
         return None
     text = (
         "Binance ('.A') liquidation levels before and after ~2026-04-13 may not be comparable: Coinalyze's Binance "
-        "series steps up there (5-day medians of liquidations per unit of OI about 3.4-3.5x higher, BTC and ETH), "
-        "found post hoc and not verified (research item 4e); do not compare days, peaks or totals across that date."
+        "series steps up there (5-day medians of liquidations per unit of OI about 3.4-3.5x higher; measured on BTC "
+        "and ETH only, other symbols were not checked), found post hoc and not verified (research item 4e); do not "
+        "compare days, peaks or totals across that date."
     )
     if len(exchanges) > 1:
         text += f" The {' + '.join(exchanges)} sums include the Binance part, so they shift at that date too."

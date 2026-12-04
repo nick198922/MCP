@@ -162,7 +162,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "Liquidation counts are exchange-reported and understate forced closes on venues that publish only the "
             "largest order per second. Do not read the totals as market-wide liquidations. "
             "Level breaks in the series (found post hoc for Binance; cause not proven for either): Binance '.A' steps "
-            "up at ~2026-04-13 (cause not verified), so levels and sums across that date may not be comparable (a "
+            "up at ~2026-04-13 (cause not verified; measured on BTC and ETH only), so levels and sums across that date may not be comparable (a "
             "warning says when the window crosses it); Bybit '.6' days before 2025-03-07 are not comparable with "
             "later ones (level break ~2025-02-20) nor with each other across ~2024-10-31 (another step up; both "
             "outside this tool's 365-day reach, matter for stored history). "

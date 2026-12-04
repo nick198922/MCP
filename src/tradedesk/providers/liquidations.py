@@ -108,6 +108,8 @@ def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
         ts_ms = int(o.get("T") or event.get("E"))  # JSON Infinity -> OverflowError
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
+    if not isinstance(symbol, str):  # null fails NOT NULL, a list / dict fails binding: the insert loses the whole batch
+        return None
     if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
         return None
     if not math.isfinite(qty * price):  # two finite but absurd factors
@@ -141,12 +143,21 @@ def parse_bybit_liquidation(event: dict[str, Any]) -> list[dict[str, Any]]:
     opposite of Binance's taker side, so it maps to our ``sell``. ``v`` is in
     the base coin on the linear (USDT/USDC) stream, ``p`` is the bankruptcy
     price. Returns a list because ``data`` may hold several rows.
+
+    Never raises (a parser exception fails the collector run) and never returns a row the insert would reject (that
+    loses the whole batch): an unexpected shape or an absurd value drops the message or the row, as in
+    ``parse_binance_force_order``.
     """
+    if not isinstance(event, dict):
+        return []
     topic = event.get("topic") or ""
     if not isinstance(topic, str) or not topic.startswith("allLiquidation."):
         return []
+    data = event.get("data")
+    if not isinstance(data, list):
+        return []
     rows: list[dict[str, Any]] = []
-    for item in event.get("data") or []:
+    for item in data:
         try:
             symbol = item["s"]
             side_raw = item["S"]
@@ -155,7 +166,11 @@ def parse_bybit_liquidation(event: dict[str, Any]) -> list[dict[str, Any]]:
             ts_ms = int(item["T"])
         except (KeyError, TypeError, ValueError, OverflowError):  # JSON Infinity -> OverflowError
             continue
-        if not (0 < qty < math.inf and 0 < price < math.inf) or ts_ms <= 0:  # also drops nan
+        if not isinstance(symbol, str):  # null / list / dict: the insert would reject the whole batch
+            continue
+        if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
+            continue
+        if not math.isfinite(qty * price):  # two finite but absurd factors
             continue
         # Position side -> taker side of the force order: a liquidated long (Buy) is closed by a sell.
         side = {"buy": "sell", "sell": "buy"}.get(str(side_raw).lower())
@@ -227,25 +242,37 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
     into coins (linear: sz x ctVal; inverse: USD = sz x ctVal, coins = USD / price). Instruments missing from
     ``specs`` are dropped. ``bkPx`` is, per the docs, the "liquidation mark price" at which the position went to the
     liquidation account; live 2026-10-28 it sat inside the minute's mark range (unlike Bybit's bankruptcy price).
+
+    Never raises and never returns a row the insert would reject, as ``parse_bybit_liquidation``.
     """
-    arg = event.get("arg") or {}
-    if arg.get("channel") != "liquidation-orders":
+    if not isinstance(event, dict):
+        return []
+    arg = event.get("arg")
+    if not isinstance(arg, dict) or arg.get("channel") != "liquidation-orders":
+        return []
+    data = event.get("data")
+    if not isinstance(data, list):
         return []
     rows: list[dict[str, Any]] = []
-    for inst in event.get("data") or []:
-        inst_id = inst.get("instId") or "?"
+    for inst in data:
+        if not isinstance(inst, dict):
+            continue
+        inst_id = inst.get("instId")
+        if not isinstance(inst_id, str):  # a list / dict is unhashable in specs.get
+            continue
         spec = specs.get(inst_id)
-        if spec is None:
+        details = inst.get("details")
+        if spec is None or not isinstance(details, list):
             continue
         per_contract, inverse = spec
-        for d in inst.get("details") or []:
+        for d in details:
             try:
                 contracts = float(d["sz"])
                 price = float(d["bkPx"])
                 ts_ms = int(d["ts"])
             except (KeyError, TypeError, ValueError, OverflowError):  # JSON Infinity -> OverflowError
                 continue
-            if not (0 < contracts < math.inf and 0 < price < math.inf) or ts_ms <= 0:  # also drops nan
+            if not (0 < contracts < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
                 continue
             side = {"buy": "buy", "sell": "sell"}.get(str(d.get("side") or "").lower())
             pos_side = str(d.get("posSide") or "").lower()
@@ -257,6 +284,8 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
             else:
                 qty = contracts * per_contract
                 notional = qty * price
+            if not (math.isfinite(qty) and math.isfinite(notional)):  # finite but absurd factors
+                continue
             rows.append(
                 {
                     "ts": ts_ms // 1000,

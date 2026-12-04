@@ -306,6 +306,75 @@ def test_parse_binance_never_raises_on_absurd_values():
     assert parse_binance_force_order(_event(z="1e200", ap="1e200")) is None  # finite factors, infinite notional
     assert parse_binance_force_order(_event(T=1e30)) is None  # would overflow SQLite's integer on insert
     assert parse_binance_force_order(_event()) is not None
+    for bad_symbol in (None, ["BTCUSDT"], {"s": 1}, 5):  # null fails NOT NULL, list / dict fail binding: batch lost
+        assert parse_binance_force_order(_event(s=bad_symbol)) is None, bad_symbol
+
+
+_BYBIT_ITEM = {"T": 1_739_502_302_929, "s": "BTCUSDT", "S": "Buy", "v": "1", "p": "80000"}
+_OKX_DETAIL = {"side": "sell", "posSide": "long", "sz": "1", "bkPx": "80000", "ts": "1793210146299"}
+_OKX_SPECS = {"BTC-USDT-SWAP": (0.01, False), "BTC-USD-SWAP": (100.0, True)}
+
+
+def _bybit_msg(*items, data=None):
+    return {"topic": "allLiquidation.BTCUSDT", "data": list(items) if data is None else data}
+
+
+def _okx_msg(*insts, data=None, arg=None):
+    return {"arg": {"channel": "liquidation-orders"} if arg is None else arg, "data": list(insts) if data is None else data}
+
+
+def _okx_inst(*details, inst_id="BTC-USDT-SWAP", raw_details=None):
+    return {"instId": inst_id, "details": list(details) if raw_details is None else raw_details}
+
+
+def test_parse_bybit_and_okx_never_raise_on_unexpected_shapes():
+    # Each of these raised from the parser before 2026-12-04 (AttributeError / TypeError / unhashable), and a parser
+    # exception fails the collector run, so the rest of its window was not collected.
+    for ev in ([_bybit_msg(_BYBIT_ITEM)], "allLiquidation.BTCUSDT", 5, _bybit_msg(data=5)):
+        assert parse_bybit_liquidation(ev) == [], ev
+    for ev in (
+        [_okx_msg(_okx_inst(_OKX_DETAIL))],
+        "x",
+        _okx_msg(arg="liquidation-orders"),
+        _okx_msg(arg=["liquidation-orders"]),
+        _okx_msg(data=5),
+        _okx_msg(data="BTC-USDT-SWAP"),
+        _okx_msg(data={"instId": "BTC-USDT-SWAP"}),
+        _okx_msg(_okx_inst(raw_details=5)),
+    ):
+        assert parse_okx_liquidation(ev, _OKX_SPECS) == [], ev
+    # A bad instrument or item next to a good one: only the bad one is dropped.
+    (row,) = parse_okx_liquidation(
+        _okx_msg(
+            "x", None, _okx_inst(_OKX_DETAIL, inst_id=["BTC-USDT-SWAP"]), _okx_inst(_OKX_DETAIL, inst_id={"a": 1}), _okx_inst(_OKX_DETAIL)
+        ),
+        _OKX_SPECS,
+    )
+    assert row["symbol"] == "BTC-USDT-SWAP" and row["qty"] == pytest.approx(0.01)
+    (row,) = parse_bybit_liquidation(_bybit_msg([1], 3, None, "s", _BYBIT_ITEM))
+    assert row["symbol"] == "BTCUSDT" and row["notional_usd"] == pytest.approx(80_000.0)
+
+
+def test_parse_bybit_and_okx_drop_rows_the_insert_would_reject():
+    # Before 2026-12-04 these rows were returned; the insert then raised (SQLite integer overflow, NOT NULL, binding a
+    # list) and the collector lost the whole batch, or (inf notional) one row made liquidations_total no value for the
+    # window (tests/test_tool_failure_extra_7.py, liq_total_inf).
+    for bad in ({"s": None}, {"s": ["BTCUSDT"]}, {"s": {"a": 1}}, {"T": 1e30}, {"T": "1" + "0" * 30}, {"v": "1e200", "p": "1e200"}):
+        assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, **bad})) == [], bad
+        (row,) = parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, **bad}, _BYBIT_ITEM))  # the good row stays
+        assert row == parse_bybit_liquidation(_bybit_msg(_BYBIT_ITEM))[0]
+    for bad, specs in (
+        ({"ts": 1e30}, _OKX_SPECS),
+        ({"ts": "1" + "0" * 30}, _OKX_SPECS),
+        ({"sz": "1e307", "bkPx": "1e200"}, _OKX_SPECS),  # linear notional inf
+        ({"sz": "1e308"}, {"BTC-USDT-SWAP": (100.0, False)}),  # linear qty inf
+    ):
+        assert parse_okx_liquidation(_okx_msg(_okx_inst({**_OKX_DETAIL, **bad})), specs) == [], bad
+    assert parse_okx_liquidation(_okx_msg(_okx_inst({**_OKX_DETAIL, "sz": "1e307"}, inst_id="BTC-USD-SWAP")), _OKX_SPECS) == []
+    (row,) = parse_okx_liquidation(_okx_msg(_okx_inst({**_OKX_DETAIL, "ts": 1e30}, _OKX_DETAIL)), _OKX_SPECS)
+    assert row["ts"] == 1_793_210_146
+    # A number as symbol is not rejected by the insert (TEXT affinity stores "5"), but it is not a symbol either.
+    assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, "s": 5})) == []
 
 
 # ---------- collector jobs ----------
@@ -445,6 +514,31 @@ async def test_binance_job_stores_filled_qty_marked(state, tmp_path, monkeypatch
         await rt.aclose()
 
 
+async def test_bybit_job_keeps_the_batch_when_one_row_is_absurd(state, tmp_path, monkeypatch):
+    # Before 2026-12-04 a null symbol (NOT NULL) or T = 1e30 (SQLite integer overflow) reached the insert, which raised
+    # on the whole batch: the good rows next to it were lost and the run failed.
+    msgs = [
+        _bybit_msg(_BYBIT_ITEM),
+        _bybit_msg({**_BYBIT_ITEM, "s": None}),
+        _bybit_msg({**_BYBIT_ITEM, "T": 1e30}),
+        _bybit_msg({**_BYBIT_ITEM, "s": "ETHUSDT"}),
+    ]
+
+    async def fake(url, subscribe, parser, *, max_seconds, **_):
+        for m in msgs:
+            for row in parser(m) or []:
+                yield row
+
+    monkeypatch.setattr(liq, "_ws_consume", fake)
+    rt = await _job_rt(state, tmp_path)
+    try:
+        assert await sched_mod._collect_liquidations_bybit(rt) == 2
+        rows = await rt.store.liquidations_in_window(since_ts=0, until_ts=2_000_000_000, venue="bybit")
+        assert sorted(r["symbol"] for r in rows) == ["BTCUSDT", "ETHUSDT"]
+    finally:
+        await rt.aclose()
+
+
 # ---------- stream reconnect (fake WebSocket, no network) ----------
 
 
@@ -553,6 +647,30 @@ async def test_binance_stream_survives_infinite_values():
     )
     assert [(r["qty"], r["qty_src"]) for r in rows] == [(pytest.approx(0.014), "z")]
     assert st.frames == 4 and st.rows == 1 and st.failures == 0
+
+
+async def test_okx_and_bybit_streams_survive_unexpected_shapes():
+    # Before 2026-12-04 each odd frame raised from the parser, which _ws_consume propagates (a parser bug fails the
+    # run): the connection closed and the rest of the window was not collected.
+    okx_frames = [[1], {"arg": "x"}, _okx_msg(data=5), _okx_msg(_okx_inst(_OKX_DETAIL, inst_id=["x"])), _okx_msg(_okx_inst(_OKX_DETAIL))]
+    st = StreamStats()
+    rows = await _drain(
+        liq._ws_consume(
+            liq.OKX_WS_URL,
+            None,
+            lambda ev: parse_okx_liquidation(ev, _OKX_SPECS),
+            max_seconds=0.1,
+            stats=st,
+            connect=_FakeConnect([okx_frames]),
+        )
+    )
+    assert [r["symbol"] for r in rows] == ["BTC-USDT-SWAP"] and st.frames == 5 and st.failures == 0
+    bybit_frames = [json.dumps("allLiquidation.BTCUSDT"), [1], _bybit_msg(data=5), _bybit_msg(_BYBIT_ITEM)]
+    st = StreamStats()
+    rows = await _drain(
+        liq._ws_consume(liq.BYBIT_WS_URL, None, parse_bybit_liquidation, max_seconds=0.1, stats=st, connect=_FakeConnect([bybit_frames]))
+    )
+    assert [r["symbol"] for r in rows] == ["BTCUSDT"] and st.frames == 4 and st.failures == 0
 
 
 async def test_every_stream_connects_over_ipv4(monkeypatch):

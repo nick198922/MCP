@@ -616,6 +616,7 @@ async def test_migration_42_adds_trader_polls_to_a_v41_store(tmp_path):
 
     path = tmp_path / "v41.sqlite"
     con = sqlite3.connect(path)
+    con.execute("PRAGMA synchronous=OFF")  # a throwaway file: no fsync per DDL statement
     for v in sorted(MIGRATIONS):
         if v <= 41:
             for stmt in MIGRATIONS[v]:

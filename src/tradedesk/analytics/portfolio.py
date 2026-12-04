@@ -104,7 +104,11 @@ def underlying_of(instrument: Any) -> str:
       perp. No other quote is guessed (ETHBTC could be ETH/BTC or ETHB/TC), so such a name, a bare USDT and a dated
       BTCUSDT-26DEC26 (leading token BTCUSDT) stay whole; two spellings of one coin then read as two underlyings,
       which only makes the spot check stricter. A stablecoin wrapper spelled joined reads the same way: SUSDC is S,
-      AUSDC is A, so it would net with an S / A perp; store such a token with a '/' name (SUSDC/USD) to keep it apart."""
+      AUSDC is A, so it would net with an S / A perp; store such a token with a '/' name (SUSDC/USD) to keep it apart.
+    * A Binance USD-M dated future, exactly <joined name>_<6 digits> (BTCUSDT_261226, ETHUSDC_270326), reads as its
+      joined name: BTCUSDT_261226 -> BTC, so it nets with a BTC perp. Not COIN-M BTCUSD_261226 (inverse, sized in
+      contracts, not coins): USD is not a joined quote, so it stays BTCUSD. ETHBTC_261226 and Deribit ETH_BTC are not this shape either
+      and read by the leading token (ETHBTC, ETH)."""
     s = str(instrument or "").strip().upper()
     if "/" in s:
         return s.split("/", 1)[0].replace("-", ":")
@@ -118,10 +122,15 @@ def underlying_of(instrument: Any) -> str:
 # Quote suffixes read off a name with no separator (BTCUSDT). Only these two: other quotes are ambiguous (ETHBTC).
 _JOINED_QUOTES = ("USDT", "USDC")
 
+# A Binance USD-M delivery contract: a joined name, '_' and the yymmdd expiry (BTCUSDT_261226). Item 526.
+_DATED_SUFFIX = re.compile(r"([^/:\-_]+)_[0-9]{6}")
+
 
 def _joined_usd_pair(s: str) -> tuple[str, str] | None:
     """(base, quote) of an upper-cased name with no '/', ':', '-' or '_' that ends in USDT / USDC after a non-empty
-    base; else None."""
+    base, or of such a name followed by '_' and 6 digits (BTCUSDT_261226 -> BTC, USDT); else None."""
+    if dated := _DATED_SUFFIX.fullmatch(s):
+        s = dated.group(1)
     if any(c in s for c in "/:-_"):
         return None
     for q in _JOINED_QUOTES:
@@ -132,7 +141,8 @@ def _joined_usd_pair(s: str) -> tuple[str, str] | None:
 
 def quote_of(instrument: Any) -> str | None:
     """Quote asset when the name states one: ETH/BTC -> BTC, BTC/USDT:USDT -> USDT, Deribit ETH_BTC and
-    BTC_USDC-PERPETUAL -> BTC, USDC, a joined BTCUSDT / BTCUSDC -> USDT / USDC (see ``underlying_of``). None when the
+    BTC_USDC-PERPETUAL -> BTC, USDC, a joined BTCUSDT / BTCUSDC and a Binance dated BTCUSDT_261226 -> USDT / USDC
+    (see ``underlying_of``). None when the
     name has no quote (BTC-PERPETUAL, a HIP-3 xyz:TSLA, ETHBTC): its mark is taken as USD, the convention of
     positions_add."""
     s = str(instrument or "").strip().upper()

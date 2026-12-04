@@ -12,7 +12,7 @@ This run is headless and its permissions are fixed. A denied Bash call means onl
 
 ## Read first
 
-`CLAUDE.md`, `docs/HANDOFF.md`, `docs/BACKLOG.md`, `docs/ARCHITECTURE.md`, and for a research-based tool the idea card plus its `docs/verification/` report. Look at how neighbouring tools are written in `src/tradedesk/tools/` and copy their patterns.
+`CLAUDE.md` is already loaded. Read `docs/HANDOFF.md`, `docs/BACKLOG.md`, `docs/ARCHITECTURE.md`, and for a research-based tool the idea card plus its `docs/verification/` report. Look at how neighbouring tools are written in `src/tradedesk/tools/` and copy their patterns.
 
 ## Invariants (from CLAUDE.md, non-negotiable)
 

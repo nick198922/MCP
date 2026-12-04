@@ -377,6 +377,29 @@ def test_parse_bybit_and_okx_drop_rows_the_insert_would_reject():
     assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, "s": 5})) == []
 
 
+def test_parse_drops_bool_timestamp_and_empty_symbol():
+    # Before 2026-12-04 (item 535) a JSON `true` timestamp became int(True) = 1 ms, a stored row at ts 0 (1970), and an
+    # empty symbol was stored as is (review docs/reviews/2026-12-04-liq-parsers-bounds.md, remarks 1-2).
+    assert parse_binance_force_order(_event(T=True)) is None
+    no_t = _event()
+    del no_t["o"]["T"]
+    no_t["E"] = True
+    assert parse_binance_force_order(no_t) is None  # the fallback to the event time is checked too
+    assert parse_binance_force_order(_event(s="")) is None
+    good_bybit = parse_bybit_liquidation(_bybit_msg(_BYBIT_ITEM))[0]
+    for bad in ({"T": True}, {"s": ""}):
+        assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, **bad})) == [], bad
+        assert parse_bybit_liquidation(_bybit_msg({**_BYBIT_ITEM, **bad}, _BYBIT_ITEM)) == [good_bybit], bad
+    good_okx = parse_okx_liquidation(_okx_msg(_okx_inst(_OKX_DETAIL)), _OKX_SPECS)[0]
+    assert parse_okx_liquidation(_okx_msg(_okx_inst({**_OKX_DETAIL, "ts": True})), _OKX_SPECS) == []
+    # okx_contract_specs never yields an empty instId, but the parser must not rely on the caller's specs.
+    specs = {**_OKX_SPECS, "": (0.01, False)}
+    assert parse_okx_liquidation(_okx_msg(_okx_inst(_OKX_DETAIL, inst_id=""), _okx_inst(_OKX_DETAIL)), specs) == [good_okx]
+    # Valid messages parse exactly as before, including a numeric timestamp and Binance's T -> E fallback.
+    assert parse_binance_force_order(_event(T=False))["ts"] == 1_568_014_460
+    assert good_bybit["ts"] == 1_739_502_302 and good_okx["ts"] == 1_793_210_146
+
+
 # ---------- collector jobs ----------
 
 

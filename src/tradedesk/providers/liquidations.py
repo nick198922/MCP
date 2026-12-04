@@ -105,10 +105,13 @@ def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
         side_raw = o["S"]
         qty = float(o[qty_src])
         price = float(o.get("ap") or o.get("p"))
-        ts_ms = int(o.get("T") or event.get("E"))  # JSON Infinity -> OverflowError
+        ts_raw = o.get("T") or event.get("E")
+        ts_ms = int(ts_raw)  # JSON Infinity -> OverflowError
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not isinstance(symbol, str):  # null fails NOT NULL, a list / dict fails binding: the insert loses the whole batch
+    if not isinstance(symbol, str) or not symbol:  # null fails NOT NULL, a list / dict fails binding: batch lost
+        return None
+    if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
         return None
     if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
         return None
@@ -163,10 +166,13 @@ def parse_bybit_liquidation(event: dict[str, Any]) -> list[dict[str, Any]]:
             side_raw = item["S"]
             qty = float(item["v"])
             price = float(item["p"])
-            ts_ms = int(item["T"])
+            ts_raw = item["T"]
+            ts_ms = int(ts_raw)
         except (KeyError, TypeError, ValueError, OverflowError):  # JSON Infinity -> OverflowError
             continue
-        if not isinstance(symbol, str):  # null / list / dict: the insert would reject the whole batch
+        if not isinstance(symbol, str) or not symbol:  # null / list / dict: the insert would reject the whole batch
+            continue
+        if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
             continue
         if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
             continue
@@ -258,7 +264,7 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
         if not isinstance(inst, dict):
             continue
         inst_id = inst.get("instId")
-        if not isinstance(inst_id, str):  # a list / dict is unhashable in specs.get
+        if not isinstance(inst_id, str) or not inst_id:  # a list / dict is unhashable in specs.get
             continue
         spec = specs.get(inst_id)
         details = inst.get("details")
@@ -269,8 +275,11 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
             try:
                 contracts = float(d["sz"])
                 price = float(d["bkPx"])
-                ts_ms = int(d["ts"])
+                ts_raw = d["ts"]
+                ts_ms = int(ts_raw)
             except (KeyError, TypeError, ValueError, OverflowError):  # JSON Infinity -> OverflowError
+                continue
+            if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
                 continue
             if not (0 < contracts < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
                 continue

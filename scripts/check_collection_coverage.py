@@ -349,6 +349,11 @@ def hl_section(con, now: int) -> dict[str, Any]:
     return out
 
 
+def _pct(x: float | None, digits: int) -> str:
+    """A share as a percentage, or ``n/a`` when nothing was expected (the share is None)."""
+    return "n/a" if x is None else f"{x:.{digits}%}"
+
+
 def _print(res: dict[str, Any]) -> None:
     w = res["walls"]
     print(f"(a) book walls: window from {w['from']} (spot ETH from {w['eth_spot_from']}) to {res['now']} UTC")
@@ -356,7 +361,7 @@ def _print(res: dict[str, Any]) -> None:
         tag = "registered" if c["registered"] else "other"
         gaps = ", ".join(f"{_iso(t)}+{n}m" for t, n in c["gaps"]) or "-"
         print(
-            f"  {key:22} [{tag}] minutes {c['present']}/{c['expected']} ({c['share']:.4%}); internal missing "
+            f"  {key:22} [{tag}] minutes {c['present']}/{c['expected']} ({_pct(c['share'], 4)}); internal missing "
             f"{c['missing_internal']}, tail {c['tail_minutes']} (last row {_iso(c['last_row'])}); longest gaps: {gaps}; "
             f"book breaks {c['book_breaks_sum']} (max {c['book_breaks_max_minute']}/min); coin min {c['coin_min']}, "
             f"min threshold {c['min_threshold']}, first open under the coin min {c['first_open_under_coin_min']}"
@@ -365,7 +370,7 @@ def _print(res: dict[str, Any]) -> None:
         print(f"    days short of expected: {low or 'none'}")
     for s, v in w["streams"].items():
         print(
-            f"  journal {s:18} hours {v['hours_with_row']}/{v['hours_expected']} connected {v['connected_share']:.2%} "
+            f"  journal {s:18} hours {v['hours_with_row']}/{v['hours_expected']} connected {_pct(v['connected_share'], 2)} "
             f"short hours (< {FULL_HOUR_S}s) {v['short_hours']} first {v['short_hours_first']} failures {v['failures']} "
             f"reconnects {v['reconnects']}"
         )
@@ -375,7 +380,7 @@ def _print(res: dict[str, Any]) -> None:
         return
     print(f"(b) HL recount: period {h['polls_from']} .. {h['period_end']} UTC, counted to {h['counted_to']} ({h['elapsed_days']} days)")
     print(
-        f"  markers {h['markers']}, ok=1 {h['markers_ok']} ({h['ok_share']:.4%}), ok=0 {h['markers_not_ok']} "
+        f"  markers {h['markers']}, ok=1 {h['markers_ok']} ({_pct(h['ok_share'], 4)}), ok=0 {h['markers_not_ok']} "
         f"(with rows {h['markers_not_ok_with_rows']}); account-runs with rows {h['account_runs_with_rows']}, "
         f"without a marker {h['rows_unmarked']} (runs {h['rows_unmarked_runs']}, first {h['rows_unmarked_first']})"
     )

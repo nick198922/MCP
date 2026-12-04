@@ -266,7 +266,7 @@ async def funding_history(b: Builder, rt: Runtime, symbol: str, interval: str, d
     b.warn(BINANCE_ONLY + " Rates are per funding interval, not annualised.")
     b.warn(
         "Use close (last settlement of the bar; for BTC and ETH daily closes matched every Binance and Bybit "
-        "settlement day 2022-10-30..2026-11-26, 1489 days; other symbols and hourly bars not checked). open, high and "
+        "settlement day 2022-10-30..2026-11-26, 1489 days; other symbols not checked). open, high and "
         "low may carry the previous bar's last rate (BTC/ETH daily Binance bars: open on 6-7 % of days, high and low "
         "on 1-2 %, nearly all in 2026; when carried, high was above the day's largest settlement and low below its "
         "smallest), so high is the largest settlement only when no carried rate beats it. The mean of closes is not "
@@ -274,8 +274,13 @@ async def funding_history(b: Builder, rt: Runtime, symbol: str, interval: str, d
     )
     if interval == "hourly":
         b.warn(
-            "hourly bar semantics are not verified: in hours without a settlement the value may be the last "
-            "settled rate forward-filled, a predicted rate, or the bar may be missing (affects gaps, mean, z-score)."
+            "Hourly bars repeat the last settled rate (checked 2026-12-04 for BTC and ETH, Binance 8 h funding, 30 days "
+            "2026-11-04..2026-12-04, against Binance settlements): the bar starting at a settlement hour closed at the "
+            "settled rate (90/90 per symbol), every other closed bar repeated the last settled rate with open = high = low = "
+            "close (630/630 per symbol; none showed the next rate early), no hour was missing; the open of a settlement "
+            "bar held the previous rate on about half of them. So mean, stdev and z-score over hourly closes are "
+            "time-weighted repeats of the settled rates (an 8 h rate counts 8 times), intervals and gaps count hours, "
+            "not payments, and the series is not a carry basis. Other symbols (4 h / 1 h funding) not checked."
         )
     return b.build(data)
 

@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from tradedesk.analytics.coinalyze_recon import (
     DAY,
+    HOUR,
     best_key,
     compare_pairs,
     compare_series,
     coverage,
     funding_candidates_by_day,
+    hourly_funding_check,
     informative_days,
     liquidation_sum_check,
     mismatch_breakdown,
+    settlement_hours,
     settlements_per_day,
     verdict,
     within,
@@ -163,3 +169,62 @@ def test_liquidation_sum_check():
     assert r2["n_match"] == 0 and r2["max_abs_diff"] == pytest.approx(3.0)
     r3 = liquidation_sum_check(tot, [a, b], abs_tol=1e-9, skip_ts=[D0])
     assert r3["n"] == 0 and r3["share"] is None
+
+
+# ---- hourly funding (scripts/verify_coinalyze_hourly_funding.py, docs/verification/2026-12-04-coinalyze-hourly-funding.md)
+HOURLY = json.loads((Path(__file__).parent / "fixtures/coinalyze_funding_btc_hourly_binance_2026-12-04.json").read_text())
+H_ROWS, H_SETTLE = HOURLY["coinalyze_rows"], [tuple(x) for x in HOURLY["binance_settlements"]]
+H_END = H_ROWS[-1]["ts"] + HOUR  # every bar of the sample is closed at this time
+TOL = 1e-12
+
+
+def test_settlement_hours_rounds_ms_jitter():
+    hours, shape = settlement_hours(H_SETTLE)
+    assert 1794700800 in hours and 1794844800 in hours  # stamped ...002 and ...004 ms after the hour
+    assert shape == {"n": 8, "max_jitter_ms": 4, "same_hour": 0, "spacing_hours": {8: 7}}
+    early, sh = settlement_hours([(1794700800000 - 3, 1e-4), (1794700800000 + 2, 2e-4)])
+    assert early == {1794700800: 2e-4} and sh["same_hour"] == 1 and sh["max_jitter_ms"] == 3
+
+
+def test_hourly_funding_real_sample_forward_fill():
+    """Real BTC sample: settlement bars close at the settled rate, the other bars repeat it (flat), opens split."""
+    r = hourly_funding_check(H_ROWS, H_SETTLE, H_END, TOL)
+    assert r["hours"] == {"rows": 25, "span": 25, "missing": 0, "missing_hours": []}
+    assert r["head_excluded"] == 0 and r["open_bars"] == [] and r["evaluated"]["bars"] == 25
+    s, f = r["settlement"], r["fill"]
+    assert s["n"] == 4 and s["with_bar"] == 4 and s["without_bar"] == 0
+    assert s["close_eq_rate"] == 4 and s["informative"] == 4 and s["informative_close_eq_rate"] == 4
+    assert (s["open_eq_prev"], s["open_eq_rate"], s["open_other"]) == (2, 2, 0)  # 11-16 00:00 and 16:00 carry the old rate
+    assert s["hl_envelope"] == 4
+    assert f == {"n": 21, "close_eq_last": 21, "flat": 21, "both": 21, "informative": 21,
+                 "informative_close_eq_last": 21, "informative_close_eq_next": 0}  # fmt: skip
+    assert all(not v for v in r["mismatches"].values())
+
+
+def test_hourly_funding_open_bar_head_and_mismatches():
+    rows = [dict(x) for x in H_ROWS]
+    # the still-open last bar is left out and listed with the last settled rate
+    r = hourly_funding_check(rows, H_SETTLE, rows[-1]["ts"] + 1800, TOL)
+    assert [b["ts"] for b in r["open_bars"]] == [rows[-1]["ts"]] and r["open_bars"][0]["last"] == pytest.approx(6.177e-05)
+    assert r["evaluated"]["bars"] == 24 and r["settlement"]["n"] == 3
+    # bars before the first settlement hour inside the rows are the partial head window
+    r = hourly_funding_check(rows[3:], H_SETTLE, H_END, TOL)
+    assert r["head_excluded"] == 5 and r["settlement"]["with_bar"] == 3
+    # a missing hour, a predicted-looking fill bar and a settlement bar off the settled rate are counted and listed
+    rows[5] = {**rows[5], "close": 1e-4, "high": 1e-4}
+    rows[16] = {**rows[16], "close": 9e-6, "open": 5e-6}
+    del rows[20]
+    r = hourly_funding_check(rows, H_SETTLE, H_END, TOL)
+    assert r["hours"]["missing"] == 1 and r["hours"]["missing_hours"] == [H_ROWS[20]["ts"]]
+    assert r["fill"]["n"] == 20 and r["fill"]["close_eq_last"] == 19 and r["fill"]["flat"] == 19
+    assert r["settlement"]["close_eq_rate"] == 3 and r["settlement"]["open_other"] == 1
+    assert [m["ts"] for m in r["mismatches"]["settlement_close"]] == [H_ROWS[16]["ts"]]
+    assert r["mismatches"]["fill_close"][0]["last"] == pytest.approx(-2.47e-06)
+    # a settlement without a bar
+    r = hourly_funding_check([x for x in H_ROWS if x["ts"] != 1794816000], H_SETTLE, H_END, TOL)
+    assert r["settlement"]["n"] == 4 and r["settlement"]["without_bar"] == 1 and r["settlement"]["with_bar"] == 3
+
+
+def test_hourly_funding_empty_rows():
+    r = hourly_funding_check([], H_SETTLE, H_END, TOL)
+    assert r["hours"]["rows"] == 0 and r["settlement"] == {} and r["fill"] == {} and r["open_bars"] == []

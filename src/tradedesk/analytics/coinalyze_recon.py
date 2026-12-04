@@ -15,11 +15,16 @@ SECONDS; a daily bar is keyed by its 00:00 UTC open. Rates are decimal fractions
 * :func:`compare_series` / :func:`compare_pairs`: share of pairs within a fixed tolerance and the unit scale
   (median |ours| / |ref|, about 1 when the units agree, about 100 when one side is in percent);
 * :func:`liquidation_sum_check`: does a multi-venue sum equal the sum of its parts on shared intervals;
-* :func:`verdict`: the ✓ / ≈ / ✗ / ◯ mark from a match share, with thresholds fixed before any comparison was run.
+* :func:`verdict`: the ✓ / ≈ / ✗ / ◯ mark from a match share, with thresholds fixed before any comparison was run;
+* :func:`hourly_funding_check`: hourly Coinalyze funding bars against venue settlements (does the bar of a settlement
+  hour close at the settled rate, do the other bars repeat the last settled rate, what does the open of a settlement
+  bar hold); used by ``scripts/verify_coinalyze_hourly_funding.py``
+  (docs/verification/2026-12-04-coinalyze-hourly-funding.md).
 """
 
 from __future__ import annotations
 
+import bisect
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -249,3 +254,147 @@ def liquidation_sum_check(
         "only_total": len(set(tot) - in_all),
         "only_parts": len(in_all - set(tot)),
     }
+
+
+HOUR = 3_600
+MAX_LISTED = 10  # mismatches listed per check (the counts cover all of them)
+
+
+def settlement_hours(settlements_ms: Iterable[tuple[int, float]]) -> tuple[dict[int, float], dict[str, Any]]:
+    """Venue settlements ``(ts_ms, rate)`` -> ``{hour start (unix s): rate}`` and their shape.
+
+    A settlement is stamped a few milliseconds off the hour (Binance: ``08:00:00.002``), so it is keyed by the NEAREST
+    whole hour. Shape: ``n``, ``max_jitter_ms`` (largest |stamp - hour|), ``same_hour`` (settlements that fell on an
+    hour already taken; the later rate is kept) and ``spacing_hours`` (``{hours between consecutive settlements: count}``,
+    8 for an 8 h symbol)."""
+    hours: dict[int, float] = {}
+    jitter, same = 0, 0
+    for t_ms, rate in sorted((int(t), float(r)) for t, r in settlements_ms):
+        h = round(t_ms / 1000 / HOUR) * HOUR
+        jitter = max(jitter, abs(t_ms - h * 1000))
+        same += h in hours
+        hours[h] = rate
+    keys = sorted(hours)
+    spacing: dict[int, int] = {}
+    for a, b in zip(keys, keys[1:], strict=False):
+        spacing[(b - a) // HOUR] = spacing.get((b - a) // HOUR, 0) + 1
+    return hours, {"n": len(hours), "max_jitter_ms": jitter, "same_hour": same, "spacing_hours": dict(sorted(spacing.items()))}
+
+
+def hourly_funding_check(
+    rows: Sequence[Mapping[str, Any]], settlements_ms: Iterable[tuple[int, float]], open_from: int, abs_tol: float
+) -> dict[str, Any]:
+    """Hourly funding bars (``{ts, open, high, low, close}``, ts = bar start in unix s, decimals) against the venue's
+    settlements ``(ts_ms, rate)``.
+
+    A *settlement bar* starts at the (nearest) hour of a settlement; every other bar is a *fill bar*. Bars with
+    ``ts + 1 h > open_from`` (the fetch time) are still open: left out of every check and listed in ``open_bars``. Bars
+    before the first settlement hour inside the rows (the first, partial window: its previous rate is not shown by the
+    rows) are left out too (``head_excluded``). All comparisons use ``abs_tol``.
+
+    * ``hours``: ``rows``, ``span`` (hours first..last bar), ``missing`` (hours without a bar) and up to 10 of them;
+    * ``settlement``: ``n`` settlements in the evaluated window, ``with_bar`` / ``without_bar``, ``close_eq_rate``
+      (close = the settled rate), ``informative`` (settled rate != the previous one: only there does a match tell the
+      new rate from a repeated one) and ``informative_close_eq_rate``; open = the previous rate (``open_eq_prev``), the
+      new one (``open_eq_rate``) or neither; ``hl_envelope`` (high = max(open, close), low = min(open, close)); and
+      the same open counts over the informative bars;
+    * ``fill``: ``n`` bars, ``close_eq_last`` (close = the last settled rate at or before the bar: forward fill),
+      ``flat`` (open = high = low = close), ``both``; ``informative`` (the next settlement differs from the last one,
+      so forward fill and "already the next rate" predict different closes) with ``informative_close_eq_last`` /
+      ``informative_close_eq_next``;
+    * ``mismatches``: up to 10 bars per check that failed it, with the expected rates;
+    * ``open_bars``: the still-open bars with ``last``, the last settled rate at or before their start.
+    """
+    hours, shape = settlement_hours(settlements_ms)
+    keys = sorted(hours)
+    bars = {int(r["ts"]): r for r in rows}
+    ts_all = sorted(bars)
+    out: dict[str, Any] = {"settlements": shape}
+    if not ts_all:
+        return {**out, "hours": {"rows": 0, "span": 0, "missing": 0, "missing_hours": []}, "settlement": {}, "fill": {}, "open_bars": []}
+    span = (ts_all[-1] - ts_all[0]) // HOUR + 1
+    missing = [h for h in range(ts_all[0], ts_all[-1] + 1, HOUR) if h not in bars]
+    out["hours"] = {"rows": len(ts_all), "span": span, "missing": len(missing), "missing_hours": missing[:MAX_LISTED]}
+    closed = [t for t in ts_all if t + HOUR <= open_from]
+    out["open_bars"] = [
+        {
+            **{k: bars[t][k] for k in ("ts", "open", "high", "low", "close")},
+            "last": hours[keys[i - 1]] if (i := bisect.bisect_right(keys, t)) else None,
+        }
+        for t in ts_all
+        if t + HOUR > open_from
+    ]
+    start = next((h for h in keys if h >= ts_all[0]), None)
+    evaluated = [t for t in closed if start is not None and t >= start]
+    out["head_excluded"] = len(closed) - len(evaluated)
+
+    def near(a: float, b: float | None) -> bool:
+        return b is not None and within(float(a), b, abs_tol)
+
+    def around(t: int) -> tuple[float | None, float | None, float | None]:
+        """(rate of the last settlement at or before t, the one before it, the first after t)."""
+        i = bisect.bisect_right(keys, t)
+        last = hours[keys[i - 1]] if i >= 1 else None
+        prev = hours[keys[i - 2]] if i >= 2 else None
+        nxt = hours[keys[i]] if i < len(keys) else None
+        return last, prev, nxt
+
+    st = dict.fromkeys(
+        ("with_bar", "close_eq_rate", "informative", "informative_close_eq_rate", "open_eq_prev", "open_eq_rate",
+         "open_other", "hl_envelope", "informative_open_eq_prev", "informative_open_eq_rate"),
+        0,
+    )  # fmt: skip
+    fl = dict.fromkeys(("n", "close_eq_last", "flat", "both", "informative", "informative_close_eq_last", "informative_close_eq_next"), 0)
+    bad: dict[str, list[dict[str, Any]]] = {"settlement_close": [], "fill_close": [], "fill_not_flat": [], "settlement_open_other": []}
+
+    def note(kind: str, t: int, **kw: Any) -> None:
+        if len(bad[kind]) < MAX_LISTED:
+            bad[kind].append({"ts": t, **{k: bars[t][k] for k in ("open", "high", "low", "close")}, **kw})
+
+    for t in evaluated:
+        b = bars[t]
+        o, h, lo, c = (float(b[k]) for k in ("open", "high", "low", "close"))
+        rate, prev, nxt = around(t)
+        if t in hours:
+            rate = hours[t]
+            st["with_bar"] += 1
+            inf = prev is not None and not near(rate, prev)
+            st["informative"] += inf
+            if near(c, rate):
+                st["close_eq_rate"] += 1
+                st["informative_close_eq_rate"] += inf
+            else:
+                note("settlement_close", t, rate=rate, prev=prev)
+            op, onew = near(o, prev), near(o, rate)
+            st["open_eq_prev"] += op
+            st["open_eq_rate"] += onew
+            st["open_other"] += not op and not onew
+            if inf:
+                st["informative_open_eq_prev"] += op
+                st["informative_open_eq_rate"] += onew
+            if not op and not onew:
+                note("settlement_open_other", t, rate=rate, prev=prev)
+            st["hl_envelope"] += near(h, max(o, c)) and near(lo, min(o, c))
+            continue
+        fl["n"] += 1
+        fill_ok = near(c, rate)
+        flat = near(o, c) and near(h, c) and near(lo, c)
+        fl["close_eq_last"] += fill_ok
+        fl["flat"] += flat
+        fl["both"] += fill_ok and flat
+        if nxt is not None and rate is not None and not near(nxt, rate):
+            fl["informative"] += 1
+            fl["informative_close_eq_last"] += fill_ok
+            fl["informative_close_eq_next"] += near(c, nxt)
+        if not fill_ok:
+            note("fill_close", t, last=rate, next=nxt)
+        if not flat:
+            note("fill_not_flat", t, last=rate)
+    window = [h for h in keys if evaluated and evaluated[0] <= h <= evaluated[-1]]
+    st["n"] = len(window)
+    st["without_bar"] = sum(1 for h in window if h not in bars)
+    out["settlement"] = st
+    out["fill"] = fl
+    out["mismatches"] = bad
+    out["evaluated"] = {"bars": len(evaluated), "first": evaluated[0] if evaluated else None, "last": evaluated[-1] if evaluated else None}
+    return out

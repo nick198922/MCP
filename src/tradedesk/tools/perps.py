@@ -510,8 +510,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "carried rate beats it. "
             "Stats over the closes: latest, mean, stdev, min, max, z-score of the latest, change. The mean of daily "
             "closes is neither the average rate of the day nor the sum of its payments: do not compute carry from it. "
-            "Hourly bars are unverified (in hours without a settlement Coinalyze may repeat the last rate, send a "
-            "predicted one or skip the bar). Descriptive data, not a signal."
+            "Hourly bars (BTC and ETH, Binance 8 h funding, checked 2026-12-04 over 30 days): the bar of a settlement "
+            "hour closes at the settled rate and the bars in between repeat the last settled rate (flat OHLC), so stats "
+            "over hourly closes are time-weighted repeats (an 8 h rate counts 8 times), intervals count hours, not "
+            "payments, and they are not a carry basis; symbols with 4 h / 1 h funding not checked. Descriptive data, "
+            "not a signal."
         ),
     )
     async def perps_funding_history(

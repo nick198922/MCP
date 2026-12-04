@@ -158,6 +158,70 @@ def test_longdated_stage0_counts_a_fresh_print(tmp_path, capsys):
     assert "fresh print <= 7 d: 1" in out and "events with >= 1 fresh tail market: 1" in out
 
 
+def _long_cache_h90(tmp_path: Path, trades90: list[dict | None]) -> Path:
+    # h = 30 complete (a real empty answer), h = 90 with one /trades state per market (None = file not written)
+    ms = []
+    for i, tr in enumerate(trades90):
+        mid = f"lm{i}"
+        ms.append(
+            {
+                "market_id": mid,
+                "event_id": f"e{i}",
+                "T": T_END,
+                "yes_token": "Y",
+                "category": "politics",
+                "eligible": {"30": True, "90": True, "7": False},
+            }
+        )
+        for h, t in ((vl.H_MAIN, {"trades": []}), (90, tr)):
+            t0 = t0_sched(T_END, h)
+            qp = vl.qpath(tmp_path, mid, h)
+            qp.parent.mkdir(parents=True, exist_ok=True)
+            qp.write_text(json.dumps({"n": 1, "step": 3600, "pts": [{"t": t0 - 600, "p": 0.10}]}))
+            if t is not None:
+                tp = vl.tpath(tmp_path, mid, h)
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tp.write_text(json.dumps(t))
+    (tmp_path / "long_markets.json").write_text(json.dumps({"why": {}, "n_streamed": len(ms), "markets": ms}))
+    return tmp_path
+
+
+def _h90_block(out: str) -> str:
+    return out.split("## h = T_sched - 90 d", 1)[1].split("## Gates", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("trades90", "counts"),
+    [
+        ([None, None], "0 of 2"),
+        ([{"error": "RuntimeError: giving up on trades", "trades": []}, None], "0 of 2"),
+        ([{"trades": [{"timestamp": t0_sched(T_END, 90) - DAY_S, "price": 0.12, "asset": "Y"}]}, None], "1 of 2"),
+    ],
+    ids=["none-fetched", "error-and-missing", "partial"],
+)
+def test_longdated_stage0_descriptive_horizon_unmeasured_when_trades_are_missing(tmp_path, capsys, trades90, counts):
+    # old code: "partial" printed "trades fetched 1; fresh print ... 1", a tail count and "events ...: 1" as if measured
+    cache = _long_cache_h90(tmp_path, trades90)
+    vl.stage0(cache, "", n_sim=10)
+    out = capsys.readouterr().out
+    blk = _h90_block(out)
+    assert f"UNMEASURED: /trades answer for {counts} prescreened markets" in blk
+    assert "trades fetched" not in blk and "fresh tail" not in blk and "events with" not in blk
+    # h = 30 is complete and still measured; its gate lines are unchanged
+    assert "## h = T_sched - 30 d" in out and "trades fetched 2; fresh print <= 7 d: 0" in out
+    assert "G1 FAIL structurally" in out
+
+
+def test_longdated_stage0_descriptive_horizon_measured_when_all_trades_answered(tmp_path, capsys):
+    t0 = t0_sched(T_END, 90)
+    fresh = {"trades": [{"timestamp": t0 - DAY_S, "price": 0.12, "asset": "Y"}]}
+    cache = _long_cache_h90(tmp_path, [fresh, {"trades": []}])
+    vl.stage0(cache, "", n_sim=10)
+    blk = _h90_block(capsys.readouterr().out)
+    assert "UNMEASURED" not in blk
+    assert "trades fetched 2; fresh print <= 7 d: 1" in blk and "events with >= 1 fresh tail market: 1" in blk
+
+
 # ----------------------------------------------------------------------------- live v2 sample (2026-12-04)
 
 

@@ -14,25 +14,18 @@ make install   # uv sync --extra dev
 make test      # pytest -n auto (xdist), 1700+ тестів, мережа не потрібна
 make lint      # ruff check + format --check
 make fmt       # ruff format + --fix
-make smoke     # scripts/live_smoke.py: реальні біржі (запускає ВЛАСНИК на своїй машині)
+make smoke     # scripts/live_smoke.py: реальні біржі (сервер їх бачить)
 make run       # stdio-сервер
 make run-http  # streamable-http на :8000
 ```
 Без `make`: `uv run pytest -q`, `python3 -m pytest -q` (pyproject задає `pythonpath=src`).
 
-## Структура
-```
-src/tradedesk/
-  core/        Http (retry, rate-limit, cache, health), TTLCache (single-flight), HealthRegistry, Envelope/Evidence, errors
-  providers/   deribit.py · hyperliquid.py · exchanges.py (ccxt)   ← весь I/O тут
-  analytics/   чисті функції: options (Black-76, Smile, GEX, max pain), derivatives, probability, odds, orderbook, instruments
-  tools/       MCP-інструменти по доменах (system, market, perps, options, quant); register(server, rt)
-  runtime.py   Runtime: settings + cache + health + провайдери; rt.now — підміняємий годинник
-  server.py    build_server(), main() (stdio | streamable-http)
-tests/         conftest.py (фейкові Deribit/HL-транспорти, FakeEx), test_core / test_analytics / test_server
-docs/          ARCHITECTURE, ROADMAP, BACKLOG, HANDOFF, PARITY, SECURITY, adr/, reference/
-scripts/       live_smoke.py
-```
+## Де що лежить
+Структуру коду видно з самого коду; тут лише те, чого з нього не видно.
+- Весь мережевий I/O — у `src/tradedesk/providers/`; `analytics/` — чисті функції; інструменти — `src/tradedesk/tools/`, реєстрація `register(server, rt)`.
+- Реальні зразки відповідей бірж — `tests/fixtures/`; фейкові транспорти — `tests/conftest.py`.
+- Стан і рішення — `docs/HANDOFF.md`, черга — `docs/BACKLOG.md`, звіти досліджень — `docs/verification/`, картки ідей — `docs/ideas/`, база знань з індексом — `docs/knowledge/README.md`.
+- Приватні файли поза git (курси, експорти каналів, відео) — `~/private/`.
 
 ## Інваріанти (не порушувати)
 1. **Інструмент ніколи не кидає виняток назовні.** Збій провайдера → `ProviderError` → `Builder.guard(...)` → запис у `missing`; відповідь все одно повертається (`ok=false`, якщо даних нема).
@@ -54,7 +47,8 @@ scripts/       live_smoke.py
 Інструменти MCP tradedesk (понад 100, точний перелік дає `--list`: ринок, перпи, опціони Deribit і Bybit, ончейн, кванти, журнал, демо) — перше джерело живих даних, а не лише код для правок. Агенти викликають їх так: `uv run python scripts/mcp_call.py --list` (перелік) і `uv run python scripts/mcp_call.py <інструмент> '<JSON аргументів>'` (відповідь — той самий конверт `{ok, data, evidence, missing, warnings}`, що й у чаті). Координатору вони доступні й напряму (`mcp__tradedesk__*`). Коли: стан ринку зараз (скаут перед карткою, критик на перевірці чисел), чи виконана умова правила, чи відповідає новий інструмент після злиття (розробник). Числа для вердикту дослідження — як і раніше, зі скрипта `scripts/verify_*.py` (відтворюваність), але сам скрипт бере дані через ті самі провайдери (`build_server()`).
 
 ## Обмеження середовища
-- Хмарне середовище Claude **не бачить біржі** (проксі повертає 403 на CONNECT; PyPI і GitHub доступні). Не ретраїти іншими командами. Реальні відповіді API: просити власника виконати `curl …`/`make smoke` на його машині й вставити вивід; нові зразки зберігати в `tests/fixtures/` (із позначкою дати й джерела).
+- Сервер бачить біржі напряму. Хмарні сесії Claude (claude.ai/code) — ні: проксі повертає 403 на CONNECT. Там не ретраїти іншими командами, а взяти живі дані через сервер (`scripts/mcp_call.py`) або зразок з `tests/fixtures/`. Нові зразки зберігати в `tests/fixtures/` з датою й джерелом.
+- YouTube блокує IP сервера: транскрипти й відео — через `scripts/mac/yt_fetch.sh` на Mac власника (`.claude/telegram.md`).
 - Доступ до MCP DOUBLETOP (звідки взято зразки) тимчасовий; його схеми збережено в `docs/reference/doubletop-catalog.md`.
 
 ## Git

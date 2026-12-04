@@ -83,6 +83,7 @@ def test_close_reopen_pairs_counts_a_close_undone_at_the_next_run():
 
 def _store(path, positions, polls, snapshot=()):
     con = sqlite3.connect(path)
+    con.execute("PRAGMA synchronous=OFF")  # speed only: each DDL commits on its own, ~3 s of fsyncs per store
     for v in sorted(MIGRATIONS):
         for stmt in MIGRATIONS[v]:
             con.execute(stmt)

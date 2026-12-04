@@ -22,8 +22,10 @@ Such a row is now dropped with a warning; the answer equals the one without that
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
+from collections.abc import Awaitable, Callable
 
 import httpx
 import pytest
@@ -60,6 +62,17 @@ async def _env(rt: Runtime, tool: str, args: dict) -> dict:
         await rt.aclose()
     assert first_nonfinite(env["data"]) is None
     return env
+
+
+_REFS: dict[tuple, dict] = {}
+
+
+async def _ref(key: tuple, run: Callable[[], Awaitable[dict]]) -> dict:
+    """A reference reply (it does not depend on the corrupt value: fixed clock, fake venues, a fresh store), computed
+    once per test process, a deep copy each time (as `_ref` in test_collector_bad_rows)."""
+    if key not in _REFS:
+        _REFS[key] = await run()
+    return copy.deepcopy(_REFS[key])
 
 
 def _same(env: dict, ref: dict) -> None:
@@ -132,7 +145,7 @@ BAD_BARS = {
 @pytest.mark.parametrize("tool", BAR_TOOLS)
 @pytest.mark.parametrize("mode", BAD_BARS.values(), ids=BAD_BARS.keys())
 async def test_a_corrupt_live_bar_is_dropped_with_a_warning(tmp_path, tool, mode):
-    ref = await _env(_rt(tmp_path, _bar_ex(("drop",))), _tool(tool), BAR_TOOLS[tool])
+    ref = await _ref(("bars_drop", tool), lambda: _env(_rt(tmp_path, _bar_ex(("drop",))), _tool(tool), BAR_TOOLS[tool]))
     env = await _env(_rt(tmp_path, _bar_ex(mode)), _tool(tool), BAR_TOOLS[tool])
     _same(env, ref)
     assert any("malformed" in w and "dropped" in w for w in env["warnings"]), env["warnings"]
@@ -141,7 +154,7 @@ async def test_a_corrupt_live_bar_is_dropped_with_a_warning(tmp_path, tool, mode
 @pytest.mark.parametrize("tool", BAR_TOOLS)
 @pytest.mark.parametrize("value", ["abc", NAN, INF, HUGE], ids=["text", "nan", "inf", "1e308"])
 async def test_all_live_bars_corrupt(tmp_path, tool, value):
-    clean = await _env(_rt(tmp_path), _tool(tool), BAR_TOOLS[tool])
+    clean = await _ref(("bars_clean", tool), lambda: _env(_rt(tmp_path), _tool(tool), BAR_TOOLS[tool]))
     env = await _env(_rt(tmp_path, _bar_ex(("all", value))), _tool(tool), BAR_TOOLS[tool])
     if tool == "funding_spread_scan":  # bars only feed the range_7d flag: the scan stands, without it
         ccxt_rows = [i for i, x in enumerate(clean["data"]["rows"]) if x["short_venue"] != "hyperliquid"]
@@ -205,7 +218,7 @@ async def test_hyperliquid_candles_drop_a_corrupt_candle(tmp_path, mode):
     def tr(m: tuple) -> dict:
         return _hl_transports("candleSnapshot", m, HL_CANDLE_COL, "c")
 
-    ref = await _env(_rt(tmp_path, transports=tr(("drop",))), "hyperliquid_candles", HL_ARGS)
+    ref = await _ref(("hl_candles_drop",), lambda: _env(_rt(tmp_path, transports=tr(("drop",))), "hyperliquid_candles", HL_ARGS))
     env = await _env(_rt(tmp_path, transports=tr(mode)), "hyperliquid_candles", HL_ARGS)
     _same(env, ref)
     assert any(w.startswith("1 malformed candles") for w in env["warnings"]), env["warnings"]
@@ -228,7 +241,7 @@ async def test_hyperliquid_trades_drop_a_corrupt_print(tmp_path, mode):
     def tr(m: tuple) -> dict:
         return _hl_transports("recentTrades", m, HL_TRADE_COL, "px")
 
-    ref = await _env(_rt(tmp_path, transports=tr(("drop",))), "hyperliquid_trades", {"coin": "BTC"})
+    ref = await _ref(("hl_trades_drop",), lambda: _env(_rt(tmp_path, transports=tr(("drop",))), "hyperliquid_trades", {"coin": "BTC"}))
     env = await _env(_rt(tmp_path, transports=tr(mode)), "hyperliquid_trades", {"coin": "BTC"})  # a null row raised
     assert env["ok"] is ref["ok"] is True and env["data"]["summary"] == ref["data"]["summary"]
 
@@ -262,7 +275,7 @@ BAD_LEVELS = {
 
 @pytest.mark.parametrize("mode", BAD_LEVELS.values(), ids=BAD_LEVELS.keys())
 async def test_market_orderbook_drops_a_corrupt_level(tmp_path, mode):
-    ref = await _env(_rt(tmp_path, _book_ex(("drop",))), "market_orderbook", BOOK_ARGS)
+    ref = await _ref(("book_drop",), lambda: _env(_rt(tmp_path, _book_ex(("drop",))), "market_orderbook", BOOK_ARGS))
     env = await _env(_rt(tmp_path, _book_ex(mode)), "market_orderbook", BOOK_ARGS)
     _same(env, ref)
     assert any(w.startswith("1 malformed book levels") for w in env["warnings"]), env["warnings"]
@@ -292,14 +305,14 @@ TRADES_ARGS = {"exchange": "binanceusdm", "symbol": SYM}
     ids=str,
 )
 async def test_market_trades_drops_a_corrupt_print(tmp_path, mode):
-    ref = await _env(_rt(tmp_path, _trades_ex(("drop",))), "market_trades", TRADES_ARGS)
+    ref = await _ref(("trades_drop",), lambda: _env(_rt(tmp_path, _trades_ex(("drop",))), "market_trades", TRADES_ARGS))
     env = await _env(_rt(tmp_path, _trades_ex(mode)), "market_trades", TRADES_ARGS)
     assert env["ok"] is ref["ok"] is True and env["data"]["summary"] == ref["data"]["summary"]
 
 
 @pytest.mark.parametrize("value", [NAN, INF, -INF, HUGE, BIG], ids=["nan", "inf", "neg_inf", "1e308", "big_int"])
 async def test_market_trades_a_bad_timestamp_reads_as_absent(tmp_path, value):
-    clean = await _env(_rt(tmp_path), "market_trades", TRADES_ARGS)
+    clean = await _ref(("trades_clean",), lambda: _env(_rt(tmp_path), "market_trades", TRADES_ARGS))
     env = await _env(_rt(tmp_path, _trades_ex(("cell", "ts", value))), "market_trades", TRADES_ARGS)  # NaN / inf raised
     s, c = env["data"]["summary"], clean["data"]["summary"]
     assert s["count"] == c["count"] and s["quote_volume"] == c["quote_volume"] and len(s["cvd_series"]) == len(c["cvd_series"]) - 1
@@ -334,7 +347,7 @@ FUNDING_TOOLS = {
 @pytest.mark.parametrize("value", [HUGE, -HUGE, 2.0], ids=["1e308", "neg_1e308", "200pct"])
 async def test_a_funding_rate_beyond_100_pct_is_dropped(tmp_path, tool, value):
     # 1e308 raised out of perps_funding_history and gave Infinity / NaN in the scans (and the removed carry_paper_open).
-    ref = await _env(_rt(tmp_path, _funding_ex(("drop",))), tool, FUNDING_TOOLS[tool])
+    ref = await _ref(("funding_drop", tool), lambda: _env(_rt(tmp_path, _funding_ex(("drop",))), tool, FUNDING_TOOLS[tool]))
     env = await _env(_rt(tmp_path, _funding_ex(("cell", "rate", value))), tool, FUNDING_TOOLS[tool])
     _same(env, ref)
     assert any("funding rows" in w and "dropped" in w for w in env["warnings"]), env["warnings"]

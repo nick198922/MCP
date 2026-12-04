@@ -214,6 +214,41 @@ async def test_chain_metrics_invalid_chain():
     assert env["ok"] is False and env["missing"][0]["reason"] == "invalid_argument"
 
 
+# Real sample (2026-12-04): DefiLlama's chain is "Hyperliquid L1"; raw "HyperEVM" gave 404 (TVL) / 500 (overview) live.
+LLAMA_HL = json.loads((FIX / "defillama_hyperliquid_l1_2026-12-04.json").read_text())
+HL_PATHS = {"/v2/historicalChainTvl/Hyperliquid%20L1", "/overview/dexs/Hyperliquid%20L1", "/overview/fees/Hyperliquid%20L1"}
+
+
+@pytest.mark.parametrize("alias", ["hyperliquid", "HyperEVM"])
+async def test_chain_metrics_hyperliquid_alias_real_sample(alias):
+    seen = []
+
+    def handler(req):
+        path = req.url.raw_path.split(b"?")[0].decode()
+        seen.append(path)
+        kind = {"/v2/historicalChainTvl/": "tvl", "/overview/dexs/": "dexs", "/overview/fees/": "fees"}
+        for prefix, key in kind.items():
+            if path in HL_PATHS and path.startswith(prefix):
+                return httpx.Response(200, json=LLAMA_HL[key])
+        return httpx.Response(404, text="not mocked")
+
+    rt = Runtime(Settings(http_retries=1, http_retry_backoff=0.0, cache_scale=0.0), transports={"defillama": httpx.MockTransport(handler)})
+    rt.now = lambda: datetime(2026, 12, 4, 4, 21, tzinfo=UTC)
+    srv, _ = build_server(rt)
+    env = await call(srv, "chain_metrics", chain=alias)
+    assert sorted(seen) == sorted(HL_PATHS)  # one request per endpoint, one name for all three
+    assert env["ok"] is True and env["missing"] == []
+    d = env["data"]
+    assert d["chain"] == "Hyperliquid L1"
+    assert d["tvl"]["usd"] == pytest.approx(2254242307) and d["tvl"]["stale"] is False
+    assert d["dex_volume_24h"]["usd_24h"] == pytest.approx(1042938425.61)
+    assert d["fees_24h"]["usd_24h"] == pytest.approx(14362907.84)
+    # Our recomputed changes agree with DefiLlama's own change_* (percent, 2 dp) on the real sample.
+    for panel, kind in (("dex_volume_24h", "dexs"), ("fees_24h", "fees")):
+        for up, mine in UPSTREAM_MAP.items():
+            assert d[panel][mine] == pytest.approx(LLAMA_HL[kind][up] / 100, abs=6e-5), (panel, up)
+
+
 WSOL = "So11111111111111111111111111111111111111112"
 USDC_ETH = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 

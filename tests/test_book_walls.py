@@ -939,6 +939,100 @@ async def test_job_cancelled_while_journaling_stores_each_wall_once_and_keeps_th
         await rt.aclose()
 
 
+def _wall_then_minute_stream(monkeypatch):
+    """Bybit rows: a wall that closes, then the second minute row, so walls and depth go in the same flush."""
+    wall = (62_850.0, 40.0)
+
+    async def fake(symbols, *, max_seconds, stats):
+        yield {"kind": "_open", "feed": "book"}
+        yield {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0, "u": 10, "bids": [*BTC_BIDS, wall], "asks": BTC_ASKS}
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 7_000, "u": 11, "bids": [(62_850.0, 0.0)], "asks": []}
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 61_000, "u": 12, "bids": [], "asks": [(63_010.0, 2.0)]}
+        await asyncio.Event().wait()  # not reached: the depth write above fails or is cancelled
+
+    monkeypatch.setattr(obs, "bybit_book_stream", fake)
+
+
+async def test_job_cancelled_while_writing_depth_stores_each_wall_once(state, tmp_path, monkeypatch):
+    # Item 537: Scheduler.stop() lands in insert_book_depth after the walls of the same flush committed; finally must
+    # not insert them again (book_wall_event has no unique key), and it still writes the minute row.
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"])
+    real = rt.store.insert_book_depth
+    in_write = asyncio.Event()
+
+    async def hanging_after_the_wall(rows):
+        if not in_write.is_set() and await rt.store.book_wall_events():  # the depth write that follows the wall
+            in_write.set()
+            await asyncio.Event().wait()  # cancelled here
+        return await real(rows)
+
+    monkeypatch.setattr(rt.store, "insert_book_depth", hanging_after_the_wall)
+    run = asyncio.create_task(job(rt))
+    try:
+        await asyncio.wait_for(in_write.wait(), 2)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+        assert len(await rt.store.book_wall_events()) == 1  # before the fix: 2, finally flushed the buffer again
+        assert [d["ts"] for d in await rt.store.book_depth_rows()] == [T0 // 1000, T0 // 1000 + 60]  # retried by finally
+    finally:
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+        await rt.aclose()
+
+
+async def test_job_failing_to_write_depth_stores_each_wall_once(state, tmp_path, monkeypatch):
+    # Item 537: a plain error in insert_book_depth after the walls committed: finally retries the minute row only.
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"])
+    real = rt.store.insert_book_depth
+    failed = []
+
+    async def failing_after_the_wall(rows):
+        if not failed and await rt.store.book_wall_events():
+            failed.append(True)
+            raise sqlite3.OperationalError("database is locked")
+        return await real(rows)
+
+    monkeypatch.setattr(rt.store, "insert_book_depth", failing_after_the_wall)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await job(rt)
+        assert failed == [True]
+        assert len(await rt.store.book_wall_events()) == 1  # before the fix: 2
+        assert [d["ts"] for d in await rt.store.book_depth_rows()] == [T0 // 1000, T0 // 1000 + 60]
+    finally:
+        await rt.aclose()
+
+
+async def test_job_failing_to_write_walls_retries_them_once_in_finally(state, tmp_path, monkeypatch):
+    # The other side of item 537: walls whose insert did not happen stay buffered, finally writes them exactly once.
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"])
+    real = rt.store.insert_book_wall_events
+    calls = []
+
+    async def failing_once(rows):
+        if rows:
+            calls.append(len(rows))
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+        return await real(rows)
+
+    monkeypatch.setattr(rt.store, "insert_book_wall_events", failing_once)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await job(rt)
+        assert calls == [1, 1]  # failed in the loop, written by finally
+        assert len(await rt.store.book_wall_events()) == 1
+    finally:
+        await rt.aclose()
+
+
 async def test_job_run_fails_when_the_book_stream_is_down(state, tmp_path, monkeypatch):
     async def down(symbols, *, max_seconds, stats):
         raise TimeoutError("timed out during opening handshake")

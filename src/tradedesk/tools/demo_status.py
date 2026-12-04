@@ -84,9 +84,8 @@ def _setup_rows(rows: list[dict[str, Any]], details: bool) -> list[dict[str, Any
                 "wilson95": _pair(fill["band"]["wilson"], 4),
                 "verdict": fill["verdict"],
                 "side": fill["side"],
+                "notes": fill["notes"],  # short; also compact: an n of 0 needs its «still within the deadline» note
             }
-            if details:
-                f["notes"] = fill["notes"]
             item["fill"] = f
         out.append(item)
     return out
@@ -179,7 +178,10 @@ def register(server: MCPServer, rt: Runtime) -> None:
             f"{MIN_DEMO} closed trades), consistent (inside the decision band) or no (outside it; `side` says below or "
             "above, also in Ukrainian). Limit setups (S28, S17) "
             "also have `fill`: share of placements past their deadline that filled (decimal) against the passport share "
-            "with a 95 % Wilson CI. S28 counts only trades whose signal bar is from 2026-11-10 00:00 UTC (the score >= 1 "
+            "with a 95 % Wilson CI, and its Ukrainian `notes` (also in the compact answer): how many placements are still "
+            "within their deadline (not in the share yet, how many of them already filled, the nearest deadline date; S17 "
+            "rests 90 days, so its `fill.n` stays 0 for a while although trades close), stale pending ones and fills "
+            "that left no position. S28 counts only trades whose signal bar is from 2026-11-10 00:00 UTC (the score >= 1 "
             "selection, with its own band and first-30 drop threshold -0.501R) in `n`, `mean_r` and `fill`; earlier "
             "(score >= 2) trades and ones without a signal time are left out and named in its notes "
             "(include_details=true). `s12_stop_rule`: the owner's S12 stop rule (v9: n >= 30 and mean below -0.827 -> stop "

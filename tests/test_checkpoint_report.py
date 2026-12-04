@@ -176,6 +176,37 @@ def test_fill_share_counts_closing_as_filled_and_notes_stale_pending():
     assert not any("pending" in x for x in cp.fill_forward(s28, filled + fresh, NOW)["notes"])
 
 
+def test_fill_share_notes_placements_still_within_their_deadline():
+    """Item 543: S17 rests 90 days, so 4 closed trades showed «рано: 0 з 30» with nothing else. A note counts the
+    placements whose deadline is ahead (any status the share reads, a missed kill-switch cancel included), how many of
+    them filled (closed / open / orphaned by the fill time, or a missed FILL_LOST) and the nearest deadline; n, the
+    share and the label are unchanged, a rejected row is not counted."""
+    s17 = next(s for s in cp.DEMO if s.setup == "S17")
+    base = {"setup": "S17", "timeframe": "1d", "signal_ts": V9 - DAY}
+    soon, late = cp._ms(2027, 1, 20, 8), cp._ms(2027, 2, 1)
+    ahead = [_trade(i, "S17", 0.5, tf="1d", rest_until=late) for i in range(2)]  # closed before their deadline
+    ahead += [
+        base | {"link_id": "op", "status": "open", "opened_ts": V9, "rest_until": late},
+        base | {"link_id": "or", "status": "orphaned", "opened_ts": V9, "rest_until": late},
+        base | {"link_id": "fut", "status": "open", "opened_ts": NOW + H, "rest_until": late},  # fill after now: not yet
+        base | {"link_id": "pe", "status": "pending", "opened_ts": V9, "rest_until": soon},
+        base | {"link_id": "ks", "status": "missed", "note": "kill-switch: the resting limit is cancelled", "rest_until": late},
+        base | {"link_id": "fl", "status": "missed", "note": "; no position after the fill", "rest_until": late},
+    ]
+    rejected = base | {"link_id": "rj", "status": "rejected", "rest_until": cp._ms(2026, 12, 1)}
+    past = [_trade(10, "S17", -1.0, tf="1d", rest_until=V9 + H)]
+    old = cp.fill_forward(s17, past, NOW)
+    f = cp.fill_forward(s17, [*past, *ahead, rejected], NOW)
+    assert (
+        (f["n"], f["metric"], f["verdict"], f["side"]) == (old["n"], old["metric"], old["verdict"], old["side"]) == (1, 1.0, cp.EARLY, None)
+    )
+    assert f["notes"] == [
+        "рано: 1 з 30 розміщень, чий строк минув",
+        "розміщень, чий строк ще не минув (у частці поки не враховані): 8, з них уже заповнені 5; найближчий строк минає 2027-01-20 UTC",
+    ]
+    assert old["notes"] == ["рано: 1 з 30 розміщень, чий строк минув"]  # none ahead: no note
+
+
 def test_fill_share_counts_an_orphaned_placement_as_filled():
     """Item 326: the demo trader orphans only a filled trade; it used to drop out of both sides of the share."""
     s28 = next(s for s in cp.DEMO if s.setup == "S28")

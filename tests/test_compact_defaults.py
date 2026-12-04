@@ -798,11 +798,10 @@ async def test_demo_status_default_is_compact_and_details_are_opt_in(tmp_path):
     assert default["data"]["open_count"] == full["data"]["open_count"] == len(full["data"]["open"]) == 40
     assert len(default["data"]["open"]) == 10 and len(full["data"]["closed_recent"]) == 50
     # the per-setup numbers, the S12 rule and the notes are the same either way; only lists and per-setup text differ
+    # (the short `fill` notes stay in the compact answer too, item 543)
     slim = [{k: v for k, v in s.items() if k not in ("name", "source", "notes")} for s in full["data"]["setups"]]
     for s in slim:
         s["band"] = {k: v for k, v in s["band"].items() if k != "rolling"}
-        if "fill" in s:
-            s["fill"] = {k: v for k, v in s["fill"].items() if k != "notes"}
     assert default["data"]["setups"] == slim
     assert default["data"]["s12_stop_rule"] == full["data"]["s12_stop_rule"] and default["data"]["notes"] == full["data"]["notes"]
 

@@ -6,7 +6,8 @@
 expected vs present minutes of ``book_depth_minute`` from the registered start (per UTC day), the longest internal gaps,
 the tail since the last row, the book breaks the rows report (``gaps``), the hourly connection journal
 ``book_stream_hour`` per stream, and whether any wall opened in the window under the venue's coin minimum (a regime
-change; only MIN(threshold) and the first such open time are read, no wall is counted).
+change; only MIN(threshold) and the first such open time are read, no wall is counted), and the exact duplicate rows of
+``book_wall_event`` (equal in every column but ``id``; groups and extra rows only, counted in SQL, nothing removed).
 
 The registered series (``REGISTERED``) and their journal streams (``REGISTERED_STREAMS``) are always reported, so one
 with no row at all shows 0 of the expected minutes / hours instead of dropping out of the output.
@@ -24,8 +25,9 @@ after the counting end (``--now`` in the past and a run since, or a run after th
 and says so. Without ``--now``, a run in progress counts: its markers are written ``ok = 0`` before polling, so the
 ``ok = 1`` share is understated until it finishes (run again a few minutes later, or pass ``--now`` before the run).
 
-Blind by design: no price, mid, return, wall count, episode, P&L or other outcome is read or printed; no candle is
-fetched; no network. The store is opened read-only (``mode=ro``).
+Blind by design: no price, mid, return, number of walls, episode, P&L or other outcome is read into Python or printed
+(the only wall tally is the number of exact duplicate rows, grouped inside SQL); no candle is fetched; no network.
+The store is opened read-only (``mode=ro``).
 """
 
 from __future__ import annotations
@@ -278,11 +280,26 @@ def last_run_skip(last_ts: int, upto: int, max_state_ts: int | None) -> str | No
 # --- store (read-only) ------------------------------------------------------------------------------------------------
 
 
+def wall_duplicates(con, venue: str, symbol: str, start: int, end: int) -> tuple[int, int]:
+    """Exact duplicate rows of ``book_wall_event`` among the walls of (venue, symbol) opened in [start, end) (unix
+    seconds): rows equal in every column except ``id`` (``GROUP BY`` treats NULLs as equal, so two 'gap' walls with
+    ``size_end`` NULL and all else equal are a duplicate; NULL vs 0 is not). Returns (groups with > 1 row, extra rows
+    = rows minus groups). Counted in SQL: no wall content reaches Python. Nothing is removed (read-only store)."""
+    cols = ", ".join(f'"{r[1]}"' for r in con.execute("PRAGMA table_info(book_wall_event)") if r[1] != "id")
+    row = con.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(n - 1), 0) FROM (SELECT COUNT(*) AS n FROM book_wall_event"
+        f" WHERE venue = ? AND symbol = ? AND open_ms >= ? AND open_ms < ? GROUP BY {cols} HAVING COUNT(*) > 1)",
+        (venue, symbol, start * 1000, end * 1000),
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+
 def walls_section(con, now: int) -> dict[str, Any]:
     start_all, start_eth = _ts(WALLS_FROM), _ts(ETH_SPOT_FROM)
     job_of = {table: job for job, table in VENUE_ID.items()}
     found = {(str(v), str(s)) for v, s in con.execute("SELECT DISTINCT venue, symbol FROM book_depth_minute")}
     out: dict[str, Any] = {"from": WALLS_FROM, "eth_spot_from": ETH_SPOT_FROM, "analysis_at": WALLS_ANALYSIS_AT, "keys": {}}
+    dup_groups = dup_extra = 0
     for venue, symbol in sorted(found | REGISTERED):  # a registered series with no row shows 0 / expected
         start = start_eth if (venue, symbol) == ("binance", "ETHUSDT") else start_all
         ts = [r[0] for r in con.execute(
@@ -298,8 +315,12 @@ def walls_section(con, now: int) -> dict[str, Any]:
             " WHERE venue = ? AND symbol = ? AND open_ms >= ? AND open_ms < ?",
             (bar if bar is not None else -1.0, venue, symbol, start * 1000, now * 1000),
         ).fetchone()
+        groups, extra = wall_duplicates(con, venue, symbol, start, now)
+        dup_groups, dup_extra = dup_groups + groups, dup_extra + extra
         cov = minute_coverage(ts, start, now)
         cov.update(
+            wall_dup_groups=groups,
+            wall_dup_extra_rows=extra,
             registered=(venue, symbol) in REGISTERED,
             start=_iso(start),
             book_breaks_sum=int(breaks[0]),
@@ -309,6 +330,12 @@ def walls_section(con, now: int) -> dict[str, Any]:
             first_open_under_coin_min=_iso(lo[1] / 1000) if lo[1] is not None else None,
         )
         out["keys"][f"{venue}:{symbol}"] = cov
+    out["wall_duplicates"] = {
+        "scope": "walls opened in each listed venue:symbol window [start, now); keys without book_depth_minute rows are not counted",
+        "groups": dup_groups,
+        "extra_rows": dup_extra,
+        "by_key": {k: [c["wall_dup_groups"], c["wall_dup_extra_rows"]] for k, c in out["keys"].items() if c["wall_dup_groups"]},
+    }
     rows = con.execute(
         "SELECT stream, hour_ts, connected_s, failures, reconnects FROM book_stream_hour WHERE hour_ts >= ? AND hour_ts < ?",
         (start_all, now),
@@ -368,6 +395,12 @@ def _print(res: dict[str, Any]) -> None:
         )
         low = {d: v for d, v in c["per_day"].items() if v[1] < v[0]}
         print(f"    days short of expected: {low or 'none'}")
+    d = w["wall_duplicates"]
+    print(
+        f"  book_wall_event exact duplicates (all columns but id; {d['scope']}): {d['groups']} groups, "
+        f"{d['extra_rows']} extra rows; by key [groups, extra]: {d['by_key'] or 'none'} (not removed; exclusion is decided "
+        f"in the item 2 registration)"
+    )
     for s, v in w["streams"].items():
         print(
             f"  journal {s:18} hours {v['hours_with_row']}/{v['hours_expected']} connected {_pct(v['connected_share'], 2)} "

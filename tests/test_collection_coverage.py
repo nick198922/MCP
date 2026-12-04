@@ -89,6 +89,68 @@ def test_walls_section_shows_registered_series_and_streams_without_rows() -> Non
     assert w["streams"]["binance_spot:book"]["hours_with_row"] == 0 and w["streams"]["binance_spot:book"]["hours_expected"] == 1
 
 
+_WALL_COLS = (
+    "venue, symbol, side, price, open_ms, close_ms, size_open, size_max, size_end, threshold, dist_open, dist_min, "
+    "dist_close, mid_close, traded, reason, gaps"
+)
+
+
+def _wall(open_ms: int, **kw) -> tuple:
+    w = {
+        "venue": "binanceusdm", "symbol": "BTCUSDT", "side": "bid", "price": 90000.5, "open_ms": open_ms,
+        "close_ms": open_ms + 5000, "size_open": 30.0, "size_max": 31.5, "size_end": 0.0, "threshold": 25.0,
+        "dist_open": 0.002, "dist_min": 0.001, "dist_close": 0.0015, "mid_close": 90100.0, "traded": 1.25,
+        "reason": "withdrawn", "gaps": 0,
+    }  # fmt: skip
+    w.update(kw)
+    return tuple(w[c.strip()] for c in _WALL_COLS.split(","))
+
+
+def _walls_db(rows: list[tuple]) -> sqlite3.Connection:
+    con = sqlite3.connect(":memory:")
+    for sql in MIGRATIONS[41]:
+        con.execute(sql)
+    con.executemany(f"INSERT INTO book_wall_event ({_WALL_COLS}) VALUES ({', '.join('?' * 17)})", rows)
+    return con
+
+
+def test_wall_duplicates_counts_exact_copies_only() -> None:
+    start = cc._ts(cc.WALLS_FROM)
+    t = start * 1000 + 60_000
+    rows = [
+        _wall(t), _wall(t), _wall(t),  # one group of 3: 2 extra rows
+        _wall(t + 1000), _wall(t + 1000, traded=1.5),  # near-duplicate: differs in one column, not counted
+        _wall(t + 2000, size_end=None, reason="gap"), _wall(t + 2000, size_end=None, reason="gap"),  # NULL = NULL: a pair
+        _wall(t + 3000, size_end=None), _wall(t + 3000, size_end=0.0),  # NULL vs 0: not a duplicate
+        _wall(t + 4000, symbol="ETHUSDT"), _wall(t + 4000, symbol="ETHUSDT"),  # another key
+        _wall(start * 1000 - 1000), _wall(start * 1000 - 1000),  # opened before the window: not counted
+    ]  # fmt: skip
+    con = _walls_db(rows)
+    now = start + 3600
+    assert cc.wall_duplicates(con, "binanceusdm", "BTCUSDT", start, now) == (2, 3)
+    assert cc.wall_duplicates(con, "binanceusdm", "ETHUSDT", start, now) == (1, 1)
+    assert cc.wall_duplicates(con, "binanceusdm", "BTCUSDT", start - 3600, now) == (3, 4)  # the early pair now counts
+    w = cc.walls_section(con, now)
+    d = w["wall_duplicates"]
+    assert d["groups"] == 3 and d["extra_rows"] == 4
+    assert d["by_key"] == {"binanceusdm:BTCUSDT": [2, 3], "binanceusdm:ETHUSDT": [1, 1]}
+    assert con.execute("SELECT COUNT(*) FROM book_wall_event").fetchone()[0] == len(rows)  # nothing removed
+
+
+def test_wall_duplicates_zero_and_printed(capsys) -> None:
+    start = cc._ts(cc.WALLS_FROM)
+    t = start * 1000 + 60_000
+    con = _walls_db([_wall(t), _wall(t, side="ask"), _wall(t, size_end=None)])
+    assert cc.wall_duplicates(con, "binanceusdm", "BTCUSDT", start, start + 3600) == (0, 0)
+    assert cc.wall_duplicates(_walls_db([]), "binanceusdm", "BTCUSDT", start, start + 3600) == (0, 0)
+    w = cc.walls_section(con, start + 3600)
+    assert w["wall_duplicates"]["groups"] == 0 and w["wall_duplicates"]["by_key"] == {}
+    cc._print({"walls": w, "now": cc._iso(start + 3600), "hl": {}})
+    out = capsys.readouterr().out
+    assert "book_wall_event exact duplicates (all columns but id; walls opened in each listed" in out
+    assert "0 groups, 0 extra rows; by key [groups, extra]: none" in out
+
+
 def test_print_shows_n_a_when_nothing_was_expected(capsys) -> None:
     # Before item 535 `_print` formatted a None share with `:.4%` and raised TypeError: a registered series with 0
     # expected minutes (spot ETH starts a day later), or no full journal hour yet (`--now` 30 min after the start).

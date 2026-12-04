@@ -62,6 +62,10 @@ ALLOWED: dict[str, str] = {
         "httpx only for handlers (httpx.Response); the server and its httpx.MockTransport per provider come from "
         "test_contract_risk.make_server"
     ),
+    "test_graceful_shutdown.py": (
+        "httpx.AsyncClient talks only to a uvicorn server the test starts on a 127.0.0.1 socket (port 0); a "
+        "MockTransport cannot show how uvicorn shuts down with an open connection"
+    ),
 }
 
 

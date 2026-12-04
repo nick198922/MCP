@@ -77,7 +77,7 @@ async def test_dex_pairs_happy():
     liqs = [p["liquidity_usd"] for p in d["pairs"]]
     assert liqs == sorted(liqs, reverse=True)
     assert d["pairs"][0]["base_token"]["symbol"] == "SOL" and d["pairs"][0]["likely_fake"] is True
-    assert d["likely_fake_count"] == 1
+    assert d["likely_fake_count"] == 1 and d["likely_fake_unverifiable_count"] == 0
     real = d["pairs"][1]
     assert real["base_token"]["symbol"] == "Fartcoin"  # trailing space trimmed
     assert isinstance(real["price_usd"], float) and isinstance(real["liquidity_usd"], float)
@@ -337,6 +337,78 @@ def test_tvl_gap_and_staleness():
     assert tvl_summary(full, last + 3600)["stale"] is False
     st = tvl_summary(full, last + 5 * day)
     assert st["stale"] is True and st["age_days"] == 5.0
+
+
+# Polygon has no CANONICAL_TOKENS list, so the address value does not matter for the verdict (Polygon native USDC).
+POLY_USDC = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"
+
+
+def test_unlisted_chain_thin_major_pool_is_unverifiable_not_fake():
+    # USDC on polygon, $300M liquidity, $2M volume (0.67 % turnover): the fake-ticker pattern, but no list to check.
+    fake, reason = likely_fake("USDC", 3e8, 2e6, chain="polygon", address=POLY_USDC)
+    assert fake is None
+    assert "no canonical token list for chain 'polygon'" in reason and "verify it by hand" in reason
+    assert likely_fake("WETH", 3e8, 2e6, chain=" Polygon ", address="0x" + "ab" * 20)[0] is None  # chain case/space
+    assert likely_fake("USDC", 3e8, 2e6, chain="hyperevm", address="")[0] is None  # no address either
+    # Outside the pattern nothing changes on an unlisted chain.
+    assert likely_fake("USDC", 3e8, 1e7, chain="polygon", address=POLY_USDC) == (False, None)  # 3.3 % turnover
+    assert likely_fake("USDC", 5e5, 0.0, chain="polygon", address=POLY_USDC) == (False, None)  # under $1M
+    assert likely_fake("PEPE", 3e8, 1.0, chain="polygon", address=POLY_USDC) == (False, None)  # not a major ticker
+    # Listed chains keep the verdict: an impostor is still True, and an empty chain keeps the bare rule (True).
+    assert likely_fake("USDC", 3e8, 2e6, chain="ethereum", address="0x" + "ab" * 20)[0] is True
+    assert likely_fake("USDC", 3e8, 2e6, chain="", address=POLY_USDC)[0] is True
+
+
+def _poly_pair(base_sym, base_addr, quote_sym, quote_addr, liq=3e8, vol=2e6, chain="polygon", pair_addr="0x" + "1" * 40):
+    return {
+        "chainId": chain,
+        "dexId": "uniswap",
+        "pairAddress": pair_addr,
+        "baseToken": {"address": base_addr, "symbol": base_sym},
+        "quoteToken": {"address": quote_addr, "symbol": quote_sym},
+        "liquidity": {"usd": liq},
+        "volume": {"h24": vol},
+    }
+
+
+def test_parse_pair_unverifiable_side_and_precedence():
+    weth = "0x" + "7" * 40
+    out = summarise_pairs(
+        [
+            _poly_pair("WETH", weth, "USDC", POLY_USDC),  # both sides unverifiable -> base reason
+            _poly_pair("FOO", "0x" + "f" * 40, "USDC", POLY_USDC, liq=2e8, vol=1e6, pair_addr="0x" + "2" * 40),  # quote only, 0.5 %
+            _poly_pair("FOO", "0x" + "f" * 40, "USDC", POLY_USDC, liq=1e8, vol=5e6, pair_addr="0x" + "3" * 40),  # 5 %
+        ]
+    )
+    both, quote_only, busy = out["pairs"]
+    assert both["likely_fake"] is None and both["likely_fake_reason"].startswith("symbol WETH")
+    assert quote_only["likely_fake"] is None and quote_only["likely_fake_reason"].startswith("quote token: symbol USDC")
+    assert busy["likely_fake"] is False and busy["likely_fake_reason"] is None
+    assert out["likely_fake_count"] == 0 and out["likely_fake_unverifiable_count"] == 2
+
+
+async def test_dex_pairs_counts_and_warns_unverifiable_apart_from_fake():
+    """Polygon USDC/WETH thin pool (null) next to the solana fake SOL (true): two counts and two distinct warnings."""
+
+    def handler(req):
+        return httpx.Response(200, json={"pairs": [FAKE_SOL, _poly_pair("WETH", "0x" + "7" * 40, "USDC", POLY_USDC)]})
+
+    env = await call(make_server(dex_handler=handler), "dex_pairs", addresses=[POLY_USDC])
+    assert env["ok"] is True
+    d = env["data"]
+    by_chain = {p["chain"]: p for p in d["pairs"]}
+    assert by_chain["solana"]["likely_fake"] is True and by_chain["polygon"]["likely_fake"] is None
+    assert d["likely_fake_count"] == 1 and d["likely_fake_unverifiable_count"] == 1
+    fake_w = [w for w in env["warnings"] if "look like fake-ticker pools" in w]
+    unver_w = [w for w in env["warnings"] if "could not be checked" in w]
+    assert fake_w == ["1 pair(s) look like fake-ticker pools; do not treat their liquidity as real."]
+    assert len(unver_w) == 1 and unver_w[0].startswith("1 pair(s) match the fake-ticker pattern on a chain without")
+    assert "neither a fake verdict nor a sign the pool is real" in unver_w[0]
+    # Filtered to polygon only: no fake-ticker warning at all, only the unverifiable one.
+    env = await call(make_server(dex_handler=handler), "dex_pairs", addresses=[POLY_USDC], chain="polygon")
+    assert env["data"]["likely_fake_count"] == 0 and env["data"]["likely_fake_unverifiable_count"] == 1
+    assert not any("look like fake-ticker pools" in w for w in env["warnings"])
+    assert any("could not be checked" in w for w in env["warnings"])
 
 
 def test_likely_fake_rules():

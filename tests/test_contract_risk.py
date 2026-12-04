@@ -224,9 +224,9 @@ def test_liquidity_from_pairs_and_check():
     from tradedesk.analytics.dex import summarise_pairs
 
     pairs = summarise_pairs(DEX_PAIRS["pairs"], chain="ethereum", limit=100)["pairs"]
-    liq, mcap, n_fake = cr.liquidity_from_pairs(pairs, SHIB)
-    assert liq == pytest.approx(4_000_000.0) and mcap == pytest.approx(5e9) and n_fake == 0
-    assert cr.liquidity_from_pairs(pairs, "0x" + "9" * 40) == (None, None, 0)
+    liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(pairs, SHIB)
+    assert liq == pytest.approx(4_000_000.0) and mcap == pytest.approx(5e9) and n_fake == 0 and n_unverifiable == 0
+    assert cr.liquidity_from_pairs(pairs, "0x" + "9" * 40) == (None, None, 0, 0)
     c = by_name(assess(clean_token(), liquidity_usd=99.0, market_cap_usd=1000.0))["liquidity_to_mcap"]
     assert c["verdict"] == "fail" and c["value"] == 0.099
     c = by_name(assess(clean_token(), liquidity_usd=100.0, market_cap_usd=0.0))["liquidity_to_mcap"]
@@ -250,8 +250,8 @@ def test_fake_pairs_do_not_count_as_liquidity():
 
     pairs = summarise_pairs([FAKE_USDT_PAIR], chain="ethereum", limit=100)["pairs"]
     assert pairs[0]["likely_fake"] is True
-    liq, mcap, n_fake = cr.liquidity_from_pairs(pairs, TKN)
-    assert (liq, mcap, n_fake) == (None, None, 1)
+    liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(pairs, TKN)
+    assert (liq, mcap, n_fake, n_unverifiable) == (None, None, 1, 0)
     assert by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]["verdict"] == "unknown"
     # A small real pool next to the fake one: measured on the real pool only -> fail, not pass.
     real = {
@@ -264,10 +264,20 @@ def test_fake_pairs_do_not_count_as_liquidity():
         "marketCap": 10_000_000,
     }
     pairs = summarise_pairs([FAKE_USDT_PAIR, real], chain="ethereum", limit=100)["pairs"]
-    liq, mcap, n_fake = cr.liquidity_from_pairs(pairs, TKN)
+    liq, mcap, n_fake, _ = cr.liquidity_from_pairs(pairs, TKN)
     assert liq == pytest.approx(50_000.0) and n_fake == 1
     c = by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]
     assert c["verdict"] == "fail" and c["value"] == pytest.approx(0.005)
+
+
+def test_unverifiable_pairs_are_counted_apart_and_not_counted_as_liquidity():
+    """Polygon has no canonical list: the same thin "USDT" quote pool is likely_fake None there, not True. Its
+    liquidity is still left out (unchecked liquidity must not earn a pass), but it is not counted as fake."""
+    from tradedesk.analytics.dex import summarise_pairs
+
+    pairs = summarise_pairs([{**FAKE_USDT_PAIR, "chainId": "polygon"}], chain="polygon", limit=100)["pairs"]
+    assert pairs[0]["likely_fake"] is None
+    assert cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
 
 
 def test_top10_without_usable_shares_is_unknown():
@@ -474,6 +484,18 @@ async def test_contract_risk_dexscreener_failure_keeps_goplus_checks():
     assert env["ok"] is True
     assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
     assert [m["provider"] for m in env["missing"]] == ["dexscreener"]
+
+
+async def test_contract_risk_unverifiable_pool_on_polygon_is_warned_apart():
+    """A thin "USDT"-quoted pool on polygon (no canonical list) is left out of liquidity_to_mcap and warned as
+    unchecked, not as a fake-ticker pool."""
+    pool = {**FAKE_USDT_PAIR, "chainId": "polygon", "baseToken": {"address": SHIB, "symbol": "SHIB"}}
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": [pool]}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    assert env["ok"] is True
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    assert any(w.startswith("1 pair(s) match the fake-ticker pattern") and "could not be checked" in w for w in env["warnings"])
+    assert not any("look like fake-ticker pools" in w for w in env["warnings"])
 
 
 async def test_contract_risk_empty_result_and_error_codes():

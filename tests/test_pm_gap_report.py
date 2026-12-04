@@ -1095,7 +1095,10 @@ def test_verdict_owner_sensitivity_is_descriptive_and_leaves_the_decision_unchan
         "виключено ринків 1 (m1), позицій 1; лишилось позицій 3 (виключення може бути неповним: 1 id з журналу не "
         "знайдено в pm_gap_snapshot, див. нижче). У журналі ринків власника 2 (рядків 2;"
     ) in text
-    assert "- id з журналу не знайдено в pm_gap_snapshot: 1 (zz) — формат не той (потрібен числовий id Gamma)" in text
+    assert (
+        "- id з журналу не знайдено в pm_gap_snapshot: 1 (не з самих цифр 1, текст не друкується) — формат не той "
+        "(потрібен числовий id Gamma)"
+    ) in text
     assert "- прочитано рядків journal (усіх символів): 3; найновіший opened_ts: — (журнал порожній або без дат)" in text
     assert "таких рядків 1, ринків лише зі скасованими 1" in text and f"{IDEA} без market_id" in text
     assert "- CLV +24 год без ринків власника (кластер — тиждень входу): n 3," in text
@@ -1136,7 +1139,8 @@ def test_owner_sensitivity_flags_journal_ids_the_collector_never_saw():
     text = render_verdict(f)
     line = next(ln for ln in text.splitlines() if ln.startswith("- виключено ринків 0"))
     assert "(виключення може бути неповним: 1 id з журналу не знайдено в pm_gap_snapshot, див. нижче)" in line
-    assert "- id з журналу не знайдено в pm_gap_snapshot: 1 (will-btc-100k) — формат не той" in text
+    assert "- id з журналу не знайдено в pm_gap_snapshot: 1 (не з самих цифр 1, текст не друкується) — формат не той" in text
+    assert "will-btc-100k" not in text
     assert f"найновіший opened_ts: {report._d(T0 + H)}" in text
     # every id seen: no caveat
     ok = report.owner_sensitivity([], report.owner_traded_markets([{"symbol": "PM:m1:NO", "status": "open"}]), seen=["m1"])
@@ -1148,19 +1152,40 @@ def test_owner_sensitivity_flags_journal_ids_the_collector_never_saw():
     assert "чи бачив колектор id з журналу, не перевірено" in "\n".join(report._owner_lines(nc, lambda k, v: k))
 
 
-def test_owner_sensitivity_sanitises_and_truncates_untrusted_journal_ids():
+def test_owner_sensitivity_prints_only_numeric_unseen_ids_and_truncates_them():
     evil = "x" * 60 + "\n**bold** [link](http://e)"
     rows = [{"symbol": f"PM:{evil}:YES", "status": "open", "opened_ts": 10**20}]  # opened_ts no representable date
-    rows += [{"symbol": "PM:a*b\n[c]:YES", "status": "open"}]  # short: every unsafe character replaced
-    rows += [{"symbol": f"PM:zz{i:02d}:NO", "status": "open"} for i in range(12)]
+    rows += [{"symbol": "PM:a*b\n[c]:YES", "status": "open"}]
+    rows += [{"symbol": "PM:" + "0" * 60 + ":YES", "status": "open"}]  # numeric but too long: cut
+    rows += [{"symbol": f"PM:{100 + i}:NO", "status": "open"} for i in range(12)]
     s = report.owner_sensitivity([], report.owner_traded_markets(rows), seen=[])
-    assert len(s["unseen_markets"]) == 14
+    assert len(s["unseen_markets"]) == 15
     text = "\n".join(report._owner_lines(s, lambda k, v: f"- {k}"))
-    assert "a?b??c?" in text and "**bold**" not in text and "[link]" not in text and "http://e" not in text
-    assert "x" * report.OWNER_ID_CHARS + "…" in text and "x" * (report.OWNER_ID_CHARS + 1) not in text
-    assert "zz07 … ще 4" in text and "zz08" not in text  # 10 shown (sorted: a?b, the long one, zz00..zz07), 4 counted
+    assert "xxx" not in text and "bold" not in text and "link" not in text and "http" not in text and "a?b" not in text
+    assert "0" * report.OWNER_ID_CHARS + "…, 100, " in text and "0" * (report.OWNER_ID_CHARS + 1) not in text
+    # 10 numeric shown (sorted as text: the long one, 100..108), 3 numeric counted, 2 non-numeric only counted
+    assert ", 108 … ще 3; не з самих цифр 2, текст не друкується)" in text and "109" not in text
     assert f"найновіший opened_ts: {10**20} (не дата)" in text
     assert all(ln.startswith(("**", "- ")) for ln in text.splitlines())  # no injected line breaks
+
+
+def test_owner_sensitivity_never_prints_non_numeric_journal_text():
+    # item 551: whatever follows pm: in a tag or sits between PM: and :YES|NO may be a private note; only Gamma-format
+    # (all ASCII digits) ids are printed, the rest only counted
+    rows = [
+        {"symbol": "S", "tags": '["pm:hedge-for-wife-MARKER1"]', "status": "open"},
+        {"symbol": "PM:note-MARKER2:NO", "tags": "[]", "status": "open"},
+        {"symbol": "PM:٣٤:YES", "tags": "[]", "status": "open"},  # Arabic-Indic digits: isdigit, not Gamma
+        {"symbol": "PM:571013:YES", "tags": '["pm:571014"]', "status": "open"},
+    ]
+    s = report.owner_sensitivity([], report.owner_traded_markets(rows), seen=["571014"])
+    assert s["unseen_markets"] == ["571013", "hedge-for-wife-MARKER1", "note-MARKER2", "٣٤"]
+    text = "\n".join(report._owner_lines(s, lambda k, v: f"- {k}"))
+    assert "MARKER" not in text and "hedge" not in text and "note" not in text and "??" not in text
+    assert "- id з журналу не знайдено в pm_gap_snapshot: 4 (571013; не з самих цифр 3, текст не друкується)" in text
+    only_text = report.owner_sensitivity([], report.owner_traded_markets(rows[:1]), seen=[])
+    line = "\n".join(report._owner_lines(only_text, lambda k, v: f"- {k}"))
+    assert "pm_gap_snapshot: 1 (не з самих цифр 1, текст не друкується)" in line and "MARKER" not in line
 
 
 def _journal(db: Path, rows: list[tuple[str, str, str]]) -> None:

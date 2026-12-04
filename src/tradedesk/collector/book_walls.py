@@ -124,12 +124,8 @@ class BookWallsJob:
                 if dr is not None:
                     depth.append(dr)
                 if depth or len(events) >= FLUSH_EVENTS:  # a minute row is due: write what we have
-                    stored += events
-                    written += await self._flush(rt, events, depth)
                     had_depth = bool(depth)
-                    # Empty the buffers before the next await: a cancel there must not make finally insert these
-                    # walls again (book_wall_event has no unique key).
-                    events, depth = [], []
+                    written += await self._flush(rt, events, depth, stored)  # empties both buffers
                     if had_depth:
                         # The hourly journal goes with the minute rows: a process killed mid-window (SIGKILL, OOM)
                         # loses at most a minute of it, not the window (item 534). take_hours moves the tallies out,
@@ -142,16 +138,26 @@ class BookWallsJob:
                 await stream.aclose()
             except Exception as e:  # noqa: BLE001 - the last write below must still happen
                 log.warning("book walls %s: closing the stream failed: %s", self.venue, e)
-            stored += events
-            written += await self._flush(rt, events, depth)
+            written += await self._flush(rt, events, depth, stored)
             await self._journal(rt)
         if stored:
             log.info("book walls %s: %d walls stored %s", self.venue, len(stored), walls_summary(stored))
         return written
 
-    async def _flush(self, rt: "Runtime", events: list[dict[str, Any]], depth: list[dict[str, Any]]) -> int:
+    async def _flush(self, rt: "Runtime", events: list[dict[str, Any]], depth: list[dict[str, Any]], stored: list[dict[str, Any]]) -> int:
+        """Walls, then minute rows. Each buffer is emptied in place as soon as its insert returns (the walls move to
+        ``stored``), so a cancel or an error in the depth write, or in any later await, never makes the run's finally
+        insert the same walls again (book_wall_event has no unique key, item 537); walls whose insert failed stay
+        buffered for that retry. Minute rows are keyed (venue, symbol, ts) and written with REPLACE, so retrying them
+        cannot duplicate. A cancel landing in the walls' commit itself could still store them twice (rare, shutdown only).
+        """
         assert rt.store is not None
-        return await rt.store.insert_book_wall_events(events) + await rt.store.insert_book_depth(depth)
+        n = await rt.store.insert_book_wall_events(events)
+        stored.extend(events)
+        events.clear()
+        n += await rt.store.insert_book_depth(depth)
+        depth.clear()
+        return n
 
     async def _journal(self, rt: "Runtime") -> None:
         """Hourly connection tallies of each feed into ``book_stream_hour``; kept for the next write if this one fails."""

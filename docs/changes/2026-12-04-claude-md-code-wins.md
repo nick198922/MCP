@@ -1,0 +1,1 @@
+- CLAUDE.md: розділ «Якщо документ і код розходяться» — правий код, розбіжність назвати й виправити документ у тому ж PR (з розбору відео Nate Herk «39 Claude Code tricks», https://www.youtube.com/watch?v=hdFfDdPXRVk, порада 6).

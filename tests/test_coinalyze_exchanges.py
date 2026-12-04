@@ -215,6 +215,7 @@ async def test_descriptions_state_usd_conversion_and_exchanges():
     liq = desc["liquidations_history"]
     assert "~2026-04-13" in liq and "2025-03-07" in liq  # both level-break caveats (card item 4f)
     assert "not market changes" not in liq  # the cause of neither break is proven (review 2026-12-03)
+    assert "measured on BTC and ETH only" in liq  # step scope (review 2026-12-04 liq-step-scope, remark 1)
 
 
 # ---- Binance '.A' level step at ~2026-04-13 (card IDEA-20261017-doubletop-to-ours, item 4f) ------------------------

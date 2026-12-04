@@ -10,6 +10,9 @@ Stages (C = ~/.cache/tradedesk-agents/pm_cpi; every stage file is written once, 
     uv run python scripts/pm_cpi_forward.py --stage result --release 2026-12-10 --out C/out_fwd_result.txt  # (items 487, 493)
     uv run python scripts/pm_cpi_forward.py --stage vrows --line V1 --out C/out_vrows_V1.txt  # V1 / V2 / sigma_A line (485, 488)
 
+A release BLS moved after the entry (the BLS notice is dated day T-3 or later; registration п. 5, 7, amendment of
+04.12):T-1, proof and result take ``--actual <published day>`` next to the scheduled ``--release`` (:func:`anchor`).
+
 Result (item 491, registration п. 7, 8, as amended 27.11): from 15:00 UTC of the release day. It runs the code of R,
 the last first-parent state of ``origin/main`` before the publication (08:30 New York time of the release day, 13:30
 UTC on 2026-12-10), so its CLV / Brier code knew no outcome; refused when the clone's last fetch is before that moment
@@ -227,6 +230,47 @@ _MONTHS = {
 def stage_day(stage: str, release: str) -> str:
     """The ISO day T-d of ``stage`` ('T-7', 'T-3', 'T-1', 'result' = the release day)."""
     return (date.fromisoformat(release) - timedelta(days=STAGE_DAYS[stage])).isoformat()
+
+
+# Registration п. 5, 7 (amendment of 04.12.2026, R2 of review C of item 491): when BLS moves a release after the entry
+# (the BLS notice is dated day T-3 or later), the entry stays with ``--release`` and only these stages run from the
+# actual release day ``--actual``: T-1 (the close is the row of the day before the actual release) and the result (R,
+# its window and cutoff from the actual publication). Without ``--actual`` every stage is as before.
+ACTUAL_STAGES = ("T-1", "result", "proof")
+
+
+def anchor(stage: str, release: str, actual: str | None) -> str:
+    """The release day the window and the row of ``stage`` count from: ``actual`` for T-1 and the result when it is
+    given, else ``release`` (T-7, T-3, the files, the journal lines and the target month always stay at ``release``)."""
+    return actual if actual and stage in ("T-1", "result") else release
+
+
+def actual_why(stage: str, release: str, actual: str | None) -> str | None:
+    """None when ``--actual`` may go with this run (always so without it), else why not: only T-1, the result and the
+    proof take it, as an ISO day other than ``release`` and later than day T-3 (the entry) of ``release``."""
+    if actual is None:
+        return None
+    if stage not in ACTUAL_STAGES:
+        return f"--actual goes only with --stage {', '.join(ACTUAL_STAGES)}, not {stage}"
+    try:
+        day = date.fromisoformat(actual).isoformat()
+    except (TypeError, ValueError):
+        return f"--actual {actual!r} is not an ISO day"
+    if day != actual or day == release or day <= stage_day("T-3", release):
+        return f"--actual {actual} must be an ISO day other than {release} and later than {stage_day('T-3', release)} (day T-3)"
+    return None
+
+
+def t3_deadline(release: str, actual: str | None) -> datetime:
+    """The last moment the merge of ``T-3.json`` into main may have (registration п. 7): 12:00 UTC of day T-1 of
+    ``release``; for a release BLS moved earlier after the entry (``actual`` before ``release``, amendment of 04.12,
+    review C finding 1) the earlier of that and the actual publication (:func:`publication_utc`), so no T-3 record
+    reaches main after the CPI is out. Without ``actual``, or with a later one, it is the same as before."""
+    deadline = stage_window("T-3", release)[1]
+    assert deadline is not None
+    if actual and actual < release:
+        return min(deadline, publication_utc(actual))
+    return deadline
 
 
 def target_of_release(release: str) -> str:
@@ -852,6 +896,7 @@ def result_payload(
     cpi: Mapping[str, Any],
     markets: Mapping[str, Any],
     missing: list[Any],
+    actual: str | None = None,
 ) -> dict[str, Any]:
     """The content of ``result.json`` (registration п. 7, 8) at D = ``at`` from the T-3 record (:func:`t3_part`), the
     job's T-1 row, the published CPI (:func:`cpi_part`) and Polymarket's answers per market of :func:`yoy_brackets`
@@ -862,8 +907,9 @@ def result_payload(
     to ``absent`` instead (a market not resolved: its event gets no Brier, 'no payout', and its signal no paper
     result; the CPI not published: ``invalid``, п. 5); a failed request (or an unreadable FRED answer) is no answer
     and still waits. ``absent`` also lists what will never come (no T-3 record, no decision, no YoY event, no T-1 row):
-    written as is, never filled in."""
-    cutoff = result_cutoff(release)
+    written as is, never filled in. ``actual``: the actual release day of a release BLS moved after the entry (the
+    cutoff and the T-1 day count from it, :func:`anchor`); None otherwise."""
+    cutoff = result_cutoff(anchor(RESULT, release, actual))
     late = at >= cutoff
     brs = yoy_brackets(t3, t3_row)
     payout = {k: g.get("yes") for k, g in markets.items() if isinstance(g, Mapping) and g.get("state") == "resolved"}
@@ -910,7 +956,7 @@ def result_payload(
         "t3_file": dict(t3_src), "t3_skip": (t3 or {}).get("skip"), "t3_row_digest": (t3 or {}).get("row_digest"),
         "markets_from": "T-3 record" if t3 is not None else "database row of day T-3" if t3_row is not None else None,
         "t1_file": dict(t1_src), "t1_check": t1c,
-        "t1_source": row_payload("T-1", release, t1_row)["source"], "t1_row_digest": row_digest(t1_row) if t1_row else None,
+        "t1_source": row_payload("T-1", anchor("T-1", release, actual), t1_row)["source"], "t1_row_digest": row_digest(t1_row) if t1_row else None,
         "cpi": dict(cpi), "resolution": res, "resolution_check": resolution_check(rows, cpi.get("value")),
         "signals": signals, "clv_rel": clv_release(signals), "brier_t3": brier, "missing": list(missing), "absent": absent,
         "pending": pending,
@@ -1187,19 +1233,20 @@ def t1_compare(rec1: Mapping[str, Any] | None, src: Mapping[str, Any], row: Mapp
 
 
 def result_record(release: str, at: datetime, *, db: Path, root: Path, docs: Path, rt_factory: Callable[[], Any],
-                  fred_factory: Callable[[], Any]) -> dict[str, Any]:  # fmt: skip
+                  fred_factory: Callable[[], Any], actual: str | None = None) -> dict[str, Any]:  # fmt: skip
     """The result payload of the release at D = ``at`` (:func:`result_payload`) from the stage files, the database
-    (read-only) and the live answers of FRED and Gamma."""
+    (read-only) and the live answers of FRED and Gamma; the T-1 row is the one of the day before ``actual`` when BLS
+    moved the release after the entry (registration п. 5, 7, amendment of 04.12)."""
     t3_rec, t3_src = load_stage("T-3", release, root, docs)
     t3 = t3_part(t3_rec)
     t3_row = read_row(db, stage_day("T-3", release)) if t3 is None else None
-    t1_row = read_row(db, stage_day("T-1", release))
+    t1_row = read_row(db, stage_day("T-1", anchor("T-1", release, actual)))
     t1_rec, t1_src = load_stage("T-1", release, root, docs)
     mids = list(dict.fromkeys(str(b.get("market_id")) for b in yoy_brackets(t3, t3_row)))
     csv, markets, missing = asyncio.run(fetch_result(mids, rt_factory, fred_factory))
     t1_ok = t1_compare(t1_rec, t1_src, t1_row)
     cpi = cpi_part(csv, release)
-    return result_payload(release, at, t3, t3_src, t3_row, t1_row, t1_src, t1_ok, cpi, markets, missing)
+    return result_payload(release, at, t3, t3_src, t3_row, t1_row, t1_src, t1_ok, cpi, markets, missing, actual)
 
 
 def out_paths(stage: str, release: str, root: Path, docs: Path) -> tuple[Path, Path]:
@@ -1234,15 +1281,25 @@ def write_stage(
     rt_factory: Callable[[], Any],
     fred_factory: Callable[[], Any] | None = None,
     r: str | None = None,
+    actual: str | None = None,
 ) -> int:
     """Write the file of a stage once (registration п. 5, 7): 0 = written; 1 = nothing written (outside the window, a
     file already there, the database unreadable; for the result also an input not final yet, item 491, a run not
-    by the code of R: ``r`` empty or not ``code_sha``, or a T-3 record not of the journal of main, item 497)."""
-    why = stage_why(stage, release, at)
+    by the code of R: ``r`` empty or not ``code_sha``, or a T-3 record not of the journal of main, item 497).
+    ``actual`` (T-1 and the result only, :func:`actual_why`): the actual day of a release BLS moved after the entry;
+    the window and the T-1 row count from it (:func:`anchor`), the file keeps it as ``actual``, its path and journal
+    key stay at ``release``. Without it the file is the same as before the amendment of 04.12."""
+    awhy = actual_why(stage, release, actual)
+    if awhy is not None:
+        say(f"not written: {awhy} (registration п. 7, amendment of 04.12)")
+        return 1
+    day = anchor(stage, release, actual)
+    why = stage_why(stage, day, at)
     if stage not in (*WRITE_STAGES, RESULT) or why is not None:
-        start, end = stage_window(stage, release) if stage in STAGE_DAYS else (None, None)
+        start, end = stage_window(stage, day) if stage in STAGE_DAYS else (None, None)
         say(f"not written: {stage} {release} at {at.isoformat()} is outside its window ({why or 'stage'}): {start} .. {end}")
         return 1
+    moved = {"actual": actual} if actual else {}
     local, copy = out_paths(stage, release, root, docs)
     for p in (local, copy):
         if p.exists():
@@ -1259,7 +1316,7 @@ def write_stage(
             say(t3_refusal(t3why, release, DEFAULT_REF))
             return 1
         res = result_record(release, at, db=db, root=root, docs=docs, rt_factory=rt_factory,
-                            fred_factory=fred_factory or (lambda: default_fred(2)))  # fmt: skip
+                            fred_factory=fred_factory or (lambda: default_fred(2)), **moved)  # fmt: skip
         pending = res.pop("pending")
         for m in res["missing"]:
             say(f"  missing {m.get('field')}: {m.get('reason')} {m.get('detail') or ''}".rstrip())
@@ -1270,13 +1327,13 @@ def write_stage(
                 f"(item 493): the file is written once, when the CPI is published and every market resolved, or from the "
                 f"cutoff {res['cutoff']} with what did not come under `absent`")  # fmt: skip
             return 1
-        out = {"schema": 1, "idea": IDEA, "release": release, "stage": stage, "D": at.isoformat(),
-               "window": [str(x) if x else None for x in stage_window(stage, release)], "db": str(db), **res}  # fmt: skip
+        out = {"schema": 1, "idea": IDEA, "release": release, **moved, "stage": stage, "D": at.isoformat(),
+               "window": [str(x) if x else None for x in stage_window(stage, day)], "db": str(db), **res}  # fmt: skip
         return write_result(out, local, copy, repo=repo, code_sha=code_sha, r=r, tree=tree)
-    row = read_row(db, stage_day(stage, release))
-    rec: dict[str, Any] = {"schema": 1, "idea": IDEA, "release": release, "stage": stage, "D": at.isoformat(),
-                           "window": [str(x) if x else None for x in stage_window(stage, release)],
-                           **row_payload(stage, release, row)}  # fmt: skip
+    row = read_row(db, stage_day(stage, day))
+    rec: dict[str, Any] = {"schema": 1, "idea": IDEA, "release": release, **moved, "stage": stage, "D": at.isoformat(),
+                           "window": [str(x) if x else None for x in stage_window(stage, day)],
+                           **row_payload(stage, day, row)}  # fmt: skip
     if stage == "T-3":
         card = "" if release <= FIRST_RELEASE else git(repo, "show", f"{code_sha}:{CARD}").stdout
         rec.update(t3_record(row, release, card, gamma_answers(rt_factory))[0])
@@ -1337,6 +1394,7 @@ def report_result(rec: Mapping[str, Any], sha: str) -> None:
     for a in rec.get("absent") or []:
         say(f"  absent: {a}")
     inv = f"реліз недійсний: {rec['invalid']} · " if rec.get("invalid") else ""
+    inv = (f"фактичний реліз {rec['actual']} · " if rec.get("actual") else "") + inv
     journal_line(f"{rec['release']} result · D {rec['D']} · R {str(rec.get('R'))[:12]} · {inv}CPI {cpi.get('target')} {cpi.get('value')} % "
                  f"(FRED {cpi.get('series')}) · {pm or 'no YoY event'} · CLV_rel {_r(cr.get('usd'), 2)} USD (n {cr.get('n')}) · "
                  f"Brier T−3 модель {_r(br.get('model'))} ринок {_r(br.get('market'))} Δ {_r(br.get('delta'))} "
@@ -1354,7 +1412,8 @@ def report(rec: Mapping[str, Any], sha: str) -> None:
     )
     if stage != "T-3":
         say(f"{rec['release']} {stage}: {len(rec.get('quotes') or {})} quotes, clv {rec.get('clv')}")
-        journal_line(f"{rec['release']} {stage.replace('-', '−')} · D {rec['D']} · джерело {where} · sha256 {sha}")
+        moved = f"фактичний реліз {rec['actual']} · " if rec.get("actual") else ""
+        journal_line(f"{rec['release']} {stage.replace('-', '−')} · {moved}D {rec['D']} · джерело {where} · sha256 {sha}")
         return
     nc, dec = rec.get("nowcast") or {}, rec.get("decision") or {}
     say(f"{rec['release']} T-3: mu {nc.get('mu')} sigma {nc.get('sigma')} ({nc.get('sigma_source')}); skip {rec.get('skip') or '-'}")
@@ -1459,6 +1518,7 @@ def launch(
     http_retries: int = 2,
     env: Mapping[str, str] | None = None,
     default_db: Path = DEFAULT_DB,
+    actual: str | None = None,
 ) -> int:
     """A write stage from the command line: refuse early, pick the commit (T-3: M0; result: R; else HEAD), extract its
     CODE_PATHS and run that tree's scanner in a subprocess with ``now`` as D. The result reads only ``default_db``
@@ -1466,19 +1526,26 @@ def launch(
     (:func:`t3_journal_why`; review C of item 491, N1 (b)): a written file with other inputs would not count, and it is
     written once. The T-3 check runs in ``write_stage`` of R, the code that reads the record (item 497, T4); here only
     for an R whose ``write_stage`` does not have it (:func:`checks_t3_in_stage`). T-7 / T-3 / T-1 are refused before 22:00 UTC of their day (``LAUNCH_HOUR_UTC``, item 495), nothing
-    written; the window of a valid record (:func:`stage_why`) is not changed by this."""
-    why = stage_why(stage, release, now)
+    written; the window of a valid record (:func:`stage_why`) is not changed by this. ``actual`` (T-1, result; the
+    amendment of 04.12): day T-1, the windows, R and its fetch bound count from the actual release day; the tree gets
+    ``--actual`` only when it is given, so a run without it passes the same arguments as before."""
+    awhy = actual_why(stage, release, actual)
+    if awhy is not None:
+        say(f"not written: {awhy} (registration п. 7, amendment of 04.12)")
+        return 1
+    day = anchor(stage, release, actual)
+    why = stage_why(stage, day, now)
     if stage in WRITE_STAGES and why in (None, "early"):  # a known stage and an aware time: stage_why said so
-        start = datetime.combine(date.fromisoformat(stage_day(stage, release)), time(LAUNCH_HOUR_UTC), UTC)
+        start = datetime.combine(date.fromisoformat(stage_day(stage, day)), time(LAUNCH_HOUR_UTC), UTC)
         if now < start:
-            end = stage_window(stage, release)[1]
+            end = stage_window(stage, day)[1]
             say(f"not written: {stage} {release} at {now.isoformat()} is before {start.isoformat()} (22:00 UTC of day "
                 f"{stage}, registration п. 5, sixth part of the amendment of 27.11: a collector tick started before 21:00 "
                 f"may still be writing the day's row); nothing written, run again at or after {start.isoformat()}"
                 + (f" and no later than {end.isoformat()}" if end is not None else ""))  # fmt: skip
             return 1
     if why is not None:
-        say(f"not written: {stage} {release} at {now.isoformat()} is outside its window ({why}): {stage_window(stage, release)}")
+        say(f"not written: {stage} {release} at {now.isoformat()} is outside its window ({why}): {stage_window(stage, day)}")
         return 1
     for p in out_paths(stage, release, root, docs):
         if p.exists():
@@ -1499,7 +1566,7 @@ def launch(
         r = None
     elif stage == RESULT:
         # registration п. 7, result (review C of item 491, blocker 1): the code of R, never HEAD
-        pub = publication_utc(release)
+        pub = publication_utc(day)  # the actual publication of a release moved after the entry (amendment of 04.12)
         if ref != DEFAULT_REF:
             say(f"not written: the result takes R from {DEFAULT_REF} only (registration п. 7), not from {ref}")
             return 1
@@ -1510,7 +1577,7 @@ def launch(
         if stale is not None:
             say(f"not written: {DEFAULT_REF} may be stale ({stale}); run `git fetch origin main` first (registration п. 7)")
             return 1
-        sha = r = r_of(repo, ref, release)
+        sha = r = r_of(repo, ref, day)
         if not sha:
             say(f"not written: no R on {ref} before the publication {pub.isoformat()}")
             return 1
@@ -1540,7 +1607,7 @@ def launch(
     say(f"code of {sha} ({'M0' if m0 else 'R' if r else 'HEAD'}) extracted to {tree}")
     args = ["--stage", stage, "--release", release, "--at", now.isoformat(), "--code-sha", sha, "--m0", m0 or "",
             "--tree", str(tree), "--repo", str(repo), "--db", str(db), "--root", str(root), "--docs", str(docs),
-            "--http-retries", str(http_retries)] + (["--r", r] if r else [])  # fmt: skip
+            "--http-retries", str(http_retries)] + (["--r", r] if r else []) + (["--actual", actual] if actual else [])  # fmt: skip
     res = run_tree(tree, args, repo, env)
     for line in res.stdout.splitlines():
         say(line)
@@ -1842,25 +1909,37 @@ def _vrows_stage(line: str, now: datetime, *, repo: Path, tree: Path, db: Path, 
     return VROWS_WRITE
 
 
-def proof(release: str, *, repo: Path, ref: str, db: Path, root: Path, tmp: Path, env: Mapping[str, str] | None = None) -> bool:
+def proof(
+    release: str, *, repo: Path, ref: str, db: Path, root: Path, tmp: Path, env: Mapping[str, str] | None = None,
+    actual: str | None = None,
+) -> bool:  # fmt: skip
     """``--stage proof`` (registration п. 7, item 487): every check printed, the last line ``proof pass`` or ``proof
-    fail: <reasons>``; any exception is ``proof fail: raised ...``."""
+    fail: <reasons>``; any exception is ``proof fail: raised ...``. ``actual`` (amendment of 04.12) moves the
+    descriptive T-1 check (4) to the row of the day before the actual release and, for a release moved earlier, the
+    merge deadline of ``T-3.json`` to the actual publication when that comes first (:func:`t3_deadline`); the rest of
+    the proof of T-3 stays at ``release``."""
     try:
-        fails = _proof(release, repo, ref, db, root, tmp, env)
+        fails = _proof(release, repo, ref, db, root, tmp, env, actual)
     except Exception as e:  # noqa: BLE001 - the verdict line is always printed
         fails = [f"raised {type(e).__name__}: {str(e)[:200]}"]
     say("proof pass" if not fails else "proof fail: " + "; ".join(fails))
     return not fails
 
 
-def _proof(release: str, repo: Path, ref: str, db: Path, root: Path, tmp: Path, env: Mapping[str, str] | None) -> list[str]:
+def _proof(
+    release: str, repo: Path, ref: str, db: Path, root: Path, tmp: Path, env: Mapping[str, str] | None, actual: str | None = None
+) -> list[str]:
     path = f"{DOCS_DIR}/{release}/T-3.json"
-    deadline = stage_window("T-3", release)[1]
-    assert deadline is not None
     head = git(repo, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", check=False).stdout.strip()
     fh = fetch_head(repo)
     say(f"{release} proof args · repo {repo} · ref {ref} = {head or 'unknown'} · db {db} · root {root} · "
-        f"FETCH_HEAD {fh.isoformat(timespec='seconds') if fh else 'none'}")  # fmt: skip
+        f"FETCH_HEAD {fh.isoformat(timespec='seconds') if fh else 'none'}" + (f" · actual {actual}" if actual else ""))  # fmt: skip
+    awhy = actual_why("proof", release, actual)
+    if awhy is not None:
+        return [f"args ({awhy})"]
+    deadline = t3_deadline(release, actual)
+    if actual:
+        say(f"  merge deadline of T-3.json {deadline.isoformat()} (registration п. 7, amendment of 04.12)")
     aw = args_why(repo, ref, release)
     say(f"  args {'; '.join(aw) if aw else 'registered'}")
     fails = [f"args ({'; '.join(aw)})"] if aw else []
@@ -1981,7 +2060,7 @@ def _proof(release: str, repo: Path, ref: str, db: Path, root: Path, tmp: Path, 
     if raw1 is None:
         say("  T-1: no file (not checked)")
     else:
-        dig, quotes = t1_check(json.loads(raw1), read_row(db, stage_day("T-1", release)))
+        dig, quotes = t1_check(json.loads(raw1), read_row(db, stage_day("T-1", anchor("T-1", release, actual))))
         say(
             f"  T-1 ({'main' if t1.returncode == 0 else 'local'}): row_digest = БД {'так' if dig else 'ні'} · close quotes = recomputed "
             f"{'так' if quotes else 'ні'}" + ("" if dig and quotes else " · on a mismatch the DB row applies (registration п. 8)")
@@ -2011,6 +2090,7 @@ def inner(argv: list[str]) -> int:
     ap.add_argument("--root", type=Path)
     ap.add_argument("--docs", type=Path)
     ap.add_argument("--http-retries", type=int, default=2)
+    ap.add_argument("--actual", default="")
     a = ap.parse_args(argv)
     if a.recompute is not None:
         rec = json.loads(a.recompute.read_bytes())
@@ -2029,7 +2109,8 @@ def inner(argv: list[str]) -> int:
         return write_stage(a.stage, a.release, datetime.fromisoformat(a.at), db=a.db, root=a.root, docs=a.docs, repo=a.repo,
                            code_sha=a.code_sha, m0=a.m0 or None, tree=a.tree,
                            rt_factory=lambda: default_runtime(a.http_retries),
-                           fred_factory=lambda: default_fred(a.http_retries), r=a.r or None)  # fmt: skip
+                           fred_factory=lambda: default_fred(a.http_retries), r=a.r or None,
+                           actual=a.actual or None)  # fmt: skip
     except Exception as e:  # noqa: BLE001 - nothing written; the stage may be run again inside its window
         say(f"not written: raised {type(e).__name__}: {str(e)[:300]}")
         return 1
@@ -2048,14 +2129,18 @@ def main() -> None:
     ap.add_argument("--ref", default=DEFAULT_REF, help="main as git knows it (M0 and the proof)")
     ap.add_argument("--tmp", type=Path, default=DEFAULT_TMP)
     ap.add_argument("--out", type=Path, help="also append the output to this file")
+    ap.add_argument("--actual", help="T-1 / result / proof of a release BLS moved after the entry: the ISO day it was "
+                    "actually published; --release stays the scheduled day (registration п. 7, amendment of 04.12)")  # fmt: skip
     a = ap.parse_args()
     if a.stage == "vrows":
-        if a.line is None or a.release is not None:
+        if a.line is None or a.release is not None or a.actual is not None:
             ap.error("--stage vrows takes --line and no --release")
     elif a.release is None:
         ap.error("--release is required")
     else:
         date.fromisoformat(a.release)
+        if (awhy := actual_why(a.stage, a.release, a.actual)) is not None:
+            ap.error(awhy)
     fh = None
     if a.out is not None:
         a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -2064,11 +2149,13 @@ def main() -> None:
         if a.stage == "vrows":  # steps 485, 488 (item 492, review C N1): the exit code says whether to write the line
             say(f"# pm_cpi_forward --stage vrows --line {a.line} at {datetime.now(UTC).isoformat(timespec='seconds')}")
             raise SystemExit(vrows_stage(a.line, datetime.now(UTC), repo=a.repo, tree=a.repo, db=a.db, tmp=a.tmp))
-        say(f"# pm_cpi_forward --stage {a.stage} --release {a.release} at {datetime.now(UTC).isoformat(timespec='seconds')}")
+        moved = f" --actual {a.actual}" if a.actual else ""
+        say(f"# pm_cpi_forward --stage {a.stage} --release {a.release}{moved} at {datetime.now(UTC).isoformat(timespec='seconds')}")
         if a.stage == "proof":
-            ok = proof(a.release, repo=a.repo, ref=a.ref, db=a.db, root=a.root, tmp=a.tmp)
+            ok = proof(a.release, repo=a.repo, ref=a.ref, db=a.db, root=a.root, tmp=a.tmp, actual=a.actual)
         else:
-            ok = launch(a.stage, a.release, datetime.now(UTC), repo=a.repo, ref=a.ref, db=a.db, root=a.root, docs=a.docs, tmp=a.tmp) == 0
+            ok = launch(a.stage, a.release, datetime.now(UTC), repo=a.repo, ref=a.ref, db=a.db, root=a.root, docs=a.docs, tmp=a.tmp,
+                        actual=a.actual) == 0  # fmt: skip
     finally:
         if fh is not None:
             fh.close()

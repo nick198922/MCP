@@ -50,6 +50,16 @@ def _explain_no_goplus_data(b: Builder, rows: list[Any] | None, dex_chain: str) 
     )
 
 
+def _warn_unverifiable_liquidity(b: Builder, n: int) -> None:
+    """contract_risk: pools left out of liquidity_to_mcap because likely_fake is None (no canonical list)."""
+    if n:
+        b.warn(
+            f"{n} pair(s) match the fake-ticker pattern on a chain without a canonical token list, so their quote/base "
+            "addresses could not be checked; their liquidity is excluded from liquidity_to_mcap (it may read fail or "
+            "unknown because of this); the check stays as reported until those pools are verified by hand."
+        )
+
+
 async def _contract_risk_solana(rt: Runtime, b: Builder, address: str) -> dict[str, Any]:
     """contract_risk for an SPL mint: GoPlus solana/token_security + DexScreener liquidity (no honeypot.is)."""
     mint, err = cr.valid_solana_address(address)
@@ -63,9 +73,9 @@ async def _contract_risk_solana(rt: Runtime, b: Builder, address: str) -> dict[s
     if sec is None:
         _explain_no_goplus_data(b, rows, cr.SOLANA)
         return b.build(None, ok=False)
-    liq, mcap, n_fake = (None, None, 0)
+    liq, mcap, n_fake, n_unverifiable = (None, None, 0, 0)
     if rows is not None:
-        liq, mcap, n_fake = cr.liquidity_from_pairs(summarise_pairs(rows, chain=cr.SOLANA, limit=100)["pairs"], mint)
+        liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(summarise_pairs(rows, chain=cr.SOLANA, limit=100)["pairs"], mint)
     data = cr.assess_solana(sec["token"], liquidity_usd=liq, market_cap_usd=mcap)
     data["chain"] = cr.SOLANA
     data["address"] = mint
@@ -90,6 +100,7 @@ async def _contract_risk_solana(rt: Runtime, b: Builder, address: str) -> dict[s
         b.warn("GoPlus returned partial data (code 2); some checks may be unknown.")
     if n_fake:
         b.warn(f"{n_fake} pair(s) look like fake-ticker pools; their liquidity is excluded from liquidity_to_mcap.")
+    _warn_unverifiable_liquidity(b, n_unverifiable)
     if data["critical_failed"]:
         b.warn(f"Critical checks failed: {', '.join(data['critical_failed'])}; under the course rules the token is not tradable.")
     if data["unknown"]:
@@ -107,7 +118,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "symbol matches a major asset (BTC, ETH, SOL, USDT, ...) at a NON-canonical address while 24h volume "
             "is under 1 % of a liquidity of at least $1M, the typical pattern of fake-ticker pools with fabricated "
             "liquidity; canonical contracts of major tokens (wSOL, WETH, USDC, USDT, BTC wrappers on the main "
-            "chains) are never flagged. It is a heuristic, not proof, and a false value does not make a token safe. "
+            "chains) are never flagged. Canonical lists exist only for solana, ethereum, base, bsc and arbitrum: on "
+            "any other chain a pool that matches the pattern gets `likely_fake` null (the address could not be "
+            "checked; neither fake nor real, verify by hand), counted in likely_fake_unverifiable_count, while "
+            "likely_fake_count counts true only. "
+            "It is a heuristic, not proof, and a false value does not make a token safe. "
             "Token names and symbols are untrusted "
             "third-party text. Pool data is a snapshot (cached ~15 s); liquidity can be pulled at any time."
         ),
@@ -143,6 +158,13 @@ def register(server: MCPServer, rt: Runtime) -> None:
         )
         if data["likely_fake_count"]:
             b.warn(f"{data['likely_fake_count']} pair(s) look like fake-ticker pools; do not treat their liquidity as real.")
+        if data["likely_fake_unverifiable_count"]:
+            b.warn(
+                f"{data['likely_fake_unverifiable_count']} pair(s) match the fake-ticker pattern on a chain without a "
+                "canonical token list, so their token addresses could not be checked (likely_fake is null): this is "
+                "neither a fake verdict nor a sign the pool is real; verify those addresses by hand before relying on "
+                "their liquidity."
+            )
         return b.build(data)
 
     @server.tool(
@@ -163,7 +185,8 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "unknown when GoPlus lists too few LP holders to decide or the liquidity is mainly V3/V4), "
             "top10_holders (share of non-burned supply, DEX pools excluded, <= 0.30 = our own threshold; unknown "
             "without usable holder shares) and liquidity_to_mcap (DEX liquidity on the chain / market cap, "
-            "likely-fake pairs excluded, < 0.10 fails; unknown without both numbers; tokens traded mainly on CEX "
+            "likely-fake pairs and pairs whose fake-ticker check could not be done (no canonical list for the "
+            "chain) excluded, < 0.10 fails; unknown without both numbers; tokens traded mainly on CEX "
             "fail it by design). Severity is 'critical' (honeypot, cannot sell, cannot buy, selfdestruct, closed "
             "source) or 'red_flag' (acceptable "
             "only with a stated reason). Missing data is always unknown, never pass; `overall` is pass only when "
@@ -249,9 +272,9 @@ def register(server: MCPServer, rt: Runtime) -> None:
         if sec is None:
             _explain_no_goplus_data(b, rows, dex_chain)
             return b.build(None, ok=False)
-        liq, mcap, n_fake = (None, None, 0)
+        liq, mcap, n_fake, n_unverifiable = (None, None, 0, 0)
         if rows is not None:
-            liq, mcap, n_fake = cr.liquidity_from_pairs(summarise_pairs(rows, chain=dex_chain, limit=100)["pairs"], addr)
+            liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(summarise_pairs(rows, chain=dex_chain, limit=100)["pairs"], addr)
         hp = cr.parse_honeypot_is(hp_body) if hp_body is not None else None
         es = cr.parse_etherscan_source(es_item) if es_item is not None else None
         data = cr.cross_check(cr.assess(sec["token"], now=rt.now(), liquidity_usd=liq, market_cap_usd=mcap), hp)
@@ -312,6 +335,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
             b.warn("GoPlus returned partial data (code 2); some checks may be unknown.")
         if n_fake:
             b.warn(f"{n_fake} pair(s) look like fake-ticker pools; their liquidity is excluded from liquidity_to_mcap.")
+        _warn_unverifiable_liquidity(b, n_unverifiable)
         if data["critical_failed"]:
             b.warn(f"Critical checks failed: {', '.join(data['critical_failed'])}; under the course rules the token is not tradable.")
         if data["unknown"]:

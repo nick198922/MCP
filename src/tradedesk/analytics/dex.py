@@ -156,10 +156,13 @@ def likely_fake(
     *,
     chain: str = "",
     address: str = "",
-) -> tuple[bool, str | None]:
+) -> tuple[bool | None, str | None]:
     """Flag a token whose symbol imitates a major asset but whose pool liquidity/volume ratio is implausible.
 
-    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged.
+    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged. On a named chain without a canonical
+    list a pool that matches the pattern gets None (the address could not be checked, so neither fake nor real):
+    a genuine USDC/WETH pool there would otherwise be called fake. An empty `chain` means "chain not given": the
+    bare ticker/turnover rule applies (True), as when `address` is empty on a listed chain.
     """
     sym = symbol.strip().upper()
     if sym not in MAJOR_SYMBOLS:
@@ -170,12 +173,15 @@ def likely_fake(
         return False, None
     vol = volume_24h_usd or 0.0
     turnover = vol / liquidity_usd
-    if turnover < MAX_TURNOVER:
-        return True, (
-            f"symbol {sym} matches a major asset but 24h volume is {turnover:.4%} of ${liquidity_usd:,.0f} liquidity "
-            f"(< {MAX_TURNOVER:.0%}); verify the token address"
-        )
-    return False, None
+    if turnover >= MAX_TURNOVER:
+        return False, None
+    pattern = (
+        f"symbol {sym} matches a major asset but 24h volume is {turnover:.4%} of ${liquidity_usd:,.0f} liquidity (< {MAX_TURNOVER:.0%})"
+    )
+    c = chain.strip().lower()
+    if c and c not in CANONICAL_TOKENS:
+        return None, f"{pattern}; no canonical token list for chain {c!r}, so the address could not be checked; verify it by hand"
+    return True, f"{pattern}; verify the token address"
 
 
 def parse_pair(raw: dict[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
@@ -198,11 +204,20 @@ def parse_pair(raw: dict[str, Any], now: datetime | None = None) -> dict[str, An
     quote_addr = clean_text(quote.get("address"), 100)
     quote_symbol = clean_text(quote.get("symbol"), 20)
     # Either side can be the impostor (e.g. a pool X / fake "SOL"); checked against canonical addresses.
-    fake, reason = likely_fake(symbol, liquidity_usd, volume_24h, chain=chain_id, address=base_addr)
-    if not fake:
-        fake, reason = likely_fake(quote_symbol, liquidity_usd, volume_24h, chain=chain_id, address=quote_addr)
-        if fake:
-            reason = f"quote token: {reason}"
+    # True on either side wins, then None (unverifiable), then False.
+    base_fake, base_reason = likely_fake(symbol, liquidity_usd, volume_24h, chain=chain_id, address=base_addr)
+    quote_fake, quote_reason = likely_fake(quote_symbol, liquidity_usd, volume_24h, chain=chain_id, address=quote_addr)
+    if quote_reason is not None:
+        quote_reason = f"quote token: {quote_reason}"
+    fake: bool | None = False
+    reason: str | None = None
+    for verdict in (True, None):
+        if base_fake is verdict:
+            fake, reason = base_fake, base_reason
+            break
+        if quote_fake is verdict:
+            fake, reason = quote_fake, quote_reason
+            break
     pct24 = num(chg.get("h24"))
     created_ms = num(raw.get("pairCreatedAt"))
     created = None
@@ -252,6 +267,7 @@ def summarise_pairs(rows: list[Any], *, chain: str | None = None, limit: int = 2
     return {
         "pairs_total": total,
         "pairs_returned": min(total, limit),
-        "likely_fake_count": sum(1 for p in pairs if p["likely_fake"]),
+        "likely_fake_count": sum(1 for p in pairs if p["likely_fake"] is True),
+        "likely_fake_unverifiable_count": sum(1 for p in pairs if p["likely_fake"] is None),
         "pairs": pairs[:limit],
     }

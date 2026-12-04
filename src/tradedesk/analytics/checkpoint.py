@@ -419,7 +419,8 @@ def fill_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
     yet) stays out of the share and is counted in a note. Placements of these statuses (and ``pending``) whose deadline
     is still ahead are not in the share yet: a note counts them, how many already filled, and the nearest deadline (S17
     rests 90 days, so its closed trades enter the share only then; item 543). A ``rejected`` row never enters the share
-    and is not counted there either."""
+    and is not counted there either; nor is an ``unknown`` one (the order reply was lost; it later turns ``pending`` or
+    ``rejected``), so for that while the note may count one placement fewer. A deadline equal to ``now_ms`` has passed."""
 
     def past(t: Mapping[str, Any]) -> bool:
         return (ru := _num(t.get("rest_until"))) is not None and ru <= now_ms

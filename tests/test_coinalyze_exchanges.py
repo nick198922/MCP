@@ -256,6 +256,19 @@ def test_binance_step_warning_names_the_sum():
     assert both is not None and both.startswith(one) and "binance + bybit sums include the Binance part" in both
 
 
+def test_binance_step_warning_says_only_btc_eth_measured():
+    # Shown for any symbol, but the step was measured on BTC and ETH only (review 2026-12-03, remark 4; card item 527).
+    w = binance_step_warning(["binance"], STEP - DAY, STEP + DAY)
+    assert w is not None and "measured on BTC and ETH only, other symbols were not checked" in w
+
+
+async def test_liquidations_history_step_warning_scope_for_other_symbol():
+    srv, _ = make_server(datetime(2026, 12, 3, 12, tzinfo=UTC))  # the 2026-10-25 sample has SOLUSDT_PERP.A
+    env = await call(srv, "liquidations_history", symbol="SOL", days=365)
+    assert env["ok"] is True
+    assert any(STEP_MARK in w and "other symbols were not checked" in w for w in env["warnings"])
+
+
 def _step_warned(env):
     return any(STEP_MARK in w for w in env["warnings"])
 

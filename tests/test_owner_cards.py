@@ -45,6 +45,17 @@ def test_note_is_short_and_empty_without_cards(tmp_path):
     assert all(len(line) < 400 for line in text.splitlines())
 
 
+def test_note_lists_every_open_item_with_its_end_and_skips_struck_ones(tmp_path):
+    items = "- [ ] 1. перший\n- [x] 2. зроблено\n- [ ] ~~3. скасовано~~\n- [ ] 4. " + "y" * 600 + " Не раніше 11.12."
+    write(tmp_path, "20261111-many", items=items)
+    cards = oc.owner_cards(tmp_path)
+    assert cards[0][3] == 2 and cards[0][5][0] == "1. перший"
+    text = oc.note(cards)
+    assert "    - [ ] 1. перший" in text and "скасовано" not in text
+    assert "… " in text and text.rstrip().endswith("Не раніше 11.12.")  # the end carries the blocking condition
+    assert "do not Read a card in full" in text
+
+
 def test_refill_note_names_the_standing_card_even_with_no_open_items(tmp_path):
     refill = "\n\n## Як поповнювати\n- BACKLOG\n"
     write(tmp_path, "20261102-standing", items="- [x] 1. зроблено")

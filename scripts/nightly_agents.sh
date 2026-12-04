@@ -423,6 +423,16 @@ if [[ -n "$STALE_NOTE" ]]; then
 
 STALE: $STALE_NOTE — waiting branches whose last commit is older than $((STALE_OPEN / 3600)) h. Do not count them in the work-in-progress limit (the loop does not either; their PRs stay open and scripts/pr_watch.py reports them), but still skip the cards and items they change (step 2)."
 fi
+# The work queue (branches, open questions, the owner's cards and their open items) computed once from the clone, so
+# the coordinator does not rebuild it with dozens of Grep / Read calls over cards of 60-600 KB (25.11-04.12: ~69 turns
+# and 56 % of its tokens before the first subagent, and that context was then carried through the whole step).
+# Advisory: if the script fails, the block is absent and nightly.md's own reading rules apply.
+QUEUE="$(python3 -I "$REPO/scripts/agents_queue.py" --root "$WT" 2>/dev/null || true)"
+if [[ -n "$QUEUE" ]]; then
+  PROMPT="$PROMPT
+
+$QUEUE"
+fi
 if [[ $DRY -eq 1 ]]; then
   PROMPT="$PROMPT
 

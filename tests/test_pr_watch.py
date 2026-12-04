@@ -126,6 +126,25 @@ def test_a_stale_pr_names_what_holds_it_and_keeps_it_in_the_state(ready, runs, w
     assert again == [] and why in state["1"]["why"]
 
 
+def test_a_ready_pr_without_any_ci_run_gets_main_merged_in_at_most_twice():
+    seen, state = [], {}
+
+    def fix(ref):
+        seen.append(ref)
+        return "fixed", []
+
+    old = "2026-10-20T08:00:00Z"
+    for sha in ("a", "b", "c"):
+        _, state = pw.watch(fake([pr(sha=sha, updated=old, ready=True)]), "o/r", state, NOW, fix=fix)
+    assert len(seen) == pw.KICK_MAX == state["1"]["kicks"]
+
+
+@pytest.mark.parametrize(("ready", "updated"), [(False, "2026-10-20T08:00:00Z"), (True, "2026-10-20T11:30:00Z")])
+def test_no_ci_kick_for_an_unready_or_fresh_pr(ready, updated):
+    fix = lambda ref: pytest.fail("no kick expected")  # noqa: E731
+    pw.watch(fake([pr(updated=updated, ready=ready)]), "o/r", {}, NOW, fix=fix)
+
+
 def test_a_green_pr_not_marked_ready_is_not_merged():
     calls = []
     pw.watch(fake([pr()], {"abc": GREEN}, calls=calls), "o/r", {}, NOW)

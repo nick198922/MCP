@@ -479,6 +479,8 @@ ALLOWED=(
   # the update unit's log.
   "Bash(git -c core.quotepath=false status:*)" "Bash(git check-attr:*)" "Bash(systemctl status tradedesk-mcp:*)"
   "Bash(journalctl -u tradedesk-update:*)"
+  # Read-only (04.12): the MCP unit by its full name (its log and its properties).
+  "Bash(journalctl -u tradedesk-mcp.service:*)" "Bash(systemctl show tradedesk-mcp.service:*)"
 )
 # The claude.ai DOUBLETOP connector (the owner's account; access is temporary): read-only data tools for parity checks
 # and real response samples (docs/AGENTS.md, «MCP DOUBLETOP»). Never a runtime dependency. Its generic fetch and

@@ -19,10 +19,14 @@ adds CLV, P&L, Brier and the v1 positions whose edge held only thanks to the g s
 v2-g's own forward test (docs/ideas/IDEA-20261101-polymarket-v2g-forward.md) has its own T0 (:data:`T0_V2G_TS`),
 main period and one-time verdict (:func:`final_metrics_v2g_own`, gate :func:`verdict_ts_v2g`); the weekly v2-g block
 switches to that period from its T0 (:func:`weekly_v2g` with ``v1_t0``).
+
+Both one-time verdicts (v1 and v2-g's own) add one labelled DESCRIPTIVE sensitivity block: the primary CLV and the P&L
+without the markets the owner traded per ``journal`` (:func:`owner_sensitivity`); the weekly report never shows it.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from bisect import bisect_left
@@ -465,6 +469,8 @@ def final_metrics(
     now_ts: int,
     t0: int,
     rule: EntryRule | None = None,
+    *,
+    owner: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The registered decision (sections 8-10), computed ONCE at :func:`verdict_ts`. Raises ValueError before then.
 
@@ -476,6 +482,9 @@ def final_metrics(
     before the verdict; computed after the decision, from the same positions). ``primary_early_payout``: the primary in a
     second, descriptive variant with the payout 1 / 0 for positions resolved by +24 h (:func:`primary_early_payout`);
     ``clv_close_early_payout``: the same for the closing CLV, resolved by end - 1 h (:func:`close_early_payout`).
+    ``owner_sensitivity``: primary CLV and P&L without the markets the owner traded (:func:`owner_sensitivity`, ``owner``
+    = :func:`owner_traded_markets` of the journal or :func:`owner_not_checked`; None = not checked; ``seen`` = every
+    ``market_id`` of ``rows``), descriptive.
 
     A pure function cannot know the real time: the gate is held by the runner (scripts/pm_gap_paper_report.py), which
     calls this only with the wall clock and the registered :data:`T0_TS`, never with values from the command line."""
@@ -522,6 +531,7 @@ def final_metrics(
         "brier_diff": brier,
         "verdict": v,
         "reason": reason,
+        "owner_sensitivity": owner_sensitivity(pm, owner, seen=by_mkt.keys()),
         "robustness": rob,
     }
 
@@ -618,6 +628,200 @@ def _block(pm: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {"positions": len(pm), "clv_24h": _summ(pm, "clv_24h", "week_entry"), "pnl": _summ(pm, "pnl", "week_res")}
 
 
+# ----------------------------------------------------------------------------- sensitivity: without the owner's markets
+# Review docs/reviews/2026-10-21-pm-gap-tab.md, item 2: the owner's real trades from the dashboard's Polymarket tab go
+# into the same thin books whose later mids give the paper's CLV, so they could move it in the paper's favour. The verdict
+# adds ONE descriptive line: the primary CLV +24 h and the P&L without the markets the owner traded. The decision and its
+# numbers are unchanged; nothing of this is computed outside the gated verdict functions.
+
+PM_IDEA_TAG = "idea:polymarket-vs-options-forward"  # the tags scripts/dashboard.py (PM_CAVEATS) tells the owner to write
+OWNER_TAG_PREFIX = "pm:"  # + market_id
+OWNER_SYMBOL_PREFIX = "PM:"  # + market_id + ":YES" | ":NO"
+OWNER_SIDES = ("YES", "NO")
+OWNER_LABEL = "Чутливість: без ринків, де торгував власник"
+
+
+def _journal_tags(value: Any) -> list[str]:
+    """The journal's ``tags`` (a JSON array as text, or a list already decoded) as stripped strings; garbage = no tags."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return []
+    if not isinstance(value, list):
+        return []
+    return [x.strip() for x in value if isinstance(x, str)]
+
+
+def _owner_market_ids(row: Mapping[str, Any]) -> set[str]:
+    """Polymarket market ids a journal row names: a tag ``pm:<market_id>`` (prefix case-insensitive, as the journal's
+    tag filter) and / or the symbol ``PM:<market_id>:<YES|NO>`` (prefix and side case-insensitive)."""
+    ids = {t[len(OWNER_TAG_PREFIX) :].strip() for t in _journal_tags(row.get("tags")) if t.lower().startswith(OWNER_TAG_PREFIX)}
+    sym = str(row.get("symbol") or "").strip()
+    if sym.upper().startswith(OWNER_SYMBOL_PREFIX):
+        mid, sep, side = sym[len(OWNER_SYMBOL_PREFIX) :].rpartition(":")
+        if sep and side.strip().upper() in OWNER_SIDES:
+            ids.add(mid.strip())
+    return {i for i in ids if i}
+
+
+def _journal_ts(value: Any) -> int | None:
+    """A journal ``opened_ts`` (unix seconds) as int; garbage or non-finite = None."""
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(x) if math.isfinite(x) else None
+
+
+def owner_traded_markets(journal_rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Markets the owner traded, from ``journal`` rows (``symbol``, ``tags``, ``status``, ``opened_ts``). A market is
+    owner-traded when a row that is NOT cancelled names it (:func:`_owner_market_ids`); open and closed rows both count,
+    whenever they were opened (a whole market leaves the sensitivity line, not only the hours after the trade).
+
+    A cancelled row (``status`` = 'cancelled'; ``journal_close(cancelled=true)`` means "never filled") is no trade: it
+    does not exclude its market, but such rows and the markets named ONLY by them are counted. Rows tagged
+    :data:`PM_IDEA_TAG` that name no market (not cancelled) are counted as ``unattributed_rows``: their market cannot be
+    excluded, so a non-zero count means the line may still include owner-traded markets. A ``pm:`` tag on an unrelated
+    row can only name a market the paper never held, which changes nothing. ``journal_rows``: all rows read (any
+    symbol); ``newest_opened_ts``: the newest ``opened_ts`` among them (None when none), so an empty or stale journal
+    (a restored copy, ``--db`` on a snapshot) shows in the verdict instead of reading as "0 markets"."""
+    traded: set[str] = set()
+    cancelled: set[str] = set()
+    rows = cancelled_rows = unattributed = total = 0
+    newest: int | None = None
+    for r in journal_rows:
+        total += 1
+        ts = _journal_ts(r.get("opened_ts"))
+        if ts is not None and (newest is None or ts > newest):
+            newest = ts
+        ids = _owner_market_ids(r)
+        is_cancelled = str(r.get("status") or "").strip().lower() == "cancelled"
+        if not ids:
+            tags = {t.lower() for t in _journal_tags(r.get("tags"))}
+            unattributed += int(not is_cancelled and PM_IDEA_TAG in tags)
+        elif is_cancelled:
+            cancelled_rows += 1
+            cancelled |= ids
+        else:
+            rows += 1
+            traded |= ids
+    return {
+        "checked": True,
+        "reason": None,
+        "markets": sorted(traded),
+        "rows": rows,
+        "cancelled_rows": cancelled_rows,
+        "cancelled_only_markets": sorted(cancelled - traded),
+        "unattributed_rows": unattributed,
+        "journal_rows": total,
+        "newest_opened_ts": newest,
+    }
+
+
+def owner_not_checked(reason: str) -> dict[str, Any]:
+    """The journal could not be read (no table, unreadable DB): the line says so instead of claiming zero exclusions."""
+    return {"checked": False, "reason": str(reason)}
+
+
+OWNER_KEYS = ("markets", "rows", "cancelled_rows", "cancelled_only_markets", "unattributed_rows", "journal_rows", "newest_opened_ts")
+
+
+def owner_sensitivity(
+    pm: Sequence[Mapping[str, Any]], owner: Mapping[str, Any] | None, seen: Iterable[Any] | None = None
+) -> dict[str, Any]:
+    """DESCRIPTIVE sensitivity of the verdict: positions, primary CLV +24 h (cluster = entry week) and P&L (cluster =
+    resolution week) without the positions in markets of :func:`owner_traded_markets`, with the counts of excluded
+    markets and positions. ``owner`` None or not checked -> ``checked`` False with the reason (never "0 excluded").
+
+    ``seen``: every ``market_id`` the collector ever stored in ``pm_gap_snapshot``. ``unseen_markets`` = the owner's
+    (not cancelled) journal ids outside it: a slug, a conditionId, a typo or a market outside the collector, whose match
+    with the paper cannot be checked, so the exclusion may be incomplete (None when ``seen`` is not given = not checked).
+    Only called from the gated verdict functions; it never feeds the decision."""
+    if owner is None:
+        owner = owner_not_checked("журнал не передано у звіт")
+    if not owner.get("checked"):
+        return {"checked": False, "reason": owner.get("reason") or "невідома причина"}
+    mk = {str(m) for m in owner.get("markets") or ()}
+    drop = [m for m in pm if str(m["market_id"]) in mk]
+    seen_ids = None if seen is None else {str(m) for m in seen}
+    return {
+        "checked": True,
+        "reason": None,
+        "owner": {k: owner.get(k) for k in OWNER_KEYS},
+        "unseen_markets": None if seen_ids is None else sorted(mk - seen_ids),
+        "markets_excluded": sorted({str(m["market_id"]) for m in drop}),
+        "positions_excluded": len(drop),
+        **_block([m for m in pm if str(m["market_id"]) not in mk]),
+    }
+
+
+OWNER_ID_CHARS = 40  # printed length of one journal id (journal text is untrusted)
+OWNER_IDS_SHOWN = 10  # ids printed per list; the rest only counted
+
+
+def _safe_id(x: Any) -> str:
+    """A journal id for the report: ASCII letters, digits and ``-_.:`` kept, anything else '?' (no markdown, newlines or
+    control characters from untrusted text), cut to :data:`OWNER_ID_CHARS` with '…'."""
+    s = "".join(c if c.isascii() and (c.isalnum() or c in "-_.:") else "?" for c in str(x))
+    return s if len(s) <= OWNER_ID_CHARS else s[:OWNER_ID_CHARS] + "…"
+
+
+def _safe_ids(xs: Sequence[Any]) -> str:
+    """At most :data:`OWNER_IDS_SHOWN` ids through :func:`_safe_id`, comma-separated, plus how many more; '—' if none."""
+    if not xs:
+        return "—"
+    more = len(xs) - OWNER_IDS_SHOWN
+    return ", ".join(_safe_id(x) for x in xs[:OWNER_IDS_SHOWN]) + (f" … ще {more}" if more > 0 else "")
+
+
+def _safe_date(ts: int) -> str:
+    """:func:`_d`, or the raw number when it is no representable date (a hand-edited journal must not break the report)."""
+    try:
+        return _d(ts)
+    except (OverflowError, ValueError, OSError):
+        return f"{int(ts)} (не дата)"
+
+
+def _owner_lines(s: Mapping[str, Any], row: Callable[[str, Mapping[str, Any]], str]) -> list[str]:
+    """Markdown lines (Ukrainian) of :func:`owner_sensitivity`."""
+    head = (
+        f"**{OWNER_LABEL}** (описово, вердикт за нею не виноситься; рев'ю docs/reviews/2026-10-21-pm-gap-tab.md, п. 2: "
+        "угоди власника йдуть у ті самі тонкі книги, з мідів яких рахується CLV)"
+    )
+    if not s["checked"]:
+        return [head, f"- не перевірено: {s['reason']}; скільки позицій у ринках власника — невідомо (це не «0»)"]
+    o = s["owner"]
+    ex = s["markets_excluded"]
+    unseen = s["unseen_markets"]
+    if unseen is None:
+        warn = " (чи бачив колектор id з журналу, не перевірено: виключення може бути неповним)"
+        unseen_line = []
+    elif unseen:
+        warn = f" (виключення може бути неповним: {len(unseen)} id з журналу не знайдено в pm_gap_snapshot, див. нижче)"
+        unseen_line = [
+            f"- id з журналу не знайдено в pm_gap_snapshot: {len(unseen)} ({_safe_ids(unseen)}) — формат не той (потрібен "
+            "числовий id Gamma) або ринок поза колектором; виключення може бути неповним"
+        ]
+    else:
+        warn, unseen_line = "", []
+    newest = o.get("newest_opened_ts")
+    return [
+        head,
+        f"- виключено ринків {len(ex)} ({_safe_ids(ex)}), позицій {s['positions_excluded']}; лишилось позицій "
+        f"{s['positions']}{warn}. У журналі ринків власника {len(o['markets'])} (рядків {o['rows']}; тег pm:<market_id> "
+        "або символ PM:<market_id>:<YES|NO>)",
+        *unseen_line,
+        f"- прочитано рядків journal (усіх символів): {o.get('journal_rows')}; найновіший opened_ts: "
+        f"{_safe_date(newest) if newest is not None else '— (журнал порожній або без дат)'}",
+        f"- скасовані рядки журналу (угоди не було) ринок не виключають: таких рядків {o['cancelled_rows']}, ринків лише "
+        f"зі скасованими {len(o['cancelled_only_markets'])}; рядків з тегом {PM_IDEA_TAG} без market_id (ринок не "
+        f"визначити, тож виключення може бути неповним): {o['unattributed_rows']}",
+        row("CLV +24 год без ринків власника (кластер — тиждень входу)", s["clv_24h"]),
+        row("P&L на акцію без ринків власника (кластер — тиждень розв'язання)", s["pnl"]),
+    ]
+
+
 def _robustness(ctx: Mapping[str, Any], rule: EntryRule, pm: Sequence[Mapping[str, Any]], start: int, end: int) -> dict[str, Any]:
     """Stress (section 6) and robustness (section 12), all descriptive; only called from the gated :func:`final_metrics`.
 
@@ -697,6 +901,8 @@ def render_verdict(f: Mapping[str, Any]) -> str:
         row("P&L на акцію", f["pnl"]),
         row("Brier D, k = 1 (модель − Polymarket; > 0 — Polymarket точніший)", f["brier_diff"]["1.0"]),
         row(f"Brier D, k = {VOL_HAIRCUT_K}", f["brier_diff"][str(VOL_HAIRCUT_K)]),
+        "",
+        *_owner_lines(f["owner_sensitivity"], row),
         "",
         *render_robustness(f["robustness"]),
     ]
@@ -1063,6 +1269,8 @@ def final_metrics_v2g_own(
     t0_v2g: int,
     t0_v1: int,
     rule: EntryRule | None = None,
+    *,
+    owner: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The registered decision of v2-g's OWN forward test (card IDEA-20261101-polymarket-v2g-forward), computed ONCE at
     :func:`verdict_ts_v2g`; raises ValueError before then. Everything as v1's :func:`final_metrics` (sections 7-10 and
@@ -1074,6 +1282,7 @@ def final_metrics_v2g_own(
     row (no ``binance_last`` of its own) keeps its snapshot's g at the next-snapshot entry. ``vs_v1``: the v2-g positions
     split into those v1's rule also opens on the same snapshots and those only v2-g opens. ``robustness`` as v1's, plus
     ``without_top3_weeks`` (:func:`without_top_weeks`). ``entries``: (market, side, entry ts) of the positions.
+    ``owner_sensitivity``: as v1's, descriptive (:func:`owner_sensitivity`; ``owner`` None = not checked).
 
     The runner calls this only with the wall clock, :data:`T0_V2G_TS` and :data:`T0_TS`, never values from the
     command line."""
@@ -1128,6 +1337,7 @@ def final_metrics_v2g_own(
             "only_v2g": _block([m for m in pm if (m["market_id"], m["side"]) not in k1]),
             "only_v1": len(k1 - k2),
         },
+        "owner_sensitivity": owner_sensitivity(pm, owner, seen=by_mkt.keys()),
         "robustness": rob,
     }
 
@@ -1176,6 +1386,8 @@ def render_verdict_v2g_own(f: Mapping[str, Any]) -> str:
         blk("спільні з v1 (ринок, бік)", vs["same_as_v1"]),
         blk("лише v2-g", vs["only_v2g"]),
         f"- лише v1: {vs['only_v1']}",
+        "",
+        *_owner_lines(f["owner_sensitivity"], row),
         "",
         *render_robustness(f["robustness"]),
     ]

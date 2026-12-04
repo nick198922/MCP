@@ -55,8 +55,10 @@ def _warn_unverifiable_liquidity(b: Builder, n: int) -> None:
     if n:
         b.warn(
             f"{n} pair(s) match the fake-ticker pattern on a chain without a canonical token list, so their quote/base "
-            "addresses could not be checked; their liquidity is excluded from liquidity_to_mcap (it may read fail or "
-            "unknown because of this); the check stays as reported until those pools are verified by hand."
+            "addresses could not be checked; they are excluded from liquidity_to_mcap, which uses only the pools the "
+            "pattern did not flag (their addresses are not verified on this chain either). It reads unknown if those "
+            "give no liquidity or no market cap; otherwise it can pass or fail, and a fail may be caused by the "
+            "exclusion. The check stays as reported until the excluded pools are verified by hand."
         )
 
 

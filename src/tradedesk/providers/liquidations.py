@@ -61,6 +61,9 @@ BINANCE_WORKING = frozenset({"NEW", "PARTIALLY_FILLED"})
 # Upper bound of a plausible event time in ms (year 2286): a finite but absurd `T` such as 1e30 would overflow SQLite's
 # integer on insert and lose the whole batch.
 MAX_TS_MS = 10**13
+# Lower bound of a plausible event time in ms (2015-01-01 UTC, before any of these perp venues streamed liquidations):
+# a tiny `T` such as 1 would store a garbage row dated 1970 that any full-table query of `liquidations` would pick up.
+MIN_TS_MS = 1_420_070_400_000
 
 
 def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -113,7 +116,7 @@ def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
         return None
     if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
         return None
-    if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
+    if not (0 < qty < math.inf and 0 < price < math.inf) or not MIN_TS_MS <= ts_ms < MAX_TS_MS:  # also drops nan
         return None
     if not math.isfinite(qty * price):  # two finite but absurd factors
         return None
@@ -174,7 +177,7 @@ def parse_bybit_liquidation(event: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
             continue
-        if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
+        if not (0 < qty < math.inf and 0 < price < math.inf) or not MIN_TS_MS <= ts_ms < MAX_TS_MS:  # also drops nan
             continue
         if not math.isfinite(qty * price):  # two finite but absurd factors
             continue
@@ -281,7 +284,7 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
                 continue
             if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
                 continue
-            if not (0 < contracts < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
+            if not (0 < contracts < math.inf and 0 < price < math.inf) or not MIN_TS_MS <= ts_ms < MAX_TS_MS:  # also drops nan
                 continue
             side = {"buy": "buy", "sell": "sell"}.get(str(d.get("side") or "").lower())
             pos_side = str(d.get("posSide") or "").lower()

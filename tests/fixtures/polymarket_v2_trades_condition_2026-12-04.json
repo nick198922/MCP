@@ -1,0 +1,151 @@
+{
+ "_source": "live GET https://data-api.polymarket.com/v2/trades from the tradedesk server, 2026-12-04 (agent probe); wallet/profile/tx fields removed; market: 'What price will Bitcoin hit on October 14?' up 86,000 (tests/fixtures/polymarket_touch_event_2026-10-16.json)",
+ "t0": 1791952200,
+ "yes_token": "22724811644108731023820138147450288332776062475799462537933371092378390057045",
+ "plain": {
+  "params": {
+   "condition": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+   "limit": 3,
+   "taker_only": "false"
+  },
+  "body": {
+   "data": [
+    {
+     "side": "BUY",
+     "token_id": "22724811644108731023820138147450288332776062475799462537933371092378390057045",
+     "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+     "size": 447.33,
+     "price": 0.001,
+     "timestamp": 1792014153,
+     "title": "Will Bitcoin reach $86,000 on October 14?",
+     "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+     "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+     "outcome": "Yes",
+     "outcome_index": 0
+    },
+    {
+     "side": "BUY",
+     "token_id": "61113419925497671356314980777129372446906560888949551474510327690886482901453",
+     "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+     "size": 40.0,
+     "price": 0.999,
+     "timestamp": 1792014153,
+     "title": "Will Bitcoin reach $86,000 on October 14?",
+     "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+     "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+     "outcome": "No",
+     "outcome_index": 1
+    },
+    {
+     "side": "BUY",
+     "token_id": "61113419925497671356314980777129372446906560888949551474510327690886482901453",
+     "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+     "size": 407.33,
+     "price": 0.999,
+     "timestamp": 1792014153,
+     "title": "Will Bitcoin reach $86,000 on October 14?",
+     "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+     "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+     "outcome": "No",
+     "outcome_index": 1
+    }
+   ],
+   "pagination": {
+    "limit": 3,
+    "offset": 0,
+    "has_more": true,
+    "next_cursor": "eyJkYXRhIjp7InR5cGUiOiJ0cmFkZXMiLCJwYXJhbXMiOnsibCI6MywidHMiOjE3OTIwMTQxNTMsInNxIjoiOTU1MzkyMTkwMDA0OTA1MDYwIiwiZCI6M319LCJzaWciOiI4ZTUxNWI3ZTQxMmJlMWQ5MmM1NDI0MmIzNmU0N2RjNyJ9"
+   }
+  }
+ },
+ "with_end": {
+  "params": {
+   "condition": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+   "limit": 3,
+   "taker_only": "false",
+   "end": 1791952200
+  },
+  "body": {
+   "data": [
+    {
+     "side": "BUY",
+     "token_id": "22724811644108731023820138147450288332776062475799462537933371092378390057045",
+     "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+     "size": 447.33,
+     "price": 0.001,
+     "timestamp": 1792014153,
+     "title": "Will Bitcoin reach $86,000 on October 14?",
+     "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+     "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+     "outcome": "Yes",
+     "outcome_index": 0
+    },
+    {
+     "side": "BUY",
+     "token_id": "61113419925497671356314980777129372446906560888949551474510327690886482901453",
+     "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+     "size": 40.0,
+     "price": 0.999,
+     "timestamp": 1792014153,
+     "title": "Will Bitcoin reach $86,000 on October 14?",
+     "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+     "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+     "outcome": "No",
+     "outcome_index": 1
+    },
+    {
+     "side": "BUY",
+     "token_id": "61113419925497671356314980777129372446906560888949551474510327690886482901453",
+     "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+     "size": 407.33,
+     "price": 0.999,
+     "timestamp": 1792014153,
+     "title": "Will Bitcoin reach $86,000 on October 14?",
+     "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+     "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+     "outcome": "No",
+     "outcome_index": 1
+    }
+   ],
+   "pagination": {
+    "limit": 3,
+    "offset": 0,
+    "has_more": true,
+    "next_cursor": "eyJkYXRhIjp7InR5cGUiOiJ0cmFkZXMiLCJwYXJhbXMiOnsibCI6MywidHMiOjE3OTIwMTQxNTMsInNxIjoiOTU1MzkyMTkwMDA0OTA1MDYwIiwiZCI6M319LCJzaWciOiI4ZTUxNWI3ZTQxMmJlMWQ5MmM1NDI0MmIzNmU0N2RjNyJ9"
+   }
+  }
+ },
+ "cursor_walk": {
+  "limit": 100,
+  "pages": 4,
+  "rows": 325,
+  "rows_at_or_before_t0": [
+   {
+    "side": "BUY",
+    "token_id": "61113419925497671356314980777129372446906560888949551474510327690886482901453",
+    "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+    "size": 5.05555,
+    "price": 0.9,
+    "timestamp": 1791950743,
+    "title": "Will Bitcoin reach $86,000 on October 14?",
+    "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+    "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+    "outcome": "No",
+    "outcome_index": 1
+   },
+   {
+    "side": "BUY",
+    "token_id": "22724811644108731023820138147450288332776062475799462537933371092378390057045",
+    "condition_id": "0x3be117408fa364d77140d64beb43d8e542128ced1a6e0fd1249c531c2df10e96",
+    "size": 5.05555,
+    "price": 0.1,
+    "timestamp": 1791950743,
+    "title": "Will Bitcoin reach $86,000 on October 14?",
+    "slug": "will-bitcoin-reach-86k-on-october-14-2026",
+    "event_slug": "what-price-will-bitcoin-hit-on-october-14-2026",
+    "outcome": "Yes",
+    "outcome_index": 0
+   }
+  ]
+ }
+}

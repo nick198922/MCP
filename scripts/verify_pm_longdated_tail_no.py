@@ -493,6 +493,15 @@ def stage0(cache: Path, out: str, n_sim: int) -> None:
             f"eligible markets {n_el} (events {len({r['m']['event_id'] for r in rows})}); history fetched {n_hf}, "
             f"history quote at t0 {n_hq} -> coverage {n_hq / max(1, n_el):.3f}"
         )
+        if h == H_MAIN and n_tf < len(pre):
+            # an error file or a missing file means "not asked / no answer", not "no fresh print": counting such markets
+            # as stale would silently lower G1 and drop tail markets, so the gates are not computed at all
+            raise SystemExit(
+                f"stage0: {len(pre) - n_tf} of {len(pre)} prescreened markets at T_sched - {H_MAIN} d have no /trades "
+                f"answer (error or not fetched): freshness and q are UNMEASURED, gates not computed. Run --stage trades "
+                f"again. Note: data-api v1 /trades answers HTTP 410 since 2026-11-02 and /v2/trades ignores start/end "
+                f"with 'condition' (BACKLOG 6.13 (a))."
+            )
         if n_tf == 0:
             p("  trades not fetched for this horizon (only h = 30 is needed for the gates)")
             p("")

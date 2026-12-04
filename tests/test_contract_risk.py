@@ -498,6 +498,61 @@ async def test_contract_risk_unverifiable_pool_on_polygon_is_warned_apart():
     assert not any("look like fake-ticker pools" in w for w in env["warnings"])
 
 
+def _unverifiable_warning(env: dict) -> str:
+    (w,) = [w for w in env["warnings"] if "match the fake-ticker pattern" in w]
+    return w
+
+
+async def test_contract_risk_unverifiable_warning_states_unknown_when_all_pools_excluded():
+    """Every pool unverifiable: no liquidity and no market cap are left, so the check is unknown and the warning
+    says so (not only that it may fail)."""
+    pool = {**FAKE_USDT_PAIR, "chainId": "polygon", "baseToken": {"address": SHIB, "symbol": "SHIB"}}
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": [pool]}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    w = _unverifiable_warning(env)
+    assert "It reads unknown if those give no liquidity or no market cap" in w
+    assert "verified by hand" in w
+
+
+_UNVERIFIABLE_POLYGON = {**FAKE_USDT_PAIR, "chainId": "polygon", "baseToken": {"address": SHIB, "symbol": "SHIB"}}
+_UNFLAGGED_POLYGON = {  # not a major ticker: likely_fake False, yet its addresses are not verified on polygon either
+    "chainId": "polygon",
+    "pairAddress": "0x" + "f" * 40,
+    "baseToken": {"address": SHIB, "symbol": "SHIB"},
+    "quoteToken": {"address": "0x" + "a" * 40, "symbol": "XYZ"},
+    "liquidity": {"usd": 50_000.0},
+    "volume": {"h24": 20_000.0},
+    "marketCap": 10_000_000,
+}
+
+
+async def test_contract_risk_unverifiable_warning_states_fail_on_partial_exclusion():
+    """One unverifiable pool next to a small unflagged one: the ratio uses the unflagged pool only and fails; the
+    warning names that case and does not call the remaining pool verified."""
+    pairs = [_UNVERIFIABLE_POLYGON, _UNFLAGGED_POLYGON]
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": pairs}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    c = by_name(env["data"])["liquidity_to_mcap"]
+    assert c["verdict"] == "fail" and c["value"] == pytest.approx(0.005)
+    w = _unverifiable_warning(env)
+    assert w.startswith("1 pair(s) match the fake-ticker pattern")
+    assert "uses only the pools the pattern did not flag (their addresses are not verified on this chain either)" in w
+    assert "otherwise it can pass or fail, and a fail may be caused by the exclusion" in w
+    assert "checked pool" not in w
+
+
+async def test_contract_risk_unverifiable_market_cap_only_on_excluded_pool_is_unknown():
+    """A pool is left with liquidity, but only the excluded pool reported a market cap: market cap is taken from the
+    unexcluded pools alone, so the check is unknown even though a pool remains."""
+    remaining = {k: v for k, v in _UNFLAGGED_POLYGON.items() if k != "marketCap"}
+    pairs = [_UNVERIFIABLE_POLYGON, remaining]
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": pairs}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    assert "It reads unknown if those give no liquidity or no market cap" in _unverifiable_warning(env)
+
+
 async def test_contract_risk_empty_result_and_error_codes():
     srv = make_server(goplus_handler=lambda req: httpx.Response(200, json=EMPTY_BODY))
     env = await call(srv, "contract_risk", chain="ethereum", address=SHIB)

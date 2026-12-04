@@ -775,6 +775,16 @@ def _safe_ids(xs: Sequence[Any]) -> str:
     return ", ".join(_safe_id(x) for x in xs[:OWNER_IDS_SHOWN]) + (f" … ще {more}" if more > 0 else "")
 
 
+def _unseen_ids(xs: Sequence[Any]) -> str:
+    """Journal ids the collector never saw: only the all-ASCII-digit ones (the Gamma market id format) are printed, via
+    :func:`_safe_ids`; any other text after ``pm:`` / ``PM:`` may be a private note, so it is only counted (item 551)."""
+    digits = [x for x in xs if str(x).isascii() and str(x).isdigit()]
+    other = len(xs) - len(digits)
+    parts = [_safe_ids(digits)] if digits else []
+    parts += [f"не з самих цифр {other}, текст не друкується"] if other else []
+    return "; ".join(parts) or "—"
+
+
 def _safe_date(ts: int) -> str:
     """:func:`_d`, or the raw number when it is no representable date (a hand-edited journal must not break the report)."""
     try:
@@ -800,7 +810,7 @@ def _owner_lines(s: Mapping[str, Any], row: Callable[[str, Mapping[str, Any]], s
     elif unseen:
         warn = f" (виключення може бути неповним: {len(unseen)} id з журналу не знайдено в pm_gap_snapshot, див. нижче)"
         unseen_line = [
-            f"- id з журналу не знайдено в pm_gap_snapshot: {len(unseen)} ({_safe_ids(unseen)}) — формат не той (потрібен "
+            f"- id з журналу не знайдено в pm_gap_snapshot: {len(unseen)} ({_unseen_ids(unseen)}) — формат не той (потрібен "
             "числовий id Gamma) або ринок поза колектором; виключення може бути неповним"
         ]
     else:

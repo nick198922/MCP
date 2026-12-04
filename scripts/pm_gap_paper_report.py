@@ -27,7 +27,8 @@ for the closing CLV (payout as the closing value of positions resolved by end - 
 registered first variants. Both verdict modes (``--verdict``, ``--verdict-v2g``) add a labelled descriptive sensitivity
 block: the primary CLV and the P&L without the markets the owner traded (``journal`` of the same DB, read-only: tag
 ``pm:<market_id>`` or symbol ``PM:<market_id>:<YES|NO>``; cancelled rows are no trade), with the journal ids never seen
-in ``pm_gap_snapshot`` (wrong format or a market outside the collector: the exclusion may be incomplete) and the number
+in ``pm_gap_snapshot`` (wrong format or a market outside the collector: the exclusion may be incomplete; only all-digit
+ids, the Gamma format, are printed, any other journal text only counted) and the number
 of journal rows read with the newest ``opened_ts``, or "not checked" when the journal cannot be read; the weekly mode
 never reads the journal. The weekly and ``--verdict`` modes append the labelled
 variant v2-g (forward x (1 + g), g = binance_last / spot - 1 of the same snapshot; IDEA-20261031-structural-edges-depth

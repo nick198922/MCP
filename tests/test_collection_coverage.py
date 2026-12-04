@@ -89,6 +89,26 @@ def test_walls_section_shows_registered_series_and_streams_without_rows() -> Non
     assert w["streams"]["binance_spot:book"]["hours_with_row"] == 0 and w["streams"]["binance_spot:book"]["hours_expected"] == 1
 
 
+def test_print_shows_n_a_when_nothing_was_expected(capsys) -> None:
+    # Before item 535 `_print` formatted a None share with `:.4%` and raised TypeError: a registered series with 0
+    # expected minutes (spot ETH starts a day later), or no full journal hour yet (`--now` 30 min after the start).
+    con = sqlite3.connect(":memory:")
+    for sql in MIGRATIONS[41]:
+        con.execute(sql)
+    now = cc._ts(cc.WALLS_FROM) + 30 * 60
+    w = cc.walls_section(con, now)
+    assert w["keys"]["binance:ETHUSDT"]["share"] is None
+    assert all(v["connected_share"] is None for v in w["streams"].values())
+    cc._print({"walls": w, "now": cc._iso(now), "hl": {}})
+    out = capsys.readouterr().out
+    assert "minutes 0/0 (n/a)" in out and "connected n/a short hours" in out
+    assert "minutes 0/30 (0.0000%)" in out  # a share that exists prints as before
+    assert cc._pct(0.5, 2) == "50.00%"
+    later = cc._ts(cc.WALLS_FROM) + 3 * 3600  # two full journal hours, none connected
+    cc._print({"walls": cc.walls_section(con, later), "now": cc._iso(later), "hl": {}})
+    assert "connected 0.00% short hours" in capsys.readouterr().out
+
+
 def test_poll_coverage_markers_unmarked_runs_and_gaps() -> None:
     h = 3600
     runs = [T0, T0 + h, T0 + 2 * h, T0 + 2 * h + 600, T0 + 5 * h]  # a repeat 10 min later, then a 3 h step

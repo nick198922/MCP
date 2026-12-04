@@ -107,8 +107,8 @@ def underlying_of(instrument: Any) -> str:
       AUSDC is A, so it would net with an S / A perp; store such a token with a '/' name (SUSDC/USD) to keep it apart.
     * A Binance USD-M dated future, exactly <joined name>_<6 digits> (BTCUSDT_261226, ETHUSDC_270326), reads as its
       joined name: BTCUSDT_261226 -> BTC, so it nets with a BTC perp. Not COIN-M BTCUSD_261226 (inverse, sized in
-      contracts, not coins): USD is not a joined quote, so it stays BTCUSD. ETHBTC_261226 and Deribit ETH_BTC are not this shape either
-      and read by the leading token (ETHBTC, ETH)."""
+      contracts, not coins): USD is not a joined quote, so it stays BTCUSD. Not affected either: ETHBTC_261226 (BTC
+      is not a joined quote) and Deribit ETH_BTC (no 6-digit expiry); they read by the leading token (ETHBTC, ETH)."""
     s = str(instrument or "").strip().upper()
     if "/" in s:
         return s.split("/", 1)[0].replace("-", ":")

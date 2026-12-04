@@ -344,26 +344,29 @@ def _liquidity_check(liquidity_usd: float | None, market_cap_usd: float | None) 
     ratio = liquidity_usd / market_cap_usd
     verdict = "pass" if ratio >= LIQ_MCAP_MIN else "fail"
     detail = (
-        "DEX pool liquidity on this chain / market cap (DexScreener), likely-fake pairs excluded; "
+        "DEX pool liquidity on this chain / market cap (DexScreener), likely-fake and unverifiable pairs excluded; "
         "tokens that trade mainly on CEX fail it by design"
     )
     return _check("liquidity_to_mcap", verdict, "red_flag", round(ratio, 6), thr, detail)
 
 
-def liquidity_from_pairs(pairs: list[dict[str, Any]], address: str) -> tuple[float | None, float | None, int]:
-    """(total liquidity USD, market cap USD, likely-fake pairs excluded) over parsed DexScreener pairs where
-    `address` is the base token.
+def liquidity_from_pairs(pairs: list[dict[str, Any]], address: str) -> tuple[float | None, float | None, int, int]:
+    """(total liquidity USD, market cap USD, likely-fake pairs excluded, unverifiable pairs excluded) over parsed
+    DexScreener pairs where `address` is the base token.
 
-    Pairs flagged `likely_fake` (fake-ticker pools) are left out of both numbers: their liquidity and price are
-    not real. Market cap is the largest one reported (the same token, so they should agree); None when nothing
-    is reported.
+    Pairs flagged `likely_fake` True (fake-ticker pools) are left out of both numbers: their liquidity and price are
+    not real. Pairs with `likely_fake` None (the fake-ticker pattern on a chain without a canonical token list, so
+    the address could not be checked) are left out too: unchecked liquidity must not earn a pass. Market cap is the
+    largest one reported (the same token, so they should agree); None when nothing is reported.
     """
     a = address.lower()
     mine = [p for p in pairs if (p.get("base_token") or {}).get("address", "").lower() == a]
-    real = [p for p in mine if not p.get("likely_fake")]
+    n_fake = sum(1 for p in mine if p.get("likely_fake") is True)
+    n_unverifiable = sum(1 for p in mine if p.get("likely_fake", False) is None)
+    real = [p for p in mine if p.get("likely_fake", False) is False]
     liqs = [p["liquidity_usd"] for p in real if p.get("liquidity_usd") is not None]
     caps = [p["market_cap_usd"] for p in real if p.get("market_cap_usd") is not None]
-    return (sum(liqs) if liqs else None), (max(caps) if caps else None), len(mine) - len(real)
+    return (sum(liqs) if liqs else None), (max(caps) if caps else None), n_fake, n_unverifiable
 
 
 def _fake_token_value(v: Any) -> Any:

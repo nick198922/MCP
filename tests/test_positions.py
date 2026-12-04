@@ -254,6 +254,20 @@ def test_spot_basis_warns_when_stored_linear_marks_diverge():
         ("BTCUSD", "BTCUSD", None),
         ("BTCUSDT-26DEC26", "BTCUSDT", None),
         ("BTC-26DEC26-80000-C-USDT", "BTC", None),
+        # Item 526: a Binance USD-M dated future <joined name>_<6 digits> reads as its joined name
+        ("BTCUSDT_261226", "BTC", "USDT"),
+        ("ethusdc_270326", "ETH", "USDC"),
+        ("1000PEPEUSDT_261226", "1000PEPE", "USDT"),
+        # ... and only that shape: COIN-M (inverse, in contracts), other quotes, other suffixes keep their old results
+        ("BTCUSD_261226", "BTCUSD", "261226"),
+        ("ETHBTC_261226", "ETHBTC", "261226"),
+        ("USDT_261226", "USDT", "261226"),
+        ("BTCUSDT_26122", "BTCUSDT", "26122"),
+        ("BTCUSDT_2612260", "BTCUSDT", "2612260"),
+        ("BTCUSDT_26DEC26", "BTCUSDT", "26DEC26"),
+        ("BTCUSDT_261226-C", "BTCUSDT", "261226"),
+        ("BTC_USDT_261226", "BTC", "USDT_261226"),
+        ("BTC-USDT_261226", "BTC", None),
         ("xyz:TSLA", "XYZ:TSLA", None),
         ("xyz:NVDA", "XYZ:NVDA", None),
         ("XYZ-TSLA/USDC:USDC", "XYZ:TSLA", "USDC"),
@@ -262,6 +276,22 @@ def test_spot_basis_warns_when_stored_linear_marks_diverge():
 )
 def test_underlying_and_quote_of_names(name, und, quote):
     assert underlying_of(name) == und and quote_of(name) == quote
+
+
+def test_spot_basis_binance_dated_future_is_the_underlying_and_ranks_after_the_perp():
+    # Item 526 (review 2026-12-03, remark 4): BTCUSDT_261226 read as asset BTCUSDT quoted in 261226, so beside a BTC
+    # option it made two underlyings and its mark was never a spot.
+    option = {"side": "long", "size": 1.0, "instrument": "BTC-26DEC26-80000-C", "kind": "option", "mark": 0.05, "delta": 0.5}
+    alone = spot_basis([option, _leg("BTCUSDT_261226", "future", 81000.0)])
+    assert alone["underlyings"] == ["BTC"] and alone["problem"] is None
+    assert alone["spot"] == 81000.0 and alone["source"] == "mark of BTCUSDT_261226 (future)"
+    # a perp mark beats the dated future's (which carries its basis); 81000 vs 80000 is within MARK_DIVERGENCE
+    both = spot_basis([option, _leg("BTCUSDT_261226", "future", 81000.0), _leg("BTC/USDT:USDT", "perp", 80000.0)])
+    assert both["spot"] == 80000.0 and both["source"] == "mark of BTC/USDT:USDT (perp)" and both["warning"] is None
+    # COIN-M BTCUSD_261226 is not read: it stays its own underlying, so a spot still needs reference_spot
+    coin_m = spot_basis([option, _leg("BTCUSD_261226", "future", 81000.0)])
+    assert coin_m["spot"] is None and coin_m["problem_field"] == "reference_spot"
+    assert coin_m["underlyings"] == ["BTC", "BTCUSD"]
 
 
 # ---------- MCP tools round-trip ----------
@@ -591,6 +621,23 @@ async def test_positions_risk_joined_spot_symbol_is_the_same_asset_as_the_perp(s
         env = await _call(srv, "positions_risk", scenarios=down)
         assert env["data"]["scenarios"][0]["pnl_usd"] is None and [m["field"] for m in env["missing"]] == ["delta"]
         assert any("net to 0 (they hedge each other)" in w for w in env["warnings"])
+    finally:
+        await rt.aclose()
+
+
+async def test_positions_risk_binance_dated_future_nets_with_the_perp(state, tmp_path):
+    # Item 526: a calendar spread (BTCUSDT_261226 long, BTC/USDT:USDT short) read as two underlyings, so a spot move
+    # returned pnl_usd null asking for reference_spot instead of 0.
+    rt = await _rt(state, tmp_path)
+    srv, _ = build_server(rt)
+    down = [{"d_spot_pct": -0.10, "d_vol_points": 0.0}]
+    try:
+        await _call(srv, "positions_add", instrument="BTCUSDT_261226", kind="future", side="long", size=1.0, mark=81000.0, delta=1.0)
+        await _call(srv, "positions_add", instrument="BTC/USDT:USDT", kind="perp", side="short", size=1.0, mark=80000.0, delta=1.0)
+        env = await _call(srv, "positions_risk", scenarios=down)
+        assert env["ok"] is True and env["missing"] == [] and env["warnings"] == []
+        assert env["data"]["reference_spot"] == 80000.0 and env["data"]["reference_spot_source"] == "mark of BTC/USDT:USDT (perp)"
+        assert env["data"]["scenarios"][0]["pnl_usd"] == 0.0
     finally:
         await rt.aclose()
 

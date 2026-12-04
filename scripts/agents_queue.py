@@ -18,7 +18,7 @@ import argparse
 import re
 import subprocess
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 WORKABLE = ("proposed", "accepted", "testing", "confirmed")
@@ -100,7 +100,7 @@ def calls_report(root: Path) -> str:
     m = re.search(r"Звіт на (\d{4}-\d{2}-\d{2})", p.read_text(encoding="utf-8"))
     if not m:
         return "no date"
-    age = (date.today() - date.fromisoformat(m.group(1))).days
+    age = (datetime.now(UTC).date() - date.fromisoformat(m.group(1))).days
     return f"{m.group(1)} ({age} d old)"
 
 

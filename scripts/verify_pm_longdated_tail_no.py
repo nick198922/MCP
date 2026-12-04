@@ -403,6 +403,7 @@ def build_rows(cache: Path, ms: list[dict[str, Any]], h: int) -> list[dict[str, 
             {
                 "m": m,
                 "hist_fetched": d is not None and not d.get("error"),
+                "hist_error": str(d["error"]) if d is not None and d.get("error") else None,
                 "hist_q": qa[0] if qa else None,
                 "trades_fetched": fetched,
                 "trade": lt,
@@ -463,15 +464,18 @@ def stage0(cache: Path, out: str, n_sim: int) -> None:
     )
     ev30 = {m["event_id"] for m in ms if m["eligible"][str(H_MAIN)]}
     p(f"G1 upper bound before any price: events open at T_sched - {H_MAIN} d = {len(ev30)} (gate {G1_MIN})")
-    fetched_ev: dict[str, bool] = {}
+    # an event is in the (--limit) sample when --stage fetch wrote at least one T-30 history file for it; events with no
+    # file at all are outside the sample and projected over. A sampled event with an error file or a missing file is
+    # not "fully fetched": the h = 30 check below stops on it instead of dropping it from the sample
+    sampled_ev: dict[str, bool] = {}
     for m in ms:
         if m["eligible"][str(H_MAIN)]:
-            fetched_ev[m["event_id"]] = fetched_ev.get(m["event_id"], True) and qpath(cache, m["market_id"], H_MAIN).exists()
-    done_ev = {e for e, ok in fetched_ev.items() if ok}
+            sampled_ev[m["event_id"]] = sampled_ev.get(m["event_id"], False) or qpath(cache, m["market_id"], H_MAIN).exists()
+    done_ev = {e for e, ok in sampled_ev.items() if ok}
     scale = len(ev30) / max(1, len(done_ev & ev30))
-    if len(done_ev) < len(fetched_ev):
+    if len(done_ev) < len(sampled_ev):
         p(
-            f"SAMPLE: {len(done_ev)} of {len(fetched_ev)} events fully fetched; counts below are for the sample, "
+            f"SAMPLE: {len(done_ev)} of {len(sampled_ev)} events in the fetched sample; counts below are for the sample, "
             f"x{scale:.2f} = projection to all events open at T-{H_MAIN}"
         )
         ms = [m for m in ms if m["event_id"] in done_ev]
@@ -483,6 +487,30 @@ def stage0(cache: Path, out: str, n_sim: int) -> None:
             continue
         n_el = len(rows)
         n_hf = sum(r["hist_fetched"] for r in rows)
+        if n_hf < n_el:
+            # an error file or a missing file means "no answer / not asked", not "no history quote": counting such a
+            # market as uncovered would lower G2 and drop it from the prescreen (and so from G1). A successful answer
+            # without points stays a measured absence. No tolerance: a market that errors permanently stays UNMEASURED
+            errs = [r["hist_error"] for r in rows if r["hist_error"]]
+            n_miss = n_el - n_hf - len(errs)
+            why = (
+                f"/prices-history answer for {n_hf} of {n_el} eligible markets ({len(errs)} error files, {n_miss} not "
+                f"fetched{f'; first error: {errs[0]}' if errs else ''})"
+            )
+            if h == H_MAIN:
+                raise SystemExit(
+                    f"stage0: at T_sched - {H_MAIN} d {why}: history coverage (G2), prescreen and freshness (G1) are "
+                    f"UNMEASURED, gates not computed. Run --stage fetch --h {H_MAIN} again (it retries error files and "
+                    f"fills missing ones of sampled events)."
+                )
+            p(f"## h = T_sched - {h} d")
+            p(f"eligible markets {n_el} (events {len({r['m']['event_id'] for r in rows})})")
+            p(
+                f"  UNMEASURED: {why}; history coverage, prescreen, fresh print, tail and event counts not shown "
+                f"(descriptive horizon, not used by the gates; --stage fetch --h {h})"
+            )
+            p("")
+            continue
         n_hq = sum(r["hist_q"] is not None for r in rows)
         pre = [r for r in rows if r["hist_q"] is not None and PRESCREEN[0] <= r["hist_q"] <= PRESCREEN[1]]
         n_tf = sum(r["trades_fetched"] for r in pre)

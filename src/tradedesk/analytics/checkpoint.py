@@ -416,11 +416,24 @@ def fill_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
     CI on >= 30 such placements does not contain the passport share. A ``closing`` or ``orphaned`` trade is filled (the
     demo trader orphans only a filled trade whose position and close it can no longer find), and so is a ``missed`` one
     whose fill left no position (``FILL_LOST``, counted in a note); a ``pending`` one past its deadline (not reconciled
-    yet) stays out of the share and is counted in a note."""
+    yet) stays out of the share and is counted in a note. Placements of these statuses (and ``pending``) whose deadline
+    is still ahead are not in the share yet: a note counts them, how many already filled, and the nearest deadline (S17
+    rests 90 days, so its closed trades enter the share only then; item 543). A ``rejected`` row never enters the share
+    and is not counted there either."""
 
     def past(t: Mapping[str, Any]) -> bool:
         return (ru := _num(t.get("rest_until"))) is not None and ru <= now_ms
 
+    def filled_now(t: Mapping[str, Any]) -> bool:
+        return _fill_lost(t) or (t.get("status") in FILLED_STATUSES and (o := _num(t.get("opened_ts"))) is not None and o <= now_ms)
+
+    # still within the deadline: any status the share reads, finished early or not (a missed row may be a kill-switch or
+    # venue cancel before the deadline), so the note says only «not in the share yet» and how many filled
+    ahead = [
+        (ru, t)
+        for t in trades
+        if t.get("status") in (*FILLED_STATUSES, "missed", "pending") and (ru := _num(t.get("rest_until"))) is not None and ru > now_ms
+    ]
     done = [t for t in trades if t.get("status") in (*FILLED_STATUSES, "missed") and past(t)]
     stale = sum(1 for t in trades if t.get("status") == "pending" and past(t))
     # a missed row keeps its placement time in opened_ts (FILLED_STATUSES): the status decides, opened_ts only dates it;
@@ -450,6 +463,12 @@ def fill_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
         row["notes"].append(
             f"заповнені, але позиції вже не було (missed, «{FILL_LOST}»; у частці — заповнені; R невідомий, у середньому R "
             f"і в перших 30 заповнених не враховані): {lost}"
+        )
+    if ahead:
+        first = datetime.fromtimestamp(min(ru for ru, _ in ahead) / 1000, UTC).date().isoformat()
+        row["notes"].append(
+            f"розміщень, чий строк ще не минув (у частці поки не враховані): {len(ahead)}, з них уже заповнені "
+            f"{sum(filled_now(t) for _, t in ahead)}; найближчий строк минає {first} UTC"
         )
     return row
 

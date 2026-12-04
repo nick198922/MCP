@@ -111,6 +111,9 @@ async def test_demo_status_matches_the_checkpoint_report_on_the_same_db(tmp_path
         if spec.fill_share is not None:
             fill = want[f"demo:{spec.setup}:fill"]
             assert (s["fill"]["n"], s["fill"]["verdict"], s["fill"]["passport"]) == (fill["n"], fill["verdict"], spec.fill_share)
+            # item 543: the compact answer keeps the fill notes too (an n of 0 explained by placements still resting)
+            compact = next(x for x in default["data"]["setups"] if x["setup"] == spec.setup)
+            assert compact["fill"]["notes"] == s["fill"]["notes"] == fill["notes"]
         else:
             assert "fill" not in s
     assert full["data"]["notes"] == default["data"]["notes"] == rep["notes"]
@@ -123,6 +126,22 @@ async def test_demo_status_matches_the_checkpoint_report_on_the_same_db(tmp_path
     s3 = got["S3"]
     assert (s3["n"], s3["verdict"], s3["mean_r"]) == (31, cp.OK, -0.05)
     assert s3["band"] == {"n_ref": 30, "decision": [-0.719, 0.652], "iid": [-0.473, 0.361], "rolling": [-0.719, 0.652]}
+
+
+async def test_demo_status_compact_fill_explains_an_empty_n(tmp_path):
+    """Item 543: S17 rests 90 days, so its closed trades are not in `fill.n` yet; the compact answer says so."""
+    db = str(tmp_path / "demo.sqlite")
+    rest = cp._ms(2027, 1, 29)
+    rows = [_row("s17c", "S17", "closed", V9, timeframe="1d", version="v10", closed_ts=V9 + H, r_multiple=0.3, rest_until=rest)]
+    rows.append(_row("s17p", "S17", "pending", None, timeframe="1d", version="v10", rest_until=rest + 86_400_000))
+    await seed(db, rows)
+    (env,) = await demo_envs(db, {})
+    fill = next(s for s in env["data"]["setups"] if s["setup"] == "S17")["fill"]
+    assert (fill["n"], fill["verdict"]) == (0, cp.EARLY)
+    assert fill["notes"] == [
+        "рано: 0 з 30 розміщень, чий строк минув",
+        "розміщень, чий строк ще не минув (у частці поки не враховані): 2, з них уже заповнені 1; найближчий строк минає 2027-01-29 UTC",
+    ]
 
 
 async def test_demo_status_open_positions_compact_and_full(tmp_path):

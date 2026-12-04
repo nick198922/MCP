@@ -139,11 +139,41 @@ async def test_demo_status_open_positions_compact_and_full(tmp_path):
     assert not any("compact answer" in w for w in full["warnings"])
     be = next(x for x in f["open"] if x["link_id"] == "o0")
     assert (be["stop"], be["initial_stop"], be["break_even_at"]) == (1.001, 0.9, "2026-10-31T12:00+00:00")
+    assert be["stop_at_breakeven"] is True and not any("stop_at_breakeven" in x for x in f["open"] if x["link_id"] != "o0")
     # closed trades only with include_details: newest closes first
     assert "closed_recent" not in d and len(f["closed_recent"]) == 35
     assert f["closed_recent"][0]["link_id"] == "s12-2" and f["closed_recent"][0]["r_multiple"] == 0.4
     assert all("notes" not in s for s in d["setups"]) and all("notes" in s for s in f["setups"])
     assert any("NOT evidence of an edge" in w for w in default["warnings"])
+
+
+async def test_demo_status_flags_a_stop_moved_to_breakeven(tmp_path):
+    # item 536: live 04.12 the compact answer showed S38 M short fill 0.6666 with stop 0.6658 (below the fill) and nothing
+    # saying the stop had been moved; the flag says so, the key stays out of items whose stop was not moved
+    db = str(tmp_path / "demo.sqlite")
+    moved = _row("m", "S38", "open", V9 + H, version="v5", side="short", fill=0.6666, entry=0.6666, stop=0.68, target=0.64, be_ts=V9 + 2 * H, be_stop=0.6658)  # fmt: skip
+    kept = _row("k", "S38", "open", V9, version="v5", side="short", fill=0.6666, entry=0.6666, stop=0.68, target=0.64)
+    await seed(db, rows=[moved, kept])
+    default, full = await demo_envs(db, {}, {"include_details": True})
+    for env in (default, full):
+        m, k = env["data"]["open"]  # newest fill first
+        assert m["symbol"] == "M/USDT:USDT" and k["symbol"] == "K/USDT:USDT"
+        assert (m["stop"], m["stop_at_breakeven"], m["risk_usd"]) == (0.6658, True, 100.0)  # risk_usd stays the entry risk
+        assert k["stop"] == 0.68 and "stop_at_breakeven" not in k
+    m = full["data"]["open"][0]
+    assert (m["initial_stop"], m["break_even_at"]) == (0.68, "2026-10-31T12:00+00:00")
+
+
+async def test_demo_status_description_explains_the_breakeven_stop(tmp_path):
+    rt = demo_rt(str(tmp_path / "demo.sqlite"))
+    try:
+        srv, _ = build_server(rt)
+        desc = " ".join(next(t.description or "" for t in await srv.list_tools() if t.name == "demo_status").split())
+    finally:
+        await rt.aclose()
+    assert "`stop_at_breakeven: true` (the key is absent otherwise)" in desc
+    assert "below a short's" in desc and "the trade can still lose" in desc
+    assert "`risk_usd` is the risk at entry" in desc and "not the current risk" in desc
 
 
 async def test_demo_status_empty_store_answers_early_everywhere(tmp_path):

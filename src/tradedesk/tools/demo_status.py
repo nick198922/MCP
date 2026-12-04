@@ -111,17 +111,20 @@ def _s12(block: dict[str, Any]) -> dict[str, Any]:
 
 
 def _open_view(t: dict[str, Any], details: bool) -> dict[str, Any]:
-    out = {
+    at_be = t.get("be_stop") is not None
+    out: dict[str, Any] = {
         "setup": t.get("setup"),
         "symbol": t.get("symbol"),
         "side": t.get("side"),
         "timeframe": t.get("timeframe"),
         "opened": _iso(t.get("opened_ts")),
         "fill": t.get("fill"),
-        "stop": t.get("be_stop") if t.get("be_stop") is not None else t.get("stop"),
+        "stop": t.get("be_stop") if at_be else t.get("stop"),
         "target": t.get("target"),
         "risk_usd": r(t.get("risk_usd"), 2),
     }
+    if at_be:  # the key only when set: a short's stop below its fill (a long's above) is the moved stop, not a bad row
+        out["stop_at_breakeven"] = True
     if details:
         out |= {
             "link_id": t.get("link_id"), "status": t.get("status"), "version": t.get("version"), "qty": t.get("qty"),
@@ -186,8 +189,14 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "trade ids stay whole (by characters if no ', ' is in the second half), ' …' where it was cut, the "
             "explanatory tail after the list (from the last '; ', up to a third of the limit) kept; a warning says so. "
             "`open`: filled positions not "
-            f"closed yet (stop = break-even stop once moved; prices in USDT), newest {COMPACT_OPEN} by default with counts per "
-            "setup. include_details=true adds every open position with more fields, each setup's name, passport source and "
+            f"closed yet (prices in USDT), newest {COMPACT_OPEN} by default with counts per setup. Their `stop` is the "
+            "effective stop: once the demo trader moved it to break-even (half the way to the target), the break-even stop, "
+            "and the item has `stop_at_breakeven: true` (the key is absent otherwise). That stop is the fill moved by both "
+            "taker fees in the trade's favour, rounded to the tick grid away from the fill, so it sits above a long's fill and below "
+            "a short's: an exit exactly there nets about zero, but the trade can still lose (stop-market slippage, a gap "
+            "through the stop, funding). `risk_usd` is the risk at entry (fill to the initial stop, fees included; the R "
+            "denominator), not the current risk. include_details=true adds every open position with more fields "
+            "(`initial_stop`, `break_even_at`), each setup's name, passport source and "
             f"notes (clustered CI, fees vs the backtest model, orphan scenarios), the full text of every demo note, and the "
             f"{RECENT_CLOSED} most recent closed "
             "trades. Consistent is not evidence of an edge (see `warnings`). Needs the store the demo trader writes "

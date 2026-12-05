@@ -201,3 +201,62 @@ def test_script_plan_and_cancel_window():
     before = [Bar(start - 2 * H, 2700, 2720, 2690, 2710)]
     entry, stop, _ = ch.plan(short, before + [first], start)
     assert entry == 2690 and stop == pytest.approx(2720 * 1.001)
+
+
+def _hourly_csv(tmp_path, rows: list[tuple[str, str, str]]):
+    """A calls CSV with (id, evaluable, entry_type) rows and the other columns filled."""
+    head = "id,utc,asset,instrument,side,entry_low,entry_high,stop,tp1,setup,evaluable,symbol,entry_type"
+    lines = [head] + [f"{i},2026-10-06T07:49,ETH,perp,long,2690,2701,2680,2739,s,{ev},,{kind}" for i, ev, kind in rows]
+    p = tmp_path / "calls.csv"
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return p
+
+
+def _run_main(ch, monkeypatch, calls, out):
+    monkeypatch.setattr("sys.argv", ["calls_hourly.py", str(calls), "--out", str(out)])
+    ch.main()
+
+
+def test_script_rejects_unknown_entry_type_before_the_runtime(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import calls_hourly as ch
+
+    def no_runtime():
+        raise AssertionError("build_server must not be reached")
+
+    monkeypatch.setattr(ch, "build_server", no_runtime)
+    calls = _hourly_csv(tmp_path, [("A1", "y", "limit"), ("B2", "y", "stop"), ("C3", "p", " Limit "), ("D4", "n", "stop")])
+    out = tmp_path / "out.csv"
+    with pytest.raises(SystemExit) as e:
+        _run_main(ch, monkeypatch, calls, out)
+    msg = str(e.value)
+    assert "B2='stop'" in msg and "C3='Limit'" in msg  # whitespace stripped, case kept: only exact values pass
+    assert "A1" not in msg and "D4" not in msg  # accepted values and skipped rows do not block
+    assert not out.exists()
+
+
+def test_script_accepts_known_entry_types(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import calls_hourly as ch
+
+    rows = [("A1", "y", ""), ("B2", "y", "mkt"), ("C3", "p", " limit "), ("D4", "n", "stop"), ("E5", "n", "")]
+    assert ch.bad_entry_types([{"id": i, "evaluable": ev, "entry_type": k} for i, ev, k in rows]) == []
+    assert ch.bad_entry_types([{"id": "A1", "evaluable": "y"}]) == []  # no entry_type column at all
+    assert ch.bad_entry_types([{"id": "", "evaluable": "y", "entry_type": "stop"}]) == ["line 2='stop'"]
+
+    seen: list[list[str]] = []
+
+    async def fake_run(rs):
+        seen.append([r["id"] for r in rs])
+        return []
+
+    monkeypatch.setattr(ch, "run", fake_run)
+    out = tmp_path / "out.csv"
+    _run_main(ch, monkeypatch, _hourly_csv(tmp_path, rows), out)
+    assert seen == [["A1", "B2", "C3", "D4", "E5"]] and out.exists()

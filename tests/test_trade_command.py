@@ -154,6 +154,41 @@ def test_thesis_is_kept_as_data_without_control_characters():
     assert set(t) == {"symbol", "side", "entry", "size", "stop", "target", "thesis"}  # nothing but journal_add fields
 
 
+def test_liq_is_parsed_apart_from_the_journal_fields():
+    p = parse_trade_command("/trade SOL long 180 size 3 stop 170 liq 150 target 200")
+    assert p["ok"] and p["liq"] == 150.0
+    assert p["trade"] == parse_trade_command("/trade SOL long 180 size 3 stop 170 target 200")["trade"]  # journal fields as without
+    assert "liq" not in p["trade"]
+    assert parse_trade_command("/trade BTC short 84000 size 0.1 ліквідація 90k")["liq"] == 90000.0
+    assert parse_trade_command("/trade BTC long 84000 size 0.1 liquidation $80000")["liq"] == 80000.0
+    assert parse_trade_command("/trade BTC long 84000 size 0.1")["liq"] is None
+    # after the thesis it is thesis text, as every keyword
+    p = parse_trade_command("/trade SOL long 180 size 3 stop 170 thesis liq 150 is far")
+    assert p["liq"] is None and p["trade"]["thesis"] == "liq 150 is far"
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        ("/trade SOL long 180 size 3 liq 190", "liq_wrong_side"),
+        ("/trade SOL long 180 size 3 liq 180", "liq_wrong_side"),
+        ("/trade SOL short 180 size 3 liq 170", "liq_wrong_side"),
+        ("/trade BTC-27NOV26-90000-C long 800 size 0.1 liq 1", "liq_not_linear"),
+        ("/trade SOL long 180 size 3 liq nan", "bad_number"),
+        ("/trade SOL long 180 size 3 liq inf", "bad_number"),
+        ("/trade SOL long 180 size 3 liq -150", "bad_number"),
+        ("/trade SOL long 180 size 3 liq 0", "bad_number"),
+        ("/trade SOL long 180 size 3 liq 1e2", "bad_number"),
+        ("/trade SOL short 180 size 3 liq 9999999999", "bad_number"),
+        ("/trade SOL long 180 size 3 liq", "missing_value"),
+        ("/trade SOL long 180 size 3 liq 150 liq 140", "duplicate"),
+    ],
+)
+def test_a_bad_liq_is_refused_with_a_code(text, code):
+    p = parse_trade_command(text)
+    assert not p["ok"] and p["error"] == code and p["liq"] is None, p
+
+
 def test_parse_number():
     assert parse_number("84000") == 84000.0
     assert parse_number("$84000.5") == 84000.5

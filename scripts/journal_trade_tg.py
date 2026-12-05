@@ -1,5 +1,6 @@
 """Record a trade in the local journal from the owner's Telegram command and answer with rules 1-5 and 8 for it (of
-rule 3 only the alt-notional half: open alt notional <= 2 deposits; the liquidation distance is not checked), rule 6
+rule 3 the alt-notional half: open alt notional <= 2 deposits, and the liquidation half only when the owner types the
+liquidation price, ``liq``, which is never written to the journal), rule 6
 as a warning for an alt long (a reason outside the chart: code cannot judge it) and of rule 7 only the averaging half
 (the journal's open position on the same asset and side has a better entry; stop moves are not checked).
 
@@ -45,10 +46,12 @@ SOURCE_TAG = "telegram"
 THESIS_SHOWN = 200  # characters of the thesis echoed back
 USAGE = (
     "Формат: <code>/trade BTC long 84000 size 0.1 stop 82000 target 90000 thesis чому входжу</code>\n"
-    "Обов'язково: символ, long / short, ціна входу, size (монети / контракти). Необов'язково: stop, target, thesis "
-    "(до кінця повідомлення). Опціон: <code>/trade BTC-31OCT26-90000-C long 1200 size 0.01 target 95000 thesis …</code> — "
+    "Обов'язково: символ, long / short, ціна входу, size (монети / контракти). Необов'язково: stop, target, "
+    "liq (ціна ліквідації з біржі, для правила 3; не записується), thesis (до кінця повідомлення). Опціон: <code>/trade BTC-31OCT26-90000-C long 1200 size 0.01 target 95000 thesis …</code> — "
     "вхід у $ за 1 монету (менше за 1 — лише з $, напр. $0.4), target — ціна базового активу."
 )
+LIQ_WRONG_SIDE_UA = "ціна ліквідації з іншого боку від входу (у лонга — нижче, у шорта — вище)"
+LIQ_NOT_LINEAR_UA = "liq — лише для лінійної угоди (перп), не для опціону"
 ERRORS_UA = {
     "empty": "порожнє повідомлення",
     "not_trade_command": "повідомлення має починатися з /trade",
@@ -59,11 +62,13 @@ ERRORS_UA = {
     "missing_entry": "немає ціни входу",
     "bad_number": "число має бути додатним, на кшталт 84000, 0.1, 0,1 або 84k (не 84,000)",
     "missing_value": "після слова немає числа",
-    "unknown_word": "незнайоме слово: дозволено size, stop, target, thesis",
+    "unknown_word": "незнайоме слово: дозволено size, stop, target, liq, thesis",
     "duplicate": "поле вказано двічі",
     "missing_size": "немає size (розмір у монетах чи контрактах)",
     "stop_wrong_side": "стоп з іншого боку від входу (у лонга — нижче, у шорта — вище)",
     "target_wrong_side": "ціль з іншого боку від входу (у лонга — вище, у шорта — нижче)",
+    "liq_wrong_side": LIQ_WRONG_SIDE_UA,
+    "liq_not_linear": LIQ_NOT_LINEAR_UA,
     "thesis_too_long": f"теза довша за {MAX_THESIS} знаків",
     "option_entry_in_coin": "схоже на премію в BTC/ETH: вкажіть $ за 1 монету, напр. 1200 або $0.4",
     "option_expired": "дата експірації опціону вже минула — перевірте дату в символі",
@@ -161,14 +166,29 @@ def rule3_status(check: dict[str, Any], journal_read: bool) -> str:
     return st if journal_read or st in (rc.VIOLATED, rc.NA) else rc.UNKNOWN
 
 
-def rule3_line(check: dict[str, Any], symbol: str, status: str, journal_read: bool) -> str:
-    """Rule 3 in words, its alt-notional half only (the liquidation distance is not checked): this row's notional
-    (size x entry, USD) and the open alt notional with it, against ALT_NOTIONAL_DEPOSITS deposits."""
-    head = f"Правило 3 · лише номінал альтів ≤ {fmt(rc.ALT_NOTIONAL_DEPOSITS)} депозитів, ліквідацію не перевірено"
-    if status == rc.NA:
-        return f"{head}: {STATUS_UA[status]} (не альт: BTC, ETH чи опціон)."
-    if rc.is_hip3(symbol):
-        return f"{head}: {STATUS_UA[status]} — символ HIP-3 (акції, золото) у номінал альтів не входить."
+MARK = {rc.OK: "✓", rc.VIOLATED: "✗", rc.UNKNOWN: "?"}
+
+
+def show_rule3(status: str, liq: dict[str, Any] | None) -> bool:
+    """A rule 3 line in the reply: for an alt (its notional half applies), or when a liquidation price was given."""
+    return status != rc.NA or liq is not None
+
+
+def liq_why(liq: dict[str, Any]) -> str:
+    """The liquidation half (rules_check.liquidation_check) in words. The multiple is rounded to 2 decimals and kept
+    on the side of its verdict, so a near miss (1.996) never reads as the limit itself."""
+    lim = rc.LIQ_STOP_RATIO
+    head = f"ліквідація {fmt(liq['liq'])}" if liq["liq"] is not None else "ліквідація"
+    if liq["status"] in (rc.OK, rc.VIOLATED):
+        m = round(liq["multiple"], 2)
+        m = max(m, lim) if liq["status"] == rc.OK else min(m, lim - 0.01)
+        return f"{head} {MARK[liq['status']]}: від входу {fmt(m)} × відстані до стопу (треба ≥ {fmt(lim)} ×)"
+    if liq["why"] == "no_stop":
+        return f"{head} ?: без стопу відстані не порівняти — додайте stop"
+    return f"{head} ?: не порівняти зі стопом"
+
+
+def _notional_parts(check: dict[str, Any], journal_read: bool) -> list[str]:
     cap = rc.DEPOSIT_USD * rc.ALT_NOTIONAL_DEPOSITS
     own = check["notional"]
     parts = [f"номінал цієї {usd(own)}" if own is not None else "номінал цієї не порахувати (немає розміру)"]
@@ -183,7 +203,32 @@ def rule3_line(check: dict[str, Any], symbol: str, status: str, journal_read: bo
             parts.append(f"ще {others} відкритих без номіналу — сума занижена")
         if check["alt_maybe_open"]:
             parts.append(f"ще {check['alt_maybe_open']} без часу відкриття, закриті пізніше, — могли бути відкриті")
-    return f"{head}: {STATUS_UA[status]} — {_h('; '.join(parts))}."
+    return parts
+
+
+def rule3_line(
+    check: dict[str, Any], symbol: str, status: str, journal_read: bool, liq: dict[str, Any] | None = None, note: str | None = None
+) -> str:
+    """Rule 3 in words. ``status`` is its alt-notional half (this row's notional, size x entry, USD, and the open alt
+    notional with it, against ALT_NOTIONAL_DEPOSITS deposits). Without ``liq`` (no liquidation price given) that half
+    only, the head saying the liquidation is not checked. With ``liq`` (rules_check.liquidation_check) both halves,
+    the line's status rules_check.rule3_pretrade_status of the two; ``note`` is one more clause at the end."""
+    cap_head = f"номінал альтів ≤ {fmt(rc.ALT_NOTIONAL_DEPOSITS)} депозитів"
+    hip3 = "символ HIP-3 (акції, золото) у номінал альтів не входить"
+    if liq is None:
+        head = f"Правило 3 · лише {cap_head}, ліквідацію не перевірено"
+        if status == rc.NA:
+            return f"{head}: {STATUS_UA[status]} (не альт: BTC, ETH чи опціон)."
+        if rc.is_hip3(symbol):
+            return f"{head}: {STATUS_UA[status]} — {hip3}."
+        return f"{head}: {STATUS_UA[status]} — {_h('; '.join(_notional_parts(check, journal_read)))}."
+    head = f"Правило 3 · ліквідація ≥ {fmt(rc.LIQ_STOP_RATIO)} × стоп від входу" + ("" if status == rc.NA else f", {cap_head}")
+    parts = [liq_why(liq)]
+    if status != rc.NA:
+        parts.append(f"альти {MARK.get(status, '?')}: " + (hip3 if rc.is_hip3(symbol) else "; ".join(_notional_parts(check, journal_read))))
+    if note:
+        parts.append(note)
+    return f"{head}: {STATUS_UA[rc.rule3_pretrade_status(status, liq['status'])]} — {_h('; '.join(parts))}."
 
 
 RULE6_HEAD = "Правило 6 · лонг в альті лише з причиною поза графіком (новина, перекіс funding, подія)"
@@ -305,12 +350,15 @@ def _rule8_line(trade: dict[str, Any], check: dict[str, Any], cap: float, now: f
     return f"Правило 8 · купівля опціонів: {STATUS_UA[status]} — {_h('; '.join(parts))}."
 
 
-def build_reply(trade: dict[str, Any], trade_id: int, now: float, journal: list[dict[str, Any]] | None = None) -> str:
+def build_reply(
+    trade: dict[str, Any], trade_id: int, now: float, journal: list[dict[str, Any]] | None = None, liq: float | None = None
+) -> str:
     """Telegram HTML for a recorded trade: what was written and rules 1, 2, 4, 5 and 8 on it (3: its alt-notional
-    half, for an alt; 6: a warning for an alt long; 7: its averaging half, when the journal has the same asset and side
-    open). Pure (time passed in); the rules are analytics.rules_check (trade_checks, open_risk, day_stops,
+    half, for an alt, and its liquidation half when ``liq``, the liquidation price the owner typed, is given; 6: a
+    warning for an alt long; 7: its averaging half, when the journal has the same asset and side open). Pure (time
+    passed in); the rules are analytics.rules_check (trade_checks, open_risk, day_stops, liquidation_check,
     alt_long_reason, averaging_check) with its default thresholds on this row among the real trades of ``journal``
-    (all journal rows; None = not read: rules 2, 4 and 7 are 'unknown')."""
+    (all journal rows; None = not read: rules 2, 4 and 7 are 'unknown'). ``liq`` is never written anywhere."""
     row = {
         "id": trade_id,
         "opened_ts": int(now),
@@ -348,8 +396,12 @@ def build_reply(trade: dict[str, Any], trade_id: int, now: float, journal: list[
     if (exp := expired_line(risk)) is not None:
         lines.append(exp)
     st3 = rule3_status(check, others is not None)
-    if st3 != rc.NA:  # an alt only, as /check shows it
-        lines.append(rule3_line(check, trade["symbol"], st3, others is not None))
+    lq = note = None
+    if liq is not None:  # the parser gives liq for a linear trade only
+        lq = rc.liquidation_check(trade["side"], trade["entry"], trade["stop"], liq, option="option" in row["tags"])
+        note = "ціну ліквідації в журнал не записано"
+    if show_rule3(st3, lq):  # an alt, or a liquidation price given, as /check shows it
+        lines.append(rule3_line(check, trade["symbol"], st3, others is not None, lq, note))
     lines.append(_rule4_line(check, None if others is None else rc.day_stops(rows)))
     lines.append(_rule5_line(trade, check["rules"][5]))
     avg = rc.averaging_check(others, row)
@@ -399,7 +451,7 @@ def handle(text: str, db_path: Path, now: float) -> str:
     except Exception as e:  # noqa: BLE001 - the owner gets a reason, the bridge keeps running
         return f"❌ Угоду не записано: збій бази ({_h(type(e).__name__)}). Спробуйте ще раз або journal_add у Claude."
     try:
-        return build_reply(trade, trade_id, now, journal)
+        return build_reply(trade, trade_id, now, journal, parsed["liq"])
     except Exception as e:  # noqa: BLE001 - the row is written; only the rules text failed
         return f"✅ Записано в журнал: угода #{trade_id}. Перевірку правил не вдалося зібрати ({_h(type(e).__name__)})."
 

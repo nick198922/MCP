@@ -199,6 +199,43 @@ def test_rules_2_4_5_broken_by_the_journal_and_the_new_row(journal_db):
     assert "Правило 3" not in btc and "2 і 4 — за реальними угодами журналу" in btc
 
 
+def test_liq_is_checked_in_the_reply_and_never_written(journal_db, tmp_path):
+    plain = tmp_path / "plain.sqlite"
+    plain.write_bytes(journal_db.read_bytes())
+    out = jt.handle("/trade SOL long 180 size 3 stop 170 target 200 liq 150 thesis пробій", journal_db, NOW)
+    jt.handle("/trade SOL long 180 size 3 stop 170 target 200 thesis пробій", plain, NOW)
+    assert rows(journal_db) == rows(plain)  # the same row, nothing more: liq is no journal field
+    assert (
+        "Правило 3 · ліквідація ≥ 2 × стоп від входу, номінал альтів ≤ 2 депозитів: ✓ виконано — ліквідація 150 ✓: "
+        "від входу 3 × відстані до стопу (треба ≥ 2 ×); альти ✓: номінал цієї $540; разом з відкритими в журналі "
+        "позиціями в альтах $540 при межі $20 000; ціну ліквідації в журнал не записано." in out
+    )
+    # BTC gets the line for the liquidation alone; violated below 2x
+    out = jt.handle("/trade BTC long 84000 size 0.01 stop 82000 liq 81000", journal_db, NOW)
+    assert (
+        "Правило 3 · ліквідація ≥ 2 × стоп від входу: ✗ порушено — ліквідація 81 000 ✗: від входу 1.5 × відстані до "
+        "стопу (треба ≥ 2 ×); ціну ліквідації в журнал не записано." in out
+    )
+    assert "2 і 4 — за реальними угодами журналу" in out
+    # without a stop: unknown, never a pass
+    out = jt.handle("/trade BTC long 84000 size 0.01 liq 81000", journal_db, NOW)
+    assert "Правило 3 · ліквідація ≥ 2 × стоп від входу: ? невідомо — ліквідація 81 000 ?: без стопу" in out
+    # after the thesis it is thesis text, written as such
+    out = jt.handle("/trade BTC long 84000 size 0.01 stop 82000 thesis liq 81000", journal_db, NOW)
+    assert "Правило 3" not in out and rows(journal_db)[-1]["thesis"] == "liq 81000"
+
+
+def test_a_bad_liq_writes_nothing(journal_db):
+    for text, phrase in (
+        ("/trade SOL long 180 size 3 liq 190", "ціна ліквідації з іншого боку від входу"),
+        ("/trade BTC-27NOV26-90000-C long 800 size 0.1 liq 1", "liq — лише для лінійної угоди (перп), не для опціону"),
+        ("/trade SOL long 180 size 3 liq nan", "число має бути додатним"),
+    ):
+        out = jt.handle(text, journal_db, NOW)
+        assert out.startswith("❌ Угоду не записано: " + phrase) and "(поле liq)" in out, text
+    assert rows(journal_db) == []
+
+
 def test_rule_4_48h_pause_after_a_big_loss_day(journal_db):
     # 22.10 (UTC) closed −$250 <= −2 % of $10 000: no new trade from 23.10 00:00 to 25.10 00:00 UTC; today no day stop
     seed(journal_db, {"symbol": "SOLUSDT", "opened": NOW - 30 * H, "closed": NOW - 26 * H, "pnl": -250.0})

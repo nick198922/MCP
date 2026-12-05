@@ -19,8 +19,8 @@ Rules covered:
   asset under different venue names is one alt (base_asset: 'kPEPE' = '1000PEPEUSDT' = 'PEPE', 'PUMPFUN' = 'PUMP'). The
   "total open risk <= 3 %" half (open_risk, on the trades open now) sums rule 1's risk and needs stops.
 * 3 — only its second half: the total notional of the open alt positions <= 2 deposits (≈ $20 000). The first
-  half, the liquidation price at least 2x farther than the stop, is not checked: the journal has no liquidation
-  price. Alt as in rule 2 (options ``na``; HIP-3 ``unknown`` and left out of the sum), longs and shorts alike; notional = size x entry, USD at the
+  half, the liquidation price at least 2x farther than the stop, is not checked on the journal: it has no
+  liquidation price (before a trade, liquidation_check on a price the owner types). Alt as in rule 2 (options ``na``; HIP-3 ``unknown`` and left out of the sum), longs and shorts alike; notional = size x entry, USD at the
   opening (size is coins on Bybit linear, Binance USD-M, Hyperliquid and journal_add; Bybit inverse rows, tags
   'inverse' / 'inverse-classic', count USD contracts, so their notional is unknown). ``violated`` only when a lower
   bound of the open alt notional right after the trade opened, itself included, is over the cap, ``ok`` only when
@@ -63,7 +63,12 @@ Rules covered:
 
 Rules 6 and 7 and the liquidation half of rule 3 need data the journal has no column for (the reason for a long,
 stop moves, the liquidation price): they stay out of RULES and compliance_summary (the share «by the rules» and
-weekly_violations' n_violating keep their meaning). Two parts of them are shown apart:
+weekly_violations' n_violating keep their meaning). Three parts of them are shown apart, in the pre-trade replies
+(and 6, 7 in the weekly counts):
+
+* 3, its liquidation half, before a linear trade only (liquidation_check on the price the owner gives; nothing
+  stored): the distance from the entry to the liquidation >= 2x the distance to the stop. rule3_pretrade_status
+  joins it with the alt-notional half: a violation of either violates rule 3, a pass needs both halves to pass.
 
 * 6 — a warning for an alt long (alt as in rules 2 and 3, longs only), saying whether a thesis is recorded: code
   cannot judge whether it is a reason outside the chart, so never a pass, and a missing thesis is no violation
@@ -97,6 +102,7 @@ RISK_PCT = 1.0  # rule 1, % of the deposit
 MAX_ALT_LONGS = 3  # rule 2
 OPEN_RISK_PCT = 3.0  # rule 2, total risk of the open trades, % of the deposit
 ALT_NOTIONAL_DEPOSITS = 2.0  # rule 3, second half: total notional of the open alt positions, in deposits
+LIQ_STOP_RATIO = 2.0  # rule 3, first half: entry-to-liquidation distance >= this x the entry-to-stop distance
 DAY_LOSS_PCT = 2.0  # rule 4, % of the deposit
 DAY_LOSING_STREAK = 2  # rule 4
 BIG_LOSS_PCT = DAY_LOSS_PCT  # rule 4, 48 h pause: a UTC day's realized P&L <= -this % of the deposit (assumed threshold)
@@ -920,7 +926,50 @@ def compliance_summary(
     }
 
 
-# ---------------------------------------------------------------- before a trade: rules 6 and 7 (pre-trade replies only)
+# ---------------------------------------------------------------- before a trade: rules 3 (liquidation), 6 and 7 (pre-trade replies only)
+
+
+def liquidation_check(
+    side: object, entry: object, stop: object, liq: object, *, option: bool = False, ratio: float = LIQ_STOP_RATIO
+) -> dict[str, Any]:
+    """Rule 3, its liquidation half, on a planned linear trade: the liquidation price ``liq`` (USD, as the venue shows
+    it for the position; the owner types it, nothing is stored) at least ``ratio`` x as far from the entry as the
+    stop: |entry - liq| >= ratio x |entry - stop|, exactly ratio x passes (float noise of the typed decimals is
+    tolerated, as rule 5's R:R). {status, multiple: |entry - liq| / |entry - stop| (None unless judged), liq, why:
+    None | 'option' | 'no_liq' | 'no_stop' | 'bad_input'}. ``na`` for an option (no liquidation of a bought one);
+    ``unknown`` without a liquidation price (never ``ok``), without a stop, or with a side, entry, stop or liq that is
+    missing, not a positive finite number or on the wrong side of the entry (a long's stop and liquidation below it, a
+    short's above: analytics.trade_command / check_command refuse those before this). One half: a pass is no pass
+    on rule 3 (rule3_pretrade_status)."""
+    out: dict[str, Any] = {"status": UNKNOWN, "multiple": None, "liq": None, "why": None}
+    if option:
+        return {**out, "status": NA, "why": "option"}
+    sign = 1.0 if side == "long" else -1.0 if side == "short" else None
+    e, s, lq = (v if v is not None and v > 0 else None for v in (_num(entry), _num(stop), _num(liq)))
+    out["liq"] = lq
+    if liq is None:
+        return {**out, "why": "no_liq"}
+    if sign is None or e is None or lq is None or sign * (e - lq) <= 0:
+        return {**out, "why": "bad_input"}
+    if stop is None:
+        return {**out, "why": "no_stop"}
+    if s is None or sign * (e - s) <= 0:
+        return {**out, "why": "bad_input"}
+    m = abs(e - lq) / abs(e - s)
+    return {**out, "status": OK if m >= ratio - _EPS else VIOLATED, "multiple": m}
+
+
+def rule3_pretrade_status(notional: str, liquidation: str) -> str:
+    """Rule 3 before a trade from its two halves (statuses): the alt-notional one (trade_checks' rules[3], ``na`` for
+    BTC, ETH and options) and liquidation_check's. Violated when either is; ``ok`` only when both pass or do not
+    apply and at least one passes (so a liquidation pass never makes it ``ok`` while the notional half is violated or
+    unknown, nor without a liquidation price); ``na`` when neither applies; else ``unknown``."""
+    pair = (notional, liquidation)
+    if VIOLATED in pair:
+        return VIOLATED
+    if pair == (NA, NA):
+        return NA
+    return OK if all(s in (OK, NA) for s in pair) else UNKNOWN
 
 
 def alt_long_reason(trade: Mapping[str, Any]) -> dict[str, Any]:

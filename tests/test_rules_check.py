@@ -1030,3 +1030,65 @@ def test_rules_6_and_7_in_the_weekly_report_apart_from_the_violation_counts():
     assert plain["r6_no_thesis"] == 12 and {k: v for k, v in plain.items() if k != "r6_no_thesis"} == {
         k: v for k, v in w.items() if k != "r6_no_thesis"
     }
+
+
+# ---------------------------------------------------------------- rule 3, the liquidation half (before a trade only)
+
+
+@pytest.mark.parametrize(
+    ("side", "entry", "stop", "liq", "status", "multiple"),
+    [
+        ("long", 180.0, 170.0, 150.0, rc.OK, 3.0),
+        ("long", 180.0, 170.0, 160.0, rc.OK, 2.0),  # exactly 2x passes
+        ("long", 180.0, 170.0, 160.01, rc.VIOLATED, 1.999),
+        ("long", 180.0, 170.0, 165.0, rc.VIOLATED, 1.5),  # liquidated before the stop is even reached
+        ("short", 84000.0, 85000.0, 86000.0, rc.OK, 2.0),
+        ("short", 84000.0, 85000.0, 85500.0, rc.VIOLATED, 1.5),
+        # typed decimals: (1.1 - 0.9) / (1.1 - 1.0) is 1.999999999999999 in floats, still the 2x boundary
+        ("long", 1.1, 1.0, 0.9, rc.OK, 2.0),
+        ("short", 0.1, 0.2, 0.3, rc.OK, 2.0),
+    ],
+)
+def test_liquidation_half_of_rule_3(side, entry, stop, liq, status, multiple):
+    r = rc.liquidation_check(side, entry, stop, liq)
+    assert r["status"] == status and r["multiple"] == pytest.approx(multiple, rel=1e-9) and r["liq"] == liq and r["why"] is None
+
+
+def test_liquidation_half_is_never_ok_without_the_data():
+    assert rc.liquidation_check("long", 180.0, 170.0, None) == {"status": rc.UNKNOWN, "multiple": None, "liq": None, "why": "no_liq"}
+    assert rc.liquidation_check("long", 180.0, None, 150.0)["why"] == "no_stop"
+    assert rc.liquidation_check("long", 180.0, 170.0, 150.0, option=True)["status"] == rc.NA
+    for args in (
+        ("long", 180.0, 170.0, 190.0),  # a long is liquidated below the entry
+        ("short", 180.0, 190.0, 170.0),
+        ("long", 180.0, 170.0, 180.0),  # at the entry
+        ("long", 180.0, 190.0, 150.0),  # the stop on the wrong side
+        ("long", 180.0, 170.0, float("nan")),
+        ("long", 180.0, 170.0, float("inf")),
+        ("long", 180.0, 170.0, -150.0),
+        ("long", 180.0, 170.0, 0.0),
+        ("long", None, 170.0, 150.0),
+        (None, 180.0, 170.0, 150.0),
+        ("long", 180.0, 170.0, "150"),
+        ("long", 180.0, 170.0, True),
+    ):
+        r = rc.liquidation_check(*args)
+        assert r["status"] == rc.UNKNOWN and r["multiple"] is None and r["why"] == "bad_input", args
+
+
+@pytest.mark.parametrize(
+    ("notional", "liq", "status"),
+    [
+        (rc.OK, rc.OK, rc.OK),
+        (rc.NA, rc.OK, rc.OK),  # BTC / ETH: the notional half does not apply
+        (rc.UNKNOWN, rc.OK, rc.UNKNOWN),  # a liquidation pass alone is no pass on rule 3
+        (rc.VIOLATED, rc.OK, rc.VIOLATED),
+        (rc.OK, rc.UNKNOWN, rc.UNKNOWN),  # no liq given: never ok
+        (rc.NA, rc.UNKNOWN, rc.UNKNOWN),
+        (rc.OK, rc.VIOLATED, rc.VIOLATED),
+        (rc.UNKNOWN, rc.VIOLATED, rc.VIOLATED),
+        (rc.NA, rc.NA, rc.NA),  # an option
+    ],
+)
+def test_rule3_pretrade_status_joins_the_halves(notional, liq, status):
+    assert rc.rule3_pretrade_status(notional, liq) == status

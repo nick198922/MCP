@@ -2,6 +2,7 @@
 
     uv run python scripts/rules_pretrade_tg.py --text "/check BTC call premium 80 expiry 36h target 95000 thesis ..."
     uv run python scripts/rules_pretrade_tg.py --text "/check SOL long 180 stop 170 target 200 risk 90"
+    uv run python scripts/rules_pretrade_tg.py --text "/check SOL long 180 stop 170 target 200 risk 90 liq 150"
     uv run python scripts/rules_pretrade_tg.py --text "..." --db PATH      # another SQLite file
     uv run python scripts/rules_pretrade_tg.py --text "..." --snapshot PATH  # another assistant snapshot JSON
 
@@ -16,11 +17,14 @@ gets the same statuses here (an option sale, which /trade records, is refused). 
 'violated' when the planned notional alone is over its cap). 'unknown' is
 never 'ok'. The verdict, the trade, rules 1, 2, 4, 5, 8 and one disclaimer line, plus for an alt
 rule 3's alt-notional half (open alt notional with the planned one, size x entry, <= 2 deposits; the size of a
-risk-and-stop line is risk / |entry - stop|, as check_command derives it). The liquidation half of rule 3 is not
-checked; rule 3 enters the verdict only when violated. For an alt long rule 6 is a warning line (a reason outside the
-chart: whether a thesis is recorded; never a pass, never in the verdict). For a linear trade with an open real trade on
-the same asset and side, the averaging half of rule 7 (rules_check.averaging_check: a worse entry averages a losing
-position); stop moves are not checked, so it enters the verdict only when violated, as rule 3.
+risk-and-stop line is risk / |entry - stop|, as check_command derives it). Rule 3's liquidation half only when the
+line gives ``liq`` (a linear trade; rules_check.liquidation_check: |entry - liq| >= 2 x |entry - stop|), then in
+the rule 3 line for any linear symbol; liq is not stored. Rule 3 enters the verdict when either half is violated,
+or as a pass when both pass (rules_check.rule3_pretrade_status); never as unknown. For an alt long rule 6 is a
+warning line (a reason outside the chart: whether a thesis is recorded; never a pass, never in the verdict). For a
+linear trade with an open real trade on the same asset and side, the averaging half of rule 7
+(rules_check.averaging_check: a worse entry averages a losing position); stop moves are not checked, so it enters the
+verdict only when violated.
 
 Rule 8 (b) and (c) in the 1-3 day zone come from the assistant snapshot (``--snapshot``, the dashboard's file, read
 with dashboard.load_snapshot): a dated option symbol whose expiry is the snapshot's ``chain_near`` and whose strike
@@ -48,6 +52,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dashboard as db  # noqa: E402
 import rules_weekly_tg as rw  # noqa: E402
 from journal_trade_tg import (  # noqa: E402
+    LIQ_NOT_LINEAR_UA,
+    LIQ_WRONG_SIDE_UA,
     SIDE_UA,
     STATUS_UA,
     _h,
@@ -58,6 +64,7 @@ from journal_trade_tg import (  # noqa: E402
     rule4_why,
     rule6_line,
     rule7_line,
+    show_rule3,
     usd,
 )
 
@@ -65,14 +72,18 @@ from tradedesk.analytics import rules_check as rc  # noqa: E402
 from tradedesk.analytics.check_command import CHECK_ID, MAX_THESIS, as_journal_row, parse_check_command  # noqa: E402
 
 RULES = (1, 2, 3, 4, 5, 7, 8)  # rule 6 is a warning only, never in the verdict
-# half checked: in the verdict only when violated, never as a pass (3: its alt-notional half, 7: its averaging half)
-HALF_RULES = (3, 7)
+# half checked: in the verdict only when violated, never as a pass (7: its averaging half)
+HALF_RULES = (7,)
+# rule 3 (rules_check.rule3_pretrade_status of its two halves): in the verdict when violated, or as a pass when both
+# halves pass (a liquidation price given); its 'unknown' (most often: no liq given) stays out, as before liq existed
+QUIET_UNKNOWN = (3,)
 RIGHT_UA = {"call": "кол", "put": "пут"}
 NO_JOURNAL = "журнал не прочитано"
 USAGE = (
     "Формат: <code>/check BTC call premium 80 expiry 36h target 95000 thesis чому</code> (купівля опціону; "
     "або символ опціону з датою, напр. BTC-31OCT26-90000-C, тоді без expiry) чи "
-    "<code>/check SOL long 180 stop 170 target 200 risk 90</code> (risk — $ до стопу; або size). "
+    "<code>/check SOL long 180 stop 170 target 200 risk 90 liq 150</code> (risk — $ до стопу; або size; "
+    "liq — ціна ліквідації з біржі, необов'язково, для правила 3). "
     "premium — $ загалом. thesis — останнім: забирає весь кінець повідомлення. "
     "Рядок /trade теж підходить, крім продажу опціону. Нічого не записується."
 )
@@ -86,11 +97,13 @@ ERRORS_UA = {
     "missing_entry": "немає ціни входу",
     "bad_number": "число має бути додатним, на кшталт 84000, 0.1, 0,1 або 84k (не 84,000)",
     "missing_value": "після слова немає значення",
-    "unknown_word": "незнайоме слово: дозволено premium, risk, size, stop, target, expiry, thesis",
+    "unknown_word": "незнайоме слово: дозволено premium, risk, size, stop, target, liq, expiry, thesis",
     "duplicate": "поле вказано двічі",
     "missing_size": "немає size: вхід опціону — $ за 1 монету, або вкажіть premium загалом",
     "stop_wrong_side": "стоп з іншого боку від входу (у лонга — нижче, у шорта — вище)",
     "target_wrong_side": "ціль з іншого боку від входу (у лонга — вище, у шорта — нижче)",
+    "liq_wrong_side": LIQ_WRONG_SIDE_UA,
+    "liq_not_linear": LIQ_NOT_LINEAR_UA,
     "thesis_too_long": f"теза довша за {MAX_THESIS} знаків",
     "option_entry_in_coin": "схоже на премію в BTC/ETH: вкажіть $ за 1 монету, напр. 1200 або $0.4",
     "option_premium_in_coin": "схоже на премію в BTC/ETH: premium — $ загалом, напр. 80 або $0.5",
@@ -363,9 +376,11 @@ def evaluate(
 ) -> dict[str, Any]:
     """Rule statuses of the planned trade: {statuses: {n: status}, check: its trade_checks row, risk: open_risk or
     None, stops: day_stops or None, conditions: rule8_conditions or None, reason: rule 6 (alt_long_reason), averaging:
-    rule 7's averaging half (averaging_check; its status is statuses[7])}. ``journal`` = all journal rows (None = not
-    read: rules 2, 4 and 7 'unknown', rule 3 too unless the row alone is over the cap); ``market`` = market_inputs
-    (None = no snapshot: rule 8 (b), (c) 'unknown').
+    rule 7's averaging half (averaging_check; its status is statuses[7]), notional: rule 3's alt-notional half
+    (rule3_status), liq: rule 3's liquidation half (liquidation_check; None when no liq was given)}. statuses[3] is
+    rule3_pretrade_status of the two halves (no liq given = the liquidation half 'unknown', so never 'ok').
+    ``journal`` = all journal rows (None = not read: rules 2, 4 and 7 'unknown', rule 3's notional half too unless
+    the row alone is over the cap); ``market`` = market_inputs (None = no snapshot: rule 8 (b), (c) 'unknown').
     Pure: analytics.rules_check on the hypothetical row among the real trades, as journal_trade_tg.build_reply; in the
     1-3 day zone with snapshot inputs rule 8 is pre_trade_option's on the bought leg."""
     row = as_journal_row(check, now)
@@ -375,7 +390,9 @@ def evaluate(
     risk = None if others is None else rc.open_risk(rows, now_ts=now)
     stops = None if others is None else rc.day_stops(rows)
     st = dict(c["rules"])
-    st[3] = rule3_status(c, others is not None)
+    notional = rule3_status(c, others is not None)
+    liq_all = rc.liquidation_check(check["side"], check["entry"], check["stop"], check.get("liq"), option=check["kind"] == "option")
+    st[3] = rc.rule3_pretrade_status(notional, liq_all["status"])
     if others is None:
         st[2] = st[4] = rc.UNKNOWN
     else:
@@ -396,16 +413,21 @@ def evaluate(
         "conditions": cond,
         "reason": rc.alt_long_reason(row),
         "averaging": avg,
+        "notional": notional,
+        "liq": liq_all if check.get("liq") is not None else None,
     }
 
 
 def verdict_text(st: dict[int, str]) -> str:
     """'✗ порушено: 8 · ? невідомо: 2, 4' or '✓ виконано: 1, 2, 4, 8': violated first, unknown never counted as ok.
-    Rules 3 and 7 (HALF_RULES) show only when violated: half checked, a pass or unknown is not a verdict on the rule.
+    Rule 7 (HALF_RULES) shows only when violated: half checked, a pass or unknown is not a verdict on the rule. Rule 3
+    (QUIET_UNKNOWN) shows when violated or passed (both halves passed: rule3_pretrade_status), never as unknown.
     Rule 6 is never in it (a warning: code cannot judge the reason)."""
-    groups = {
-        s: [str(n) for n in RULES if st.get(n) == s and (n not in HALF_RULES or s == rc.VIOLATED)] for s in (rc.VIOLATED, rc.UNKNOWN, rc.OK)
-    }
+
+    def shown(n: int, s: str) -> bool:
+        return (n not in HALF_RULES or s == rc.VIOLATED) and (n not in QUIET_UNKNOWN or s != rc.UNKNOWN)
+
+    groups = {s: [str(n) for n in RULES if st.get(n) == s and shown(n, s)] for s in (rc.VIOLATED, rc.UNKNOWN, rc.OK)}
     if not groups[rc.VIOLATED] and not groups[rc.UNKNOWN]:
         return VERDICT_UA[rc.OK] + ": " + (", ".join(groups[rc.OK]) or "—")
     return " · ".join(f"{VERDICT_UA[s]}: {', '.join(groups[s])}" for s in (rc.VIOLATED, rc.UNKNOWN) if groups[s])
@@ -413,11 +435,12 @@ def verdict_text(st: dict[int, str]) -> str:
 
 def build_reply(check: dict[str, Any], now: float, journal: list[dict[str, Any]] | None, market: dict[str, Any] | None = None) -> str:
     """Telegram HTML, at most 12 lines: verdict, the trade, rules 1, 2, the expired options still open in the journal
-    (only when there are any), 3 (its alt-notional half; only for an alt), 4, 5, 6 (a warning; only for an alt long),
+    (only when there are any), 3 (its alt-notional half for an alt, its liquidation half when liq is given; else no
+    line), 4, 5, 6 (a warning; only for an alt long),
     7 (its averaging half; only for a linear trade with the same asset and side open, or an unread journal), 8, one
     disclaimer. Pure (time passed in)."""
     ev = evaluate(check, now, journal, market)
-    st, c = ev["statuses"], ev["check"]
+    st, c, notional = ev["statuses"], ev["check"], ev["notional"]
     verdict = verdict_text(st)
     exp = expired_line(ev["risk"])
     r67 = [x for x in (rule6_line(ev["reason"]), rule7_line(ev["averaging"], check["side"], check["entry"])) if x is not None]
@@ -427,12 +450,12 @@ def build_reply(check: dict[str, Any], now: float, journal: list[dict[str, Any]]
         _rule1(check, st[1]),
         _rule2(c, ev["risk"], st[2]),
         *([exp] if exp is not None else []),
-        *([rule3_line(c, check["symbol"], st[3], journal is not None)] if st[3] != rc.NA else []),
+        *([rule3_line(c, check["symbol"], notional, journal is not None, ev["liq"])] if show_rule3(notional, ev["liq"]) else []),
         _rule4(ev["stops"], st[4], now, c["pause"]),
         _rule5(check, st[5]),
         *r67,
         _rule8(check, c, st[8], ev["conditions"], market),
-        f"<i>{_h(DISCLAIMER.format(rules='2, 3 і 4' if st[3] != rc.NA else '2 і 4'))}</i>",
+        f"<i>{_h(DISCLAIMER.format(rules='2, 3 і 4' if notional != rc.NA else '2 і 4'))}</i>",
     ]
     return "\n".join(lines)
 

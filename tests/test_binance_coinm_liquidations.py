@@ -464,3 +464,51 @@ async def test_binance_job_does_not_wait_for_exchange_info(state, tmp_path, monk
     finally:
         DapiEx.gate = None
         await rt.aclose()
+
+
+@pytest.mark.parametrize("how", ["stream_fails", "job_cancelled"])
+async def test_binance_job_cancels_the_pending_exchange_info_read(state, tmp_path, monkeypatch, caplog, how):
+    # The stream ends abnormally while dapi exchangeInfo is still unanswered: the job's finally must cancel that read
+    # (without refresh.cancel() the task stays pending forever) and still log the window's COIN-M drops.
+    DapiEx.down, DapiEx.calls, DapiEx.extra, DapiEx.gate = False, 0, [], asyncio.Event()
+    reading, streaming = asyncio.Event(), asyncio.Event()
+
+    class ReadingEx(DapiEx):
+        async def dapiPublicGetExchangeInfo(self, params):  # noqa: N802 - ccxt implicit endpoint name
+            reading.set()
+            return await super().dapiPublicGetExchangeInfo(params)
+
+    async def fake(url, subscribe, parser, *, max_seconds, **_):
+        await reading.wait()  # the read is in flight, held by the gate
+        assert parser(_new_event()) is None  # NEWUSD_PERP, no size known yet: dropped and tallied
+        yield parser(copy.deepcopy(CAPTURE["linear"][0]))
+        streaming.set()
+        if how == "stream_fails":
+            raise RuntimeError("ws closed")
+        await asyncio.Event().wait()  # until the job is cancelled
+
+    def refresh_tasks() -> list[asyncio.Task]:
+        return [t for t in asyncio.all_tasks() if getattr(t.get_coro(), "__name__", "") == "_refresh_coinm_sizes"]
+
+    monkeypatch.setattr(liq, "_ws_consume", fake)
+    caplog.set_level(logging.WARNING, logger="tradedesk.collector")
+    rt = await _rt(state, tmp_path, ReadingEx)
+    try:
+        job = asyncio.create_task(sched_mod._collect_liquidations_binance(rt))
+        await asyncio.wait_for(streaming.wait(), 5)
+        (refresh,) = refresh_tasks()
+        assert not refresh.done()
+        if how == "job_cancelled":
+            job.cancel()
+        with pytest.raises(RuntimeError if how == "stream_fails" else asyncio.CancelledError):
+            await asyncio.wait_for(job, 5)
+        await asyncio.wait([refresh], timeout=1)  # cancel() takes effect on the next loop turn
+        assert refresh.cancelled() and refresh_tasks() == []
+        msgs = [r.getMessage() for r in caplog.records]
+        assert "Binance COIN-M liquidations dropped this window: 1: NEWUSD_PERP (unknown contract size) x1" in msgs
+        (row,) = await rt.store.liquidations_in_window(since_ts=0, until_ts=2_000_000_000)  # the buffer was flushed
+        assert row["symbol"] == CAPTURE["linear"][0]["o"]["s"]
+    finally:
+        DapiEx.gate.set()  # releases a leaked read if the job did not cancel it
+        DapiEx.gate = None
+        await rt.aclose()

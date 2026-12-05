@@ -124,6 +124,22 @@ def test_open_beyond_the_stop_after_a_hole_in_the_data():
     assert r.status == "stopped_before" and r.fill_t == T0 + 5 * H and r.fill == 100 and r.exit == 95
 
 
+def test_breakout_call_given_as_entry_is_booked_stopped_before_although_never_triggered():
+    # standing-improvements item 564: no stop-entry orders; "long on a break of 100, stop 95" with the market at 90
+    # is replayed as a limit at 100, its first bar opens below the stop -> -1 R although the price never reached 100
+    b = bars((90, 91, 89, 90.5), (90.5, 92, 89.5, 91), (91, 93, 90, 92))
+    r = replay(b, side="long", start_ms=T0, entry=100, stop=95, target=110, cost_frac=0.0)
+    assert max(x.high for x in b) < 100  # the author's trigger never fired
+    assert r.status == "stopped_before" and r.fill == 100 and r.fill_t == T0 and r.exit == 95
+    assert r.r_gross == pytest.approx(-1.0)
+    # short mirrored: "short on a break of 100, stop 105" with the market at 110
+    b = bars((110, 111, 109, 110.5), (110.5, 111, 108, 109), (109, 110, 108, 108.5))
+    s = replay(b, side="short", start_ms=T0, entry=100, stop=105, target=90, cost_frac=0.0)
+    assert min(x.low for x in b) > 100
+    assert s.status == "stopped_before" and s.fill == 100 and s.fill_t == T0 and s.exit == 105
+    assert s.r_gross == pytest.approx(-1.0)
+
+
 def test_market_entry_beyond_the_stop_still_drops_the_stop():
     b = bars((90, 91, 89, 90.5), (90.5, 92, 90, 91), (91, 91, 91, 91))
     r = replay(b, side="long", start_ms=T0, entry=None, stop=95, target=None, hold_ms=2 * H, cost_frac=0.0)

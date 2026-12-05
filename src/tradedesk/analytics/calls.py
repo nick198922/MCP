@@ -6,7 +6,10 @@ Rules, chosen to be conservative where daily bars hide the order of events:
 * evaluation starts on the day after the call (the call's own day holds prices from before it was made) and lasts
   ``horizon_days``; only complete daily bars are passed in;
 * long: the zone is touched on the first bar whose low reaches ``zone_high``; entry = min(open, zone_high), so a gap
-  through the zone fills at the open. Short mirrors it (high reaches ``zone_low``; entry = max(open, zone_low));
+  through the zone fills at the open. Short mirrors it (high reaches ``zone_low``; entry = max(open, zone_low)).
+  May not be conservative when that open is the first bar's: if the price crossed the edge after the call, on the
+  call's own day, a limit resting at the edge would have filled at the edge. Kept because the hour of the call is unknown (it may have
+  been made with the price already in the zone);
 * the stop counts from the touch bar itself, the target only from the next bar; a bar that reaches both is a stop;
 * a touch bar that opens at or beyond the stop (long: open <= stop; short: open >= stop) is never entered at its open:
   the price passed the zone and the stop before the bar (on a 24/7 perp only the first bar of the window can do this,
@@ -14,7 +17,9 @@ Rules, chosen to be conservative where daily bars hide the order of events:
   limit filled at the zone's near edge (long ``zone_high``, short ``zone_low``) and stopped at the stop, a loss of 1R:
   status ``stopped_before``, ``entry`` = that edge, ``closed_on`` = ``touched_on`` = the touch bar's day, ``result``
   from the edge to the stop; ``max_gain`` / ``max_drawdown`` follow the rules below from that entry. Worst case on
-  purpose: if the price was already beyond the stop when the call was made, nobody would have entered;
+  purpose: if the price was already beyond the stop when the call was made, nobody would have entered. Same rule for a
+  one-price zone; without a stop there is nothing to pass and the open rule above applies; a stop at or inside the zone
+  is refused by ``parse_calls``. The same rule holds in ``analytics/trade_replay.py`` (1h bars);
 * ``max_gain`` uses bars after the touch bar, ``max_drawdown`` includes it;
 * ``hold_return`` is the baseline of acting at once: from the first bar's open to the last close, same side.
 

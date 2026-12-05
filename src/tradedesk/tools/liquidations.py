@@ -7,6 +7,7 @@ from typing import Annotated, Any
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
+from ..analytics.liquidation_feed import JOURNAL_EXCHANGE, empty_window_note, journal_exchanges
 from ..analytics.liquidation_rows import (
     BINANCE_VENUE,
     binance_coinm_note,
@@ -38,7 +39,17 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "rows (they cannot be corrected). The Binance stream also carries COIN-M inverse contracts (symbols "
             "*USD_PERP / *USD_YYMMDD, stored under venue 'binanceusdm'): their size is in contracts of 100 USD (BTC) or "
             "10 USD (others), converted to coins and USD; COIN-M rows stored before the 2026-12-05 fix (USD = contracts "
-            "x price) are corrected at read time with a warning. Bybit covers only the configured symbols (default "
+            "x price) are corrected at read time with a warning. "
+            "An empty window is ok=true with count 0 plus last_stored_ts (newest stored row of the venue filter, any "
+            "symbol) and last_link_hour_ts (start of the newest UTC hour the collector's connection journal shows the "
+            "stream connected; null without one); a warning says when the feed looks stale (no row for over 6 h, the "
+            "longest venue-wide gap seen being 2.8 h on Bybit as measured 2026-12-05, or no open link for 2 h, which "
+            "also flags the uncovered part of a window that holds an older row of the venue); rows alone cannot tell a "
+            "quiet market from a stopped collector. No warning does not prove the collector is alive: a stop shows only "
+            "2-3 h later (hourly journal), and without a venue filter one live exchange hides a dead one, so check per "
+            "venue. Nothing stored at all for the venue filter is ok=false (nothing collected; an unknown venue id is "
+            "named as such). "
+            "Bybit covers only the configured symbols (default "
             "BTC/ETH/SOL USDT perps); OKX says its channel is not the total of its liquidations. Prices: Binance "
             "average fill, Bybit bankruptcy price, OKX liquidation mark price. "
             "Units: notionals in USD (each liquidation at its own price); imbalance a fraction from -1 to 1; ts in "
@@ -50,7 +61,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
     )
     async def liquidations_summary(
         window_minutes: Annotated[int, Field(ge=1, le=1440, description="Trailing window in minutes.")] = 60,
-        venue: Annotated[str | None, Field(description="Optional venue filter (e.g. 'binanceusdm').")] = None,
+        venue: Annotated[str | None, Field(description="Optional venue filter: 'binanceusdm', 'bybit' or 'okx'.")] = None,
         symbol: Annotated[str | None, Field(description="Optional symbol filter, exact match (e.g. 'BTCUSDT').")] = None,
         top_n: Annotated[
             int,
@@ -99,21 +110,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
                 )
                 return b.build(None, ok=False)
         if not rows:
-            return b.build(
-                {
-                    "window_minutes": window_minutes,
-                    "venue": venue,
-                    "symbol": symbol,
-                    "count": 0,
-                    "total_notional_usd": 0.0,
-                    "buy_notional_usd": 0.0,
-                    "sell_notional_usd": 0.0,
-                    "imbalance": None,
-                    "per_symbol": [],
-                    "top": [],
-                },
-                ok=True,
-            )
+            return await _empty_window(b, rt, now_ts=now_ts, window_minutes=window_minutes, venue=venue, symbol=symbol)
 
         total = sum(row["notional_usd"] for row in rows)
         buys = sum(row["notional_usd"] for row in rows if row["side"] == "buy")
@@ -176,3 +173,59 @@ def register(server: MCPServer, rt: Runtime) -> None:
             b.miss("liquidations", "store", "data_unavailable", "stored notionals are too large to sum (overflow to inf / NaN)")
             return b.build(None, ok=False)
         return b.build(data)
+
+
+async def _empty_window(
+    b: Builder, rt: Runtime, *, now_ts: int, window_minutes: int, venue: str | None, symbol: str | None
+) -> dict[str, Any]:
+    """A window without rows: ok=false when nothing at all is stored for the venue filter (any symbol), else ok=true with
+    count 0, the newest stored row's ts, the journal's newest connected hour and, when the feed looks stale, a warning
+    (analytics.liquidation_feed). A failing extra read goes to `missing` with a warning, never raised (invariant 1)."""
+    assert rt.store is not None
+    data: dict[str, Any] = {
+        "window_minutes": window_minutes,
+        "venue": venue,
+        "symbol": symbol,
+        "count": 0,
+        "total_notional_usd": 0.0,
+        "buy_notional_usd": 0.0,
+        "sell_notional_usd": 0.0,
+        "imbalance": None,
+        "per_symbol": [],
+        "top": [],
+        "last_stored_ts": None,
+        "last_link_hour_ts": None,
+    }
+    scope = f"venue '{venue}'" if venue else "any venue"
+    try:
+        last = store_num(await rt.store.liquidations_last_ts(until_ts=now_ts, venue=venue))
+    except STORE_ERRORS as e:
+        b.miss("last_stored_ts", "tradedesk", "backend_error", f"{type(e).__name__}: {e}")
+        b.warn(
+            "The window is empty and the newest stored liquidation could not be read: a quiet market and a stopped "
+            "collector cannot be told apart here"
+        )
+        return b.build(data, ok=True)
+    if last is None:
+        if venue and venue not in JOURNAL_EXCHANGE:
+            # e.g. 'binance' (the collector job's name) or 'Bybit': the filter is exact, so nothing matches.
+            detail = f"unknown venue '{venue}': nothing stored under it; stored venues are {', '.join(JOURNAL_EXCHANGE)}"
+        else:
+            detail = f"no liquidation row stored for {scope} (any symbol): nothing collected; collector off or never ran"
+        b.miss("liquidations", "store", "data_unavailable", detail)
+        return b.build(None, ok=False)
+    data["last_stored_ts"] = int(last)
+    link: int | None = None
+    try:
+        hour = store_num(await rt.store.liquidation_stream_last_hour(until_ts=now_ts, exchanges=journal_exchanges(venue)))
+        link = int(hour) if hour is not None else None
+    except STORE_ERRORS as e:
+        b.miss("last_link_hour_ts", "tradedesk", "backend_error", f"{type(e).__name__}: {e}")
+        b.warn(
+            "The collector's connection journal (liquidation_stream_hour) could not be read: any staleness note rests on stored rows alone"
+        )
+    data["last_link_hour_ts"] = link
+    note = empty_window_note(now_ts=now_ts, window_s=window_minutes * 60, last_row_ts=int(last), link_hour_ts=link, scope=scope)
+    if note:
+        b.warn(note)
+    return b.build(data, ok=True)

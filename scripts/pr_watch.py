@@ -12,6 +12,7 @@ The owner wants every merge automatic (2026-10-22), so before telling anything t
 - gives the branch's item of the standing card the next free number when it took the same number as an item main
   got meanwhile (two parallel steps both wrote «326.»; tests/test_idea_cards.py then keeps the PR red for good): on
   every merge of main above, and for a ready red PR whose card has such a repeat (PR #1015, 11–12.11, idled the agents).
+- merges main into a ready PR on whose head CI never ran for STALE_HOURS, so that it starts (PR #1735, 02–04.12), and
 - hands an agent/* branch whose CI failed again after the re-run back to the agents (hand_back: parked due now, the
   failure in the launcher's refusal note), at most HANDBACK_MAX times per PR (PR #1077, 13.11: red on Python 3.11
   only, it held its card and idled the agents).
@@ -262,6 +263,7 @@ def merge_main(ref: str) -> tuple[str, list[str]]:
     return "fixed", conflicted
 
 
+KICK_MAX = 2  # merges of main into one PR to start a CI that never ran (across its commits)
 HANDBACK_MAX = 2  # hand-backs of one PR to the agents (across its commits): a fix that fails twice goes to the owner
 GiveBack = Callable[[dict, str, datetime], bool]  # (pr, failed check names, now) -> handed back
 
@@ -343,9 +345,12 @@ def watch(
             continue
         status, runs = call("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", None)
         check_runs = runs.get("check_runs", []) if status == 200 and isinstance(runs, dict) else []
+        no_ci = status == 200 and not check_runs  # read now: ``status`` is reused below
         told = state.get(str(pr["number"]), {})
         handbacks = int(told.get("handbacks", 0))  # counted across the PR's commits
-        told = told if told.get("sha") == sha else {"sha": sha, "kinds": [], **({"handbacks": handbacks} if handbacks else {})}
+        kicks = int(told.get("kicks", 0))
+        counted = {k: v for k, v in (("handbacks", handbacks), ("kicks", kicks)) if v}
+        told = told if told.get("sha") == sha else {"sha": sha, "kinds": [], **counted}
         ready = READY_MARK in (pr.get("body") or "")
         if ready:
             status, detail = call("GET", f"/repos/{repo}/pulls/{pr['number']}", None)
@@ -403,6 +408,15 @@ def watch(
             told["rerun_at"] = now.isoformat()
             new_state[str(pr["number"])] = told
             continue
+        idle = (now - parse_time(pr["updated_at"])).total_seconds() / 3600
+        if ready and fix is not None and no_ci and idle >= STALE_HOURS and kicks < KICK_MAX:
+            # CI never ran on this head: a fresh main gives the branch a new commit, which starts it (no-op when up to date).
+            try:
+                verdict, paths = fix(ref)
+            except (subprocess.CalledProcessError, OSError) as e:
+                verdict, paths = "error", [str(e)[:200]]
+            told["kicks"] = kicks + 1
+            print(f"PR #{pr['number']}: no CI run, main merged in: {verdict} {', '.join(paths)}")
         for kind, detail in findings(pr, check_runs, now):
             why = why_stale(ready, check_runs, merge_note) if kind == "stale" else ""
             if why:

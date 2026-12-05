@@ -75,6 +75,40 @@ def test_gap_through_zone_and_stop_gap():
     assert r.status == "stopped" and abs(r.result - (70 / 79 - 1)) < 1e-12  # gapped through the stop: filled at the open
 
 
+def test_long_opening_beyond_the_stop_is_a_loss_at_the_stop():
+    # the price fell through the zone and the stop before the window (QG-BTC51K-1204): no entry at the open below the
+    # stop; the trade counts as filled at the zone's top and stopped at the stop (-1R), never as a profit
+    c = call(target=90.0, stop=75.0)
+    r = evaluate_call(c, bars((70, 72, 69, 71), (71, 80, 70, 79)), D0 + timedelta(days=3))
+    assert r.result < 0 and abs(r.result - (75 / 82 - 1)) < 1e-12  # the old code booked +7.1 % (70 -> 75)
+    assert r.status == "stopped_before" and r.entry == 82.0
+    assert r.touched_on == r.closed_on == D0 + timedelta(days=1)
+    assert abs(r.max_drawdown - (69 / 82 - 1)) < 1e-12 and abs(r.max_gain - (80 / 82 - 1)) < 1e-12
+    # the same after a hole in the data: the touch bar is not the first bar of the window
+    r = evaluate_call(c, [Bar(D0 + timedelta(days=1), 90, 91, 89, 90), Bar(D0 + timedelta(days=3), 70, 72, 69, 71)], D0 + timedelta(days=4))
+    assert r.status == "stopped_before" and r.touched_on == D0 + timedelta(days=3) and abs(r.result - (75 / 82 - 1)) < 1e-12
+
+
+def test_short_opening_beyond_the_stop_is_a_loss_at_the_stop():
+    c = call(side="short", zone_low=85.0, zone_high=86.0, target=80.0, stop=88.0)
+    r = evaluate_call(c, bars((92, 93, 90, 91)), D0 + timedelta(days=2))
+    assert r.result < 0 and abs(r.result - (1 - 88 / 85)) < 1e-12  # the old code booked +4.3 % (92 -> 88)
+    assert r.status == "stopped_before" and r.entry == 85.0 and r.closed_on == D0 + timedelta(days=1)
+
+
+def test_open_exactly_at_the_stop_counts_as_beyond_it():
+    c = call(stop=75.0)
+    r = evaluate_call(c, bars((75, 76, 74, 75)), D0 + timedelta(days=2))
+    assert r.status == "stopped_before" and r.entry == 82.0 and abs(r.result - (75 / 82 - 1)) < 1e-12
+    r = evaluate_call(c, bars((75.5, 76, 74, 75)), D0 + timedelta(days=2))  # just above the stop: the gap rule holds
+    assert r.status == "stopped" and r.entry == 75.5 and abs(r.result - (75 / 75.5 - 1)) < 1e-12
+    s = call(side="short", zone_low=85.0, zone_high=86.0, stop=88.0)
+    r = evaluate_call(s, bars((88, 89, 87, 88)), D0 + timedelta(days=2))
+    assert r.status == "stopped_before" and r.entry == 85.0 and abs(r.result - (1 - 88 / 85)) < 1e-12
+    r = evaluate_call(s, bars((87.5, 89, 87, 88)), D0 + timedelta(days=2))
+    assert r.status == "stopped" and r.entry == 87.5 and abs(r.result - (1 - 88 / 87.5)) < 1e-12
+
+
 def test_both_target_and_stop_on_one_bar_is_a_stop():
     r = evaluate_call(call(target=90.0, stop=75.0), bars((85, 86, 81, 84), (84, 91, 74, 80)), D0 + timedelta(days=3))
     assert r.status == "stopped"
@@ -109,3 +143,14 @@ def test_summary_and_report():
     assert "немає даних" in md and "- Z: bad" in md
     far = evaluate_call(call(id="C"), bars((300, 310, 290, 300)), D0 + timedelta(days=2))
     assert "перевірте тікер" in calls_check.render([(call(id="C"), far, "bybit:X")], [], D0 + timedelta(days=2))
+
+
+def test_summary_counts_a_stop_before_entry_as_a_touched_stop():
+    c1, c2 = call(id="A", stop=75.0), call(id="B", stop=79.0)
+    r1 = evaluate_call(c1, bars((70, 72, 69, 71)), D0 + timedelta(days=2))
+    r2 = evaluate_call(c2, bars((85, 86, 78, 84)), D0 + timedelta(days=2))
+    s = summarize([(c1, r1), (c2, r2)])["S"]
+    assert s["touched"] == 2 and s["stopped"] == 2
+    assert abs(s["mean_result"] - ((75 / 82 - 1) + (79 / 82 - 1)) / 2) < 1e-12
+    md = calls_check.render([(c1, r1, "binanceusdm:BTC/USDT:USDT")], [], D0 + timedelta(days=2))
+    assert "| стоп до входу ✗ |" in md and "| 82 | -8.5 % |" in md

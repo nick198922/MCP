@@ -8,6 +8,13 @@ Rules, chosen to be conservative where daily bars hide the order of events:
 * long: the zone is touched on the first bar whose low reaches ``zone_high``; entry = min(open, zone_high), so a gap
   through the zone fills at the open. Short mirrors it (high reaches ``zone_low``; entry = max(open, zone_low));
 * the stop counts from the touch bar itself, the target only from the next bar; a bar that reaches both is a stop;
+* a touch bar that opens at or beyond the stop (long: open <= stop; short: open >= stop) is never entered at its open:
+  the price passed the zone and the stop before the bar (on a 24/7 perp only the first bar of the window can do this,
+  i.e. on the call's own day, which is not watched; later, only after a hole in the data). The call counts as a resting
+  limit filled at the zone's near edge (long ``zone_high``, short ``zone_low``) and stopped at the stop, a loss of 1R:
+  status ``stopped_before``, ``entry`` = that edge, ``closed_on`` = ``touched_on`` = the touch bar's day, ``result``
+  from the edge to the stop; ``max_gain`` / ``max_drawdown`` follow the rules below from that entry. Worst case on
+  purpose: if the price was already beyond the stop when the call was made, nobody would have entered;
 * ``max_gain`` uses bars after the touch bar, ``max_drawdown`` includes it;
 * ``hold_return`` is the baseline of acting at once: from the first bar's open to the last close, same side.
 
@@ -61,7 +68,7 @@ class Bar:
 
 @dataclass(frozen=True)
 class CallResult:
-    status: str  # waiting | expired | open | ended | target | stopped | no_data
+    status: str  # waiting | expired | open | ended | target | stopped | stopped_before | no_data
     bars: int
     touched_on: date | None = None
     days_to_touch: int | None = None
@@ -172,7 +179,11 @@ def evaluate_call(call: Call, bars: list[Bar], today: date) -> CallResult:
             first_open=window[0].open,
         )
     tb = window[touch]
-    entry = min(tb.open, call.zone_high) if long else max(tb.open, call.zone_low)
+    gapped_stop = call.stop is not None and (tb.open <= call.stop if long else tb.open >= call.stop)
+    if gapped_stop:  # never enter at an open beyond the stop: book the resting limit at the zone's edge, stopped
+        entry = call.zone_high if long else call.zone_low
+    else:
+        entry = min(tb.open, call.zone_high) if long else max(tb.open, call.zone_low)
     after = window[touch + 1 :]
     worst = min(b.low for b in window[touch:]) if long else max(b.high for b in window[touch:])
     best = (max(b.high for b in after) if long else min(b.low for b in after)) if after else None
@@ -188,6 +199,8 @@ def evaluate_call(call: Call, bars: list[Bar], today: date) -> CallResult:
         last_close=window[-1].close,
         first_open=window[0].open,
     )
+    if gapped_stop and call.stop is not None:
+        return _close(base, "stopped_before", tb.day, _ret(call.side, entry, call.stop))
     for i, b in enumerate(window[touch:]):
         stop_hit = call.stop is not None and (b.low <= call.stop if long else b.high >= call.stop)
         if stop_hit:
@@ -231,7 +244,7 @@ def summarize(pairs: list[tuple[Call, CallResult]]) -> dict[str, dict[str, float
             "with_data": sum(1 for r in rs if r.status != "no_data"),
             "touched": len(touched),
             "target": sum(1 for r in rs if r.status == "target"),
-            "stopped": sum(1 for r in rs if r.status == "stopped"),
+            "stopped": sum(1 for r in rs if r.status in ("stopped", "stopped_before")),
             "mean_result": sum(results) / len(results) if results else None,
             "mean_hold": sum(holds) / len(holds) if holds else None,
         }

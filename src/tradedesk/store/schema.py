@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 46
+SCHEMA_VERSION = 47
 
 # Each migration is a list of SQL statements executed in a single transaction.
 # `PRAGMA user_version` is bumped by Store.init() inside the same explicit transaction,
@@ -1164,5 +1164,27 @@ MIGRATIONS: dict[int, list[str]] = {
         # several times and cannot be restored (z / q not kept).
         # Written by the parser itself, so the marker is exact whenever the fixed code was deployed.
         "ALTER TABLE liquidations ADD COLUMN qty_src TEXT",
+    ],
+    47: [
+        # Stop moves the owner records for an open journal trade (/movestop in Telegram, scripts/journal_movestop_tg.py;
+        # rule 7 "do not move the stop away", analytics.rules_check.stop_moves_status). History only: journal.stop
+        # stays the stop at the opening (rules 1 and 5 are judged on it) and is never updated by a move. No foreign key:
+        # the importers may rewrite journal rows. Only the owner's writes; nothing here is an order.
+        # Order of a trade's moves = id (AUTOINCREMENT, strictly increasing), never ts (the clock may step back).
+        # void = 1: cancelled by "/movestop ID undo" (only the trade's last non-void move, only while it is open); the
+        # row is kept but ignored everywhere (the current stop, old_stop of the next move, rule 7).
+        """
+        CREATE TABLE IF NOT EXISTS journal_stop_moves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            journal_id INTEGER NOT NULL,           -- journal.id of the trade
+            ts INTEGER NOT NULL,                   -- unix s of the record (the command's time, not the exchange's)
+            old_stop REAL,                         -- the stop before: the previous non-void move's new_stop, else
+                                                   -- journal.stop (NULL = no stop recorded before this move)
+            new_stop REAL NOT NULL,                -- USD, the same unit as journal.entry
+            note TEXT,
+            void INTEGER NOT NULL DEFAULT 0        -- 1 = cancelled by /movestop ID undo (kept, ignored)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS journal_stop_moves_trade ON journal_stop_moves (journal_id)",
     ],
 }

@@ -1032,6 +1032,119 @@ def test_rules_6_and_7_in_the_weekly_report_apart_from_the_violation_counts():
     }
 
 
+def _mv(old, new, ts=D + H):
+    return {"ts": int(ts), "old_stop": old, "new_stop": new}
+
+
+@pytest.mark.parametrize(
+    ("side", "old", "new", "status"),
+    [
+        ("long", 170.0, 165.0, rc.VIOLATED),  # a long's stop lowered: more risk
+        ("long", 170.0, 175.0, rc.OK),  # tightened
+        ("long", 170.0, 185.0, rc.OK),  # past the entry (a profit lock): still a tightening
+        ("long", 170.0, 170.0, rc.OK),  # the same price adds no risk
+        ("short", 190.0, 195.0, rc.VIOLATED),  # a short's stop raised: more risk
+        ("short", 190.0, 185.0, rc.OK),
+        ("long", None, 165.0, rc.UNKNOWN),  # no stop recorded before: the exchange's stop is not known
+        ("long", 170.0, None, rc.UNKNOWN),
+        ("long", 0.0, 165.0, rc.UNKNOWN),
+        ("long", float("nan"), 165.0, rc.UNKNOWN),
+        ("long", True, 165.0, rc.UNKNOWN),
+        (None, 170.0, 165.0, rc.UNKNOWN),
+        ("buy", 170.0, 165.0, rc.UNKNOWN),
+    ],
+)
+def test_rule_7_one_stop_move(side, old, new, status):
+    assert rc.stop_move_status(side, old, new) == status
+
+
+def test_rule_7_stop_moves_of_a_trade():
+    e = 180.0
+    assert rc.stop_moves_status("long", None, entry=e) == (rc.UNKNOWN, 0)  # nothing recorded is never ok
+    assert rc.stop_moves_status("long", [], entry=e) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("long", "[]", entry=e) == (rc.UNKNOWN, 0)  # not a list: none recorded
+    assert rc.stop_moves_status("long", [_mv(170.0, 175.0), _mv(175.0, 180.0)], entry=e) == (rc.OK, 0)
+    # one move away among tightenings violates; the count is of the moves that added risk
+    assert rc.stop_moves_status("long", [_mv(170.0, 175.0), _mv(175.0, 168.0), _mv(168.0, 160.0)], entry=e) == (rc.VIOLATED, 2)
+    assert rc.stop_moves_status("short", [_mv(190.0, 195.0)], entry=e) == (rc.VIOLATED, 1)
+    # a trade without a stop at the opening: the first move cannot be judged, later ones can
+    assert rc.stop_moves_status("long", [_mv(None, 170.0), _mv(170.0, 175.0)], entry=e) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("long", [_mv(None, 170.0), _mv(170.0, 160.0)], entry=e) == (rc.VIOLATED, 1)
+    # options and rows without a side: the rule is checked for linear trades only
+    assert rc.stop_moves_status("long", [_mv(170.0, 160.0)], entry=e, option=True) == (rc.NA, 0)
+    assert rc.stop_moves_status(None, [_mv(170.0, 160.0)], entry=e) == (rc.NA, 0)
+
+
+def test_rule_7_first_move_from_a_journal_stop_on_the_wrong_side_is_unknown():
+    # a long at 180 with 190 in the journal (rule 1: «stop above the entry», unknown): 190 -> 175 is most likely
+    # 170 -> 175 with a typo, so no proven violation; the same for a stop at the entry and for a short
+    assert rc.stop_moves_status("long", [_mv(190.0, 175.0)], entry=180.0) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("long", [_mv(180.0, 175.0)], entry=180.0) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("short", [_mv(170.0, 185.0)], entry=180.0) == (rc.UNKNOWN, 0)
+    assert rc.stop_move_statuses("long", [_mv(190.0, 175.0)], 180.0) == [rc.UNKNOWN]
+    # only the first move: later moves start from a stop the owner recorded, so a loosening there is proven
+    assert rc.stop_move_statuses("long", [_mv(190.0, 175.0), _mv(175.0, 165.0)], 180.0) == [rc.UNKNOWN, rc.VIOLATED]
+    assert rc.stop_moves_status("long", [_mv(190.0, 175.0), _mv(175.0, 165.0)], entry=180.0) == (rc.VIOLATED, 1)
+    # no entry to compare with: the first move is not proven either
+    for entry in (None, 0.0, float("nan"), True):
+        assert rc.stop_moves_status("long", [_mv(170.0, 160.0)], entry=entry) == (rc.UNKNOWN, 0), entry
+    # a journal stop on the loss side keeps the first move judged
+    assert rc.stop_move_statuses("long", [_mv(170.0, 160.0)], 180.0) == [rc.VIOLATED]
+    assert rc.stop_move_statuses("short", [_mv(190.0, 185.0)], 180.0) == [rc.OK]
+
+
+def test_rule_7_any_loosening_counts_even_of_a_stop_in_profit():
+    # the owner's rule as worded: a stop locked past the entry and then given back is a move away (finding 3:
+    # documented, not changed)
+    assert rc.stop_move_statuses("long", [_mv(170.0, 190.0), _mv(190.0, 185.0)], 180.0) == [rc.OK, rc.VIOLATED]
+    assert rc.stop_moves_status("short", [_mv(190.0, 170.0), _mv(170.0, 175.0)], entry=180.0) == (rc.VIOLATED, 1)
+
+
+def _stop_move_rows():
+    """Rule 7's stop half: rows with the moves /movestop recorded (as dashboard.journal_with_stop_moves attaches them)."""
+    return [
+        {**_t(31, "SOL", "long", D, D + 5 * H, -40.0, TG, entry=180.0, stop=170.0), "stop_moves": [_mv(170.0, 160.0)]},
+        {**_t(32, "SOL", "short", D + H, D + 6 * H, 12.0, TG, entry=190.0, stop=195.0), "stop_moves": [_mv(195.0, 188.0)]},
+        {**_t(33, "ETH", "long", D + H, None, None, TG, entry=4000.0, stop=3900.0, status="open"), "stop_moves": [_mv(3900.0, 3850.0)]},
+        _t(34, "BTC", "long", D + 2 * H, D + 3 * H, -5.0, TG, entry=90000.0, stop=89000.0),  # no move recorded
+        {**_t(35, "AVAX", "long", D + 2 * H, D + 3 * H, 2.0, TG, entry=20.0), "stop_moves": [_mv(None, 19.0)]},  # no stop before
+        {**_t(36, "SOL-17OCT25-200-C", "long", D, D + H, -1.0, '["option"]', size=0.1), "stop_moves": [_mv(2.0, 1.0)]},
+        # a journal stop above a long's entry (a typo, rule 1 unknown): its first move is unknown, not «moved away»
+        {**_t(37, "SOL", "long", D + 3 * H, D + 4 * H, 3.0, TG, entry=180.0, stop=190.0), "stop_moves": [_mv(190.0, 175.0)]},
+    ]
+
+
+def test_rule_7_stop_half_on_the_journal_and_in_the_weekly_report():
+    rows = _stop_move_rows()
+    now = D + 20 * H
+    c = _by_id(rc.trade_checks(rows, now_ts=now))
+    assert {i: (c[i]["stop_moved"], c[i]["stop_moves_away"]) for i in c} == {
+        31: (rc.VIOLATED, 1),
+        32: (rc.OK, 0),
+        33: (rc.VIOLATED, 1),
+        34: (rc.UNKNOWN, 0),
+        35: (rc.UNKNOWN, 0),
+        36: (rc.NA, 0),
+        37: (rc.UNKNOWN, 0),
+    }
+    assert c[37]["rules"][1] == rc.UNKNOWN and c[37]["wrong_side"] == "stop above the entry of a long"
+    (w,) = rc.weekly_violations(rows, now_ts=now)
+    assert w["r7_stop"] == {"status": rc.VIOLATED, "violated": 2, "checked": 3, "unknown": 3}
+    assert w["pnl_stop_moved"] == pytest.approx(-40.0)  # 33 is still open: no P&L
+    # the stop half moves nothing in RULES, «точно порушили» or the share «by the rules»
+    plain = [{k: v for k, v in r.items() if k != "stop_moves"} for r in rows]
+    for a, b in zip(rc.trade_checks(rows, now_ts=now), rc.trade_checks(plain, now_ts=now), strict=True):
+        assert a["rules"] == b["rules"]
+    (p,) = rc.weekly_violations(plain, now_ts=now)
+    assert {k: v for k, v in p.items() if k not in ("r7_stop", "pnl_stop_moved")} == {
+        k: v for k, v in w.items() if k not in ("r7_stop", "pnl_stop_moved")
+    }
+    assert p["r7_stop"] == {"status": rc.UNKNOWN, "violated": 0, "checked": 0, "unknown": 6} and p["pnl_stop_moved"] is None
+    assert rc.compliance_summary(rows, now_ts=now) == rc.compliance_summary(plain, now_ts=now)
+    # the journal's own stop stays the one at the opening: rule 1 is judged on it (180 - 170 = $10 risk), not on 160
+    assert c[31]["rules"][1] == rc.OK
+
+
 # ---------------------------------------------------------------- rule 3, the liquidation half (before a trade only)
 
 

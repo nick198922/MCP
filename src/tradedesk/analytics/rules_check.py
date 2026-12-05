@@ -10,8 +10,8 @@ Rules covered:
   it needs a stop on the exchange or protective wings). Journal: size x |entry - stop| of a trade with a recorded
   stop, the premium paid for a bought option; venue imports carry no stop, so their linear rows are ``unknown``. A
   stop not on the loss side of the entry (a long needs stop < entry, a short stop > entry; a break-even stop at the
-  entry included) is ``unknown`` too: a mistyped stop, or one moved since the opening (the journal keeps no stop
-  moves), so the risk at the opening cannot be told (``wrong_side`` names it).
+  entry included) is ``unknown`` too: a mistyped stop, or one moved since the opening (recorded moves, rule 7, never
+  overwrite the journal's stop), so the risk at the opening cannot be told (``wrong_side`` names it).
 * 2 — at most 3 alt longs open at once (alt = any base asset but BTC and ETH, options left out); opening a 4th
   distinct alt long violates it. Needs a real opening time (opened_ts < closed_ts, or still open): Bybit linear
   imports have none (opened_ts = closed_ts) and are ``unknown``. Hyperliquid HIP-3 symbols ('dex:ASSET', e.g.
@@ -62,9 +62,9 @@ Rules covered:
   so (b) and (c) stay ``unknown``.
 
 Rules 6 and 7 and the liquidation half of rule 3 need data the journal has no column for (the reason for a long,
-stop moves, the liquidation price): they stay out of RULES and compliance_summary (the share «by the rules» and
-weekly_violations' n_violating keep their meaning). Three parts of them are shown apart, in the pre-trade replies
-(and 6, 7 in the weekly counts):
+the liquidation price) or keeps only when the owner records it (stop moves): they stay out of RULES and
+compliance_summary (the share «by the rules» and weekly_violations' n_violating keep their meaning). Their parts are
+shown apart, in the pre-trade replies (and 6, 7 in the weekly counts):
 
 * 3, its liquidation half, before a linear trade only (liquidation_check on the price the owner gives; nothing
   stored): the distance from the entry to the liquidation >= 2x the distance to the stop. rule3_pretrade_status
@@ -79,8 +79,17 @@ weekly_violations' n_violating keep their meaning). Three parts of them are show
   from the opening and closing times of the other real trades (no lookahead past "was it open then"): ``violated``
   only when both entries are prices at their openings (no 'import' row: an import's entry averages its opening fills,
   later ones included) and both opening times are real; a row that may have been open then (no opening time, or an
-  import's entry) gives ``unknown``, never a violation. Adds inside one imported round trip are not seen at all. "Do
-  not move the stop" is not checked (the journal keeps no stop moves).
+  import's entry) gives ``unknown``, never a violation. Adds inside one imported round trip are not seen at all.
+* 7 — its "do not move the stop away" half, on the journal only (trade_checks' ``stop_moved``, stop_moves_status):
+  from the stop moves the owner recorded (/movestop: table journal_stop_moves, each move {ts, old_stop, new_stop};
+  the journal's own ``stop`` stays the stop at the opening; moves cancelled by "/movestop ID undo" are left out by
+  the loaders). A move that adds risk (a long's stop lowered, a short's raised) violates it, any loosening, even of a
+  stop already past the entry in profit (the owner's rule as worded: "do not move the stop away"); a tightening (or
+  the same price) is ``ok``; a trade without any recorded move is ``unknown``, never ``ok``: an unrecorded move on
+  the exchange is invisible. A move from no recorded stop (old_stop NULL: the journal had none) cannot be judged, nor
+  can the first move when the journal's stop it starts from is not on the loss side of the entry (rule 1's
+  wrong_side: a mistyped stop, or one already moved on the exchange): ``unknown`` unless another move proves a
+  violation. Options ``na``. Before a trade nothing is checked (a new trade has no moves).
 The journal check judges every week against today's deposit, not the deposit of that week.
 """
 
@@ -443,9 +452,57 @@ def _normalize(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "target": _num(t.get("target")),
                 "thesis": owner_thesis(t.get("thesis"), tags),
                 "pnl": _num(t.get("pnl")) if status == "closed" else None,
+                "stop_moves": t.get("stop_moves"),
             }
         )
     return out
+
+
+def stop_move_status(side: object, old_stop: object, new_stop: object) -> str:
+    """Rule 7, "do not move the stop away", on one recorded move of a linear trade: ``violated`` when it adds risk (a
+    long's stop lowered, a short's raised), any loosening, even of a stop already past the entry in profit (the rule
+    as the owner worded it; no exception for a profit lock given back), ``ok`` for a tightening or the same price,
+    ``unknown`` without a side or with a stop that is not a positive finite number (old_stop None: no stop was
+    recorded before the move, so whether the stop on the exchange went farther cannot be told). Knows no entry: the
+    first move of a trade is judged by stop_move_statuses."""
+    sign = 1.0 if side == "long" else -1.0 if side == "short" else None
+    o, n = _num(old_stop), _num(new_stop)
+    if sign is None or o is None or n is None or o <= 0 or n <= 0:
+        return UNKNOWN
+    return VIOLATED if sign * (o - n) > 0 else OK
+
+
+def stop_move_statuses(side: object, moves: Sequence[Mapping[str, Any]], entry: object) -> list[str]:
+    """stop_move_status of each recorded move of a trade, ``moves`` in recording order (journal_stop_moves.id,
+    voided ones left out). The first move starts from the journal's stop: when that stop is not on the loss side of
+    the entry (a long's at or above it, a short's at or below it: rule 1's wrong_side, a mistyped stop or one already
+    moved on the exchange) or the entry is not a positive number, the first move is ``unknown``, never a proven
+    violation. Later moves start from a stop the owner recorded and are judged as they are (a stop past the entry is
+    a profit lock then)."""
+    st = [stop_move_status(side, m.get("old_stop"), m.get("new_stop")) for m in moves]
+    if st and st[0] != UNKNOWN:
+        sign = 1.0 if side == "long" else -1.0
+        e, o = _num(entry), _num(moves[0].get("old_stop"))
+        if e is None or e <= 0 or o is None or sign * (e - o) <= 0:
+            st[0] = UNKNOWN
+    return st
+
+
+def stop_moves_status(side: object, moves: object, *, entry: object = None, option: bool = False) -> tuple[str, int]:
+    """Rule 7's stop half on a journal row: (status, how many recorded moves added risk). ``moves`` = the row's
+    recorded stop moves in recording order (mappings with old_stop and new_stop; None or not a list = none recorded),
+    ``entry`` the row's entry (needed to judge the first move, stop_move_statuses). ``na`` for an option or a row
+    without a side; ``unknown`` with no recorded move (never ``ok``: an unrecorded move is invisible); ``violated``
+    when any move added risk; else ``unknown`` when any move cannot be judged, else ``ok`` (every recorded move
+    tightened: no pass on moves that were never recorded)."""
+    if option or side not in ("long", "short"):
+        return NA, 0
+    ms = [m for m in moves if isinstance(m, Mapping)] if isinstance(moves, list) else []
+    if not ms:
+        return UNKNOWN, 0
+    st = stop_move_statuses(side, ms, entry)
+    away = st.count(VIOLATED)
+    return (VIOLATED if away else UNKNOWN if UNKNOWN in st else OK), away
 
 
 def day_stops(
@@ -547,7 +604,9 @@ def trade_checks(
     Rules 6 and 7, apart from ``rules`` (not in RULES, so they move no trade between compliance classes):
     ``alt_long_thesis`` (rule 6: None unless the row is an alt long, else whether a thesis is recorded; a warning,
     never a pass or a violation), ``imported`` (an 'import' row), ``averaging`` (rule 7, its averaging half: a status,
-    see _averaging_at_open) and ``averaging_into`` (ids of the open rows it averaged into, oldest first)."""
+    see _averaging_at_open), ``averaging_into`` (ids of the open rows it averaged into, oldest first), ``stop_moved``
+    (rule 7, its stop half: stop_moves_status on the row's ``stop_moves``, the moves recorded by /movestop; a row
+    without that key has none recorded, ``unknown``) and ``stop_moves_away`` (how many of them added risk)."""
     xs = _normalize(rows)
     risk_cap = deposit_usd * risk_pct / 100.0
     prem_cap = deposit_usd * premium_pct / 100.0
@@ -613,6 +672,7 @@ def trade_checks(
             r[8] = VIOLATED if late or big else UNKNOWN if late is None or big is None else OK
         else:
             r[8] = NA
+        moved, n_away = stop_moves_status(x["side"], x["stop_moves"], entry=x["entry"], option=x["option"])
         out.append(
             {
                 "id": x["id"],
@@ -638,6 +698,8 @@ def trade_checks(
                 "imported": x["imported"],
                 "averaging": avg[x["i"]][0],
                 "averaging_into": avg[x["i"]][1],
+                "stop_moved": moved,
+                "stop_moves_away": n_away,
             }
         )
     return out
@@ -815,7 +877,9 @@ def weekly_violations(rows: Iterable[Mapping[str, Any]], *, now_ts: float, **par
     week, ``r6_no_thesis`` = those without a recorded thesis (a warning, not a violation), ``r6_no_thesis_import`` = of
     those, venue imports (they never carry one); ``r7_averaging`` = {status, violated, checked, unknown} of rule 7's
     averaging half (trade_checks' ``averaging``), ``pnl_averaging`` = the closed P&L of the trades that averaged (None
-    when none has one).
+    when none has one); ``r7_stop`` = the same counts of rule 7's stop half (trade_checks' ``stop_moved``: a trade
+    without a recorded move is unknown), ``pnl_stop_moved`` = the closed P&L of the trades whose stop was moved away
+    (None when none has one). A move counts in the week of its trade's opening, not of the move.
     ``params`` are trade_checks' thresholds (deposit_usd, risk_pct, ...)."""
     rows = list(rows)
     checks = trade_checks(rows, now_ts=now_ts, **params)
@@ -852,6 +916,9 @@ def weekly_violations(rows: Iterable[Mapping[str, Any]], *, now_ts: float, **par
         avg = [c["averaging"] for c in cs]
         v7, u7 = avg.count(VIOLATED), avg.count(UNKNOWN)
         pnls7 = [c["pnl"] for c in cs if c["averaging"] == VIOLATED and c["pnl"] is not None]
+        sm = [c["stop_moved"] for c in cs]
+        vs, ks = sm.count(VIOLATED), sm.count(VIOLATED) + sm.count(OK)
+        pnls_s = [c["pnl"] for c in cs if c["stop_moved"] == VIOLATED and c["pnl"] is not None]
         out.append(
             {
                 "week": wk,
@@ -880,6 +947,8 @@ def weekly_violations(rows: Iterable[Mapping[str, Any]], *, now_ts: float, **par
                     "unknown": u7,
                 },
                 "pnl_averaging": sum(pnls7) if pnls7 else None,
+                "r7_stop": {"status": _status(vs, ks, sm.count(UNKNOWN)), "violated": vs, "checked": ks, "unknown": sm.count(UNKNOWN)},
+                "pnl_stop_moved": sum(pnls_s) if pnls_s else None,
             }
         )
     return out
@@ -997,7 +1066,8 @@ def averaging_check(rows: Iterable[Mapping[str, Any]] | None, trade: Mapping[str
     unless another proves a violation; so is a linear trade when the journal was not read. ``na``: an option (rule 7
     is checked for linear trades only), no side, or nothing open on that asset and side. {status, worse, better,
     unknown: [{id, symbol, entry}] of the matching open rows, oldest opening first}.
-    "Do not move the stop" is never checked (the journal keeps no stop moves), so ``ok`` is no pass on rule 7. Known
+    "Do not move the stop" is not checked here (a planned trade has no moves; on the journal: stop_moves_status, from
+    the moves the owner recorded), so ``ok`` is no pass on rule 7. Known
     limits: a row's entry stands for its position's average entry (a /trade row is one fill, a Bybit import's open
     round trip averages its opening fills); one position recorded twice (a /trade row and its venue import) is two
     rows, each compared. Rule 7 is not in RULES (compliance_summary); the weekly report judges it apart, at each

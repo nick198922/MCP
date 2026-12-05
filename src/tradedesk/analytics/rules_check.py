@@ -62,11 +62,20 @@ Rules covered:
   so (b) and (c) stay ``unknown``.
 
 Rules 6 and 7 and the liquidation half of rule 3 need data the journal has no column for (the reason for a long,
-stop moves, the liquidation price): they stay out of RULES, the weekly report and compliance_summary. Before a trade
-only (the Telegram /check and /trade replies), two parts of them: rule 6 as a warning for an alt long, saying whether
-a thesis is recorded (alt_long_reason: code cannot judge a reason, so never a pass), and the averaging half of rule 7
-(averaging_check: adding to an open losing position on the same asset and side); "do not move the stop" is not
-checked.
+stop moves, the liquidation price): they stay out of RULES and compliance_summary (the share «by the rules» and
+weekly_violations' n_violating keep their meaning). Two parts of them are shown apart:
+
+* 6 — a warning for an alt long (alt as in rules 2 and 3, longs only), saying whether a thesis is recorded: code
+  cannot judge whether it is a reason outside the chart, so never a pass, and a missing thesis is no violation
+  (imports carry none). Before a trade alt_long_reason; on the journal trade_checks' ``alt_long_thesis`` and the
+  weekly counts.
+* 7 — its averaging half only: adding to a losing position on the same asset and side. Before a trade
+  averaging_check (the open rows' entries now); on the journal trade_checks' ``averaging``, judged at each opening
+  from the opening and closing times of the other real trades (no lookahead past "was it open then"): ``violated``
+  only when both entries are prices at their openings (no 'import' row: an import's entry averages its opening fills,
+  later ones included) and both opening times are real; a row that may have been open then (no opening time, or an
+  import's entry) gives ``unknown``, never a violation. Adds inside one imported round trip are not seen at all. "Do
+  not move the stop" is not checked (the journal keeps no stop moves).
 The journal check judges every week against today's deposit, not the deposit of that week.
 """
 
@@ -423,6 +432,7 @@ def _normalize(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "entry": entry,
                 "notional": abs(size) * entry if coins and size is not None and entry is not None and entry > 0 else None,
                 "notional_upper": "import" in tags and ("binance" in tags or "hyperliquid" in tags),  # size = all opened
+                "imported": "import" in tags,  # a venue import: no thesis, entry = average of the opening fills
                 "stop": _num(t.get("stop")),
                 "target": _num(t.get("target")),
                 "thesis": owner_thesis(t.get("thesis"), tags),
@@ -527,7 +537,11 @@ def trade_checks(
     True when the timing broke the rule (under 24 h, or 1-3 days with a check failed), None when it cannot tell.
     ``week`` is the ISO week (UTC) of the opening; open trades count up to ``now_ts``. A row tagged 'option' whose
     symbol carries no date may give its delivery as ``expiry_ts`` (unix s): a planned purchase checked from Telegram
-    (/check, analytics.check_command); journal rows have no such column, so their checks do not change."""
+    (/check, analytics.check_command); journal rows have no such column, so their checks do not change.
+    Rules 6 and 7, apart from ``rules`` (not in RULES, so they move no trade between compliance classes):
+    ``alt_long_thesis`` (rule 6: None unless the row is an alt long, else whether a thesis is recorded; a warning,
+    never a pass or a violation), ``imported`` (an 'import' row), ``averaging`` (rule 7, its averaging half: a status,
+    see _averaging_at_open) and ``averaging_into`` (ids of the open rows it averaged into, oldest first)."""
     xs = _normalize(rows)
     risk_cap = deposit_usd * risk_pct / 100.0
     prem_cap = deposit_usd * premium_pct / 100.0
@@ -536,12 +550,15 @@ def trade_checks(
     alt_n = _alt_long_counts(xs, now_ts)
     notional_cap = deposit_usd * alt_notional_deposits
     alt_usd = _alt_notionals(xs, now_ts)
+    avg = _averaging_at_open(xs, now_ts)
     out = []
     for x in xs:
         r: dict[int, str] = {}
         long_opt = x["option"] and x["side"] == "long"
         premium = x["size"] * x["entry"] if long_opt and x["size"] is not None and x["entry"] is not None else None
         side_why = None if x["option"] else wrong_side(x["side"], x["entry"], x["stop"], x["target"])
+        th = x["thesis"]
+        alt_thesis = isinstance(th, str) and bool(th.strip()) if _is_alt(x) and x["side"] == "long" else None
         # rule 1: a bought option risks its premium; anything else needs a recorded stop on the loss side
         risk = _risk(x)
         r[1] = UNKNOWN if risk is None else OK if risk <= risk_cap * (1 + _EPS) else VIOLATED
@@ -611,8 +628,62 @@ def trade_checks(
                 "big_premium": big,
                 "wrong_side": side_why,
                 "pause": pause,
+                "alt_long_thesis": alt_thesis,
+                "imported": x["imported"],
+                "averaging": avg[x["i"]][0],
+                "averaging_into": avg[x["i"]][1],
             }
         )
+    return out
+
+
+def _averaging_at_open(xs: list[dict[str, Any]], now_ts: float) -> dict[int, tuple[str, list[Any]]]:
+    """Rule 7, its averaging half, on the journal: {row index: (status, ids of the rows it averaged into)}. A linear row
+    (not an option, with a side) is compared with the other rows of the same asset (base_asset; HIP-3 apart) and side
+    that were open when it opened: opened strictly before it and closed after that moment (an open one held up to
+    ``now_ts``, inclusive). Such a row whose entry the new entry is worse for (a long: lower; a short: higher) is a
+    losing position the trade averaged into, ``violated``; at or better than every such entry, ``ok`` (this half only).
+    No violation on missing data, ``unknown`` instead: a row without a real opening time (Bybit closed P&L: its
+    opening is somewhere before its close) is unknown against any row of the asset and side not opened after its close,
+    and as another row it may have been open whenever it closed after the opening; an entry that is not the price at
+    the opening (an 'import' row: the average of its opening fills, later ones included), a missing entry, or a row
+    opened in the same second (the order cannot be told). ``na``: an option, no side, or nothing of that asset and side
+    open then. Uses only what was known at the opening (which rows were open, at what price), no later price."""
+    groups: dict[tuple[str, bool, str], list[dict[str, Any]]] = {}
+    for x in xs:
+        if not x["option"] and x["base"] and x["side"] in ("long", "short"):
+            groups.setdefault((x["base"], x["hip3"], x["side"]), []).append(x)
+    out: dict[int, tuple[str, list[Any]]] = {x["i"]: (NA, []) for x in xs}
+    for g in groups.values():
+        g = sorted(g, key=lambda x: (x["opened"], x["i"]))
+        for x in g:
+            sign = 1.0 if x["side"] == "long" else -1.0
+            new = x["entry"] if x["entry"] is not None and x["entry"] > 0 else None
+            worse: list[Any] = []
+            n_unknown = n_better = 0
+            for y in g:
+                if y is x:
+                    continue
+                if not x["open_known"]:  # opened at some time before its close: any row not opened after it may overlap
+                    if not (y["open_known"] and y["opened"] >= x["closed"]):
+                        n_unknown += 1
+                    continue
+                t = x["opened"]
+                if not y["open_known"]:  # opened at some time before its close: maybe open at t
+                    n_unknown += 1 if y["closed"] > t else 0
+                    continue
+                held = y["closed"] > t if y["closed"] is not None else t <= max(float(now_ts), y["opened"])
+                if y["opened"] > t or not held:
+                    continue
+                e = y["entry"] if y["entry"] is not None and y["entry"] > 0 else None
+                if y["opened"] == t or x["imported"] or y["imported"] or e is None or new is None:
+                    n_unknown += 1
+                elif sign * (e - new) > 0:
+                    worse.append(y["id"])
+                else:
+                    n_better += 1
+            st = VIOLATED if worse else UNKNOWN if n_unknown else OK if n_better else NA
+            out[x["i"]] = (st, worse)
     return out
 
 
@@ -734,6 +805,11 @@ def weekly_violations(rows: Iterable[Mapping[str, Any]], *, now_ts: float, **par
     time (``approx`` counts those); ``n_violating`` / ``pnl_violating`` are the trades with at least one exact
     violation and their closed P&L, ``n_violating_approx`` / ``pnl_violating_approx`` the trades whose only
     violation is an approximate rule 4 (P&L sums are None when no such trade has a P&L).
+    Rules 6 and 7 apart, in no count above (n_violating keeps its meaning): ``r6_alt_longs`` = alt longs opened in the
+    week, ``r6_no_thesis`` = those without a recorded thesis (a warning, not a violation), ``r6_no_thesis_import`` = of
+    those, venue imports (they never carry one); ``r7_averaging`` = {status, violated, checked, unknown} of rule 7's
+    averaging half (trade_checks' ``averaging``), ``pnl_averaging`` = the closed P&L of the trades that averaged (None
+    when none has one).
     ``params`` are trade_checks' thresholds (deposit_usd, risk_pct, ...)."""
     rows = list(rows)
     checks = trade_checks(rows, now_ts=now_ts, **params)
@@ -765,6 +841,11 @@ def weekly_violations(rows: Iterable[Mapping[str, Any]], *, now_ts: float, **par
         pnls = [c["pnl"] for c in bad if c["pnl"] is not None]
         pnls_approx = [c["pnl"] for c in bad_approx if c["pnl"] is not None]
         alts = [c["alt_longs"] for c in cs if c["alt_longs"] is not None]
+        r6 = [c for c in cs if c["alt_long_thesis"] is not None]
+        r6_no = [c for c in r6 if not c["alt_long_thesis"]]
+        avg = [c["averaging"] for c in cs]
+        v7, u7 = avg.count(VIOLATED), avg.count(UNKNOWN)
+        pnls7 = [c["pnl"] for c in cs if c["averaging"] == VIOLATED and c["pnl"] is not None]
         out.append(
             {
                 "week": wk,
@@ -783,6 +864,16 @@ def weekly_violations(rows: Iterable[Mapping[str, Any]], *, now_ts: float, **par
                 "pnl_violating": sum(pnls) if pnls else None,
                 "n_violating_approx": len(bad_approx),
                 "pnl_violating_approx": sum(pnls_approx) if pnls_approx else None,
+                "r6_alt_longs": len(r6),
+                "r6_no_thesis": len(r6_no),
+                "r6_no_thesis_import": sum(1 for c in r6_no if c["imported"]),
+                "r7_averaging": {
+                    "status": _status(v7, v7 + avg.count(OK), u7),
+                    "violated": v7,
+                    "checked": v7 + avg.count(OK),
+                    "unknown": u7,
+                },
+                "pnl_averaging": sum(pnls7) if pnls7 else None,
             }
         )
     return out
@@ -801,7 +892,8 @@ def compliance_summary(
     ``approx`` (its only violation is rule 4 judged on the close time), ``unknown`` (no violation, but a rule that
     applies cannot be told: no stop, no target, no opening time; unknown is not compliant) or ``ok`` (every rule that
     applies was checked and held). Rule 3 is only half checked (alt notional, not the liquidation distance), so it
-    counts only when violated: its ``ok`` or ``unknown`` never moves a trade between classes. {n_trades, n_checked = n_ok + n_violated, n_ok, n_violated, n_unknown, n_approx,
+    counts only when violated: its ``ok`` or ``unknown`` never moves a trade between classes. Rules 6 and 7 are not
+    counted at all (trade_checks keeps them out of ``rules``): the share keeps its meaning. {n_trades, n_checked = n_ok + n_violated, n_ok, n_violated, n_unknown, n_approx,
     share_ok = n_ok / n_checked (None with nothing checked), enough: n_checked >= min_checked}. A rule-compliance
     count, not a measure of edge. ``params`` are trade_checks' thresholds (deposit_usd, risk_pct, ...)."""
     n_ok = n_bad = n_unknown = n_approx = 0
@@ -836,7 +928,8 @@ def alt_long_reason(trade: Mapping[str, Any]) -> dict[str, Any]:
     asset but BTC and ETH; options and HIP-3 symbols left out, as in rules 2 and 3) needs a reason outside the chart
     (news, a funding skew, an event). {applies: the row is an alt long, thesis: a thesis is recorded (owner_thesis: an
     import's placeholder is none)}. Code cannot judge whether the thesis is such a reason, so there is no status: a
-    reply shows a warning, never a pass. Rule 6 is not in RULES (weekly report, compliance_summary)."""
+    reply shows a warning, never a pass. Rule 6 is not in RULES (compliance_summary); the weekly report counts it
+    apart (trade_checks' alt_long_thesis, the same test)."""
     xs = _normalize([trade])
     if not xs:
         return {"applies": False, "thesis": False}
@@ -858,7 +951,9 @@ def averaging_check(rows: Iterable[Mapping[str, Any]] | None, trade: Mapping[str
     "Do not move the stop" is never checked (the journal keeps no stop moves), so ``ok`` is no pass on rule 7. Known
     limits: a row's entry stands for its position's average entry (a /trade row is one fill, a Bybit import's open
     round trip averages its opening fills); one position recorded twice (a /trade row and its venue import) is two
-    rows, each compared. Rule 7 is not in RULES (weekly report, compliance_summary)."""
+    rows, each compared. Rule 7 is not in RULES (compliance_summary); the weekly report judges it apart, at each
+    opening and stricter on the entries (_averaging_at_open: an import's entry, which averages later fills, gives
+    ``unknown`` there)."""
     out: dict[str, Any] = {"status": NA, "worse": [], "better": [], "unknown": []}
     xs = _normalize([trade])
     if not xs:

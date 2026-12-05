@@ -88,7 +88,10 @@ def test_summary_on_a_real_shaped_journal(tmp_path):
     assert lines[1] == "Минулий тиждень 2025-W42 (13.10–19.10): перевірено угод 16, точно порушили хоч одне правило 4, їхній P&amp;L −$558."
     assert lines[2] == (
         "Найчастіше: 4 · денний стоп — 3, 2 · ≤ 3 лонги в альтах — 2. Ще 2 — лише наближене правило 4 (без часу відкриття, "
-        "оцінено за часом закриття), P&amp;L −$17: у «точно порушили» не входять."
+        "оцінено за часом закриття), P&amp;L −$17: у «точно порушили» не входять. "
+        # rule 6, a warning: 3 alt longs of the day-stop rows (DOGE, XRP, SOL) + 8 of the alt rows, all imports, no thesis;
+        # rule 7: the only overlap (SOL rows 101 and 104) is two imports, unknown, so not shown
+        "Правило 6 (попередження): лонгів в альтах 11, без записаної тези 11, з них імпорт з бірж 11."
     )
     # W43: the open 0DTE option bought 7 h before the 08:00 UTC delivery breaks rule 8; no P&L yet. It was bought at
     # 01:00 UTC on 20.10, inside the 48 h pause after Sunday 19.10 (the alt longs closed about −$1 800): rule 4 too
@@ -106,6 +109,25 @@ def test_summary_on_a_real_shaped_journal(tmp_path):
     for part in ("Не порада", "нічого не торгує", "$10 000"):
         assert part in rw.CAVEAT
     assert text == rw.build_summary(got, SEND_AT)  # pure
+
+
+def test_rules_6_and_7_on_the_second_line_apart_from_the_violations():
+    pepe = {**trc._t(20, "PEPE", "long", trc.D + 4 * H, trc.D + 5 * H, 3.0, trc.TG), "thesis": "листинг на Upbit"}
+    rows = trc._averaging_rows() + [pepe]
+    now = trc.D + 20 * H  # Friday of 2025-W41
+    text = rw.build_summary(rows, now)
+    lines = text.splitlines()
+    assert len(lines) <= 8 and len(text) < 2000, text
+    (w,) = rc.weekly_violations(rw.real_trades(rows), now_ts=now)
+    assert lines[2].startswith(f"Цей тиждень 2025-W41 (з 06.10): перевірено угод 17, точно порушили хоч одне правило {w['n_violating']}")
+    assert lines[3].endswith(
+        "Правило 7, усереднення збиткової (окремо від «точно порушили»): 2, P&amp;L −$23. "
+        "Правило 6 (попередження): лонгів в альтах 10, без записаної тези 9, з них імпорт з бірж 2."
+    )
+    assert "з правила 7 — лише усереднення" in rw.CAVEAT and "правило 6 — лише попередження" in rw.CAVEAT
+    # rule 7 only unknown (an import's entry): not shown; no alt long: no rule 6 part
+    imp = [{**r, "tags": trc.HL} for r in trc._averaging_rows() if r["id"] in (5, 6)]
+    assert "Правило 7" not in rw.build_summary(imp, now) and "Правило 6" not in rw.build_summary(imp, now)
 
 
 def test_quiet_weeks_point_to_the_last_week_with_trades():

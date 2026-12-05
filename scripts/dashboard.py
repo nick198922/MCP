@@ -1154,7 +1154,8 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "«Невідомо» — порушень не видно, але даних не вистачає (в імпорті з бірж немає стопу й цілі): це не «за правилами», "
         "у частку не входить. Угоди, де єдине порушення — денний стоп за часом закриття (наближено), теж окремо. "
         "Угода без стопу потрапляє в перевірені лише тоді, коли щось точно порушила, тож поки стопів у журналі мало, "
-        "частка занижена. Менше 30 перевірених — «замало для висновку».",
+        "частка занижена. Менше 30 перевірених — «замало для висновку». Правила 6 і 7 сюди не входять: вони окремо "
+        "в тижневому звіті.",
         "Записуй стоп і ціль у journal_add чи /trade: тоді угода стає перевіреною, а частка — чесною. Розбивка за тижнями "
         "й правилами — у тижневому звіті порушень нижче.",
     ),
@@ -1165,7 +1166,9 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "в імпорті з бірж немає, Bybit не дає часу відкриття). «P&L цих угод» — результат угод, що точно порушили хоч "
         "одне правило; «наближено» — угоди, де єдине порушення — денний стоп, оцінений за часом закриття (окремо). "
         "Правило 8: «< 24 год» — куплено в останню добу до експірації; «1–3 доби без умов» — без тези й цілі (імпорт "
-        "з бірж їх не має).",
+        "з бірж їх не має). Окремо, поза «Порушили»: 6 — лонги в альтах без записаної тези (попередження, не порушення); "
+        "7 — доливка в збиткову позицію того ж активу й боку («порушено» лише для рядків /trade і journal_add з часом "
+        "відкриття; імпорт — «невідомо»).",
         "Ефект правил міряє журнал: через 4–8 тижнів порівняй P&L угод з порушеннями і без. Правила змінює лише власник.",
     ),
     "rec_n": (
@@ -8060,7 +8063,9 @@ def flows_page(query: str = "", now: float | None = None) -> str:
 #
 # Stdlib copies of analytics.rules_check (pre_trade_option, trade_checks, weekly_violations, compliance_summary; tests compare each pair on
 # the same inputs): rules 1 and 8 before an option trade («Опціони»), rules 1, 2, 3 (alt-notional half), 4, 5 and 8 week by week on the
-# owner's real trades («Журнал»). Statuses: ok / violated / unknown (the data cannot tell) / na (does not apply).
+# owner's real trades («Журнал»), plus rule 6 (a warning: alt longs without a recorded thesis) and rule 7's averaging half
+# in columns of their own, outside «Порушили» and «За правилами». Statuses: ok / violated / unknown (the data cannot tell) /
+# na (does not apply).
 
 RULES_DEPOSIT = 10_000.0  # the card: deposit ≈ $10 000, 1 % = $100 (the journal has no deposit column)
 RULES_RISK_PCT = 1.0  # rule 1, % of the deposit
@@ -8129,8 +8134,19 @@ RULES_WEEK_NOTE = (
     "8 — куплений опціон: премія > 1 % депозиту; менше 24 год до експірації (08:00 UTC) — порушено завжди; за 1–3 доби — "
     "лише з тезою й ціллю, беззбитком у межах 1σ руху за реалізованою волою і IV ≤ 1.2 × RV: в імпорті з бірж тези й цілі "
     "немає, тож такі купівлі — «порушено», а спота й IV на час відкриття журнал не має (ці дві умови — «невідомо»). "
-    "Депозит — сьогоднішні $10 000 для всіх тижнів. 6, 7 і ліквідаційна половина 3 з журналу не перевіряються."
+    "Депозит — сьогоднішні $10 000 для всіх тижнів. Ліквідаційна половина 3 з журналу не перевіряється. "
+    "6 і 7 — окремими колонками, поза «Порушили», «P&L цих угод» і плиткою «За правилами». "
+    "6 — лише попередження: скільки лонгів в альтах відкрито без записаної тези; чи теза — причина поза графіком, код "
+    "не оцінює, тож «виконано» тут не буває, а угода без тези — не порушення (в імпорті з бірж тези немає ніколи). "
+    "7 — лише половина про усереднення: угода, відкрита, коли в журналі вже була відкрита угода того ж активу й боку з "
+    "входом, гіршим за новий (у лонга — вищим, у шорта — нижчим: та позиція була в збитку), тобто доливка в збиткову "
+    "позицію. «Порушено» — лише коли в обох рядків є "
+    "справжній час відкриття й вхід — ціна на момент відкриття (рядки /trade і journal_add); вхід імпорту з бірж — "
+    "середній за всі його fill, зокрема пізніші, а рядок Bybit без часу відкриття міг бути тоді відкритим — це "
+    "«невідомо». Доливки всередині однієї імпортованої угоди не видно взагалі. «Стоп не відсувати» не перевіряється: "
+    "журнал не зберігає переносів стопу."
 )
+RULES_WEEK_EXTRA_HEAD = ("6 · лонг в альті без тези (попередження)", "7 · усереднення збиткової (окремо)")
 
 
 def rules_option_expiry_ts(symbol: object) -> float | None:
@@ -8398,6 +8414,7 @@ def _rules_normalize(rows: list[dict]) -> list[dict]:
                 "entry": entry,
                 "notional": abs(size) * entry if coins and size is not None and entry is not None and entry > 0 else None,
                 "notional_upper": "import" in tags and ("binance" in tags or "hyperliquid" in tags),  # size = all opened
+                "imported": "import" in tags,  # a venue import: no thesis, entry = average of the opening fills
                 "stop": _num(t.get("stop")),
                 "target": _num(t.get("target")),
                 "thesis": rules_owner_thesis(t.get("thesis"), tags),
@@ -8511,12 +8528,15 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
     alt_n = _rules_alt_counts(xs, now_ts)
     notional_cap = dep * RULES_ALT_NOTIONAL_DEPOSITS
     alt_usd = _rules_alt_notionals(xs, now_ts)
+    avg = _rules_averaging_at_open(xs, now_ts)
     out = []
     for x in xs:
         r: dict[int, str] = {}
         long_opt = x["option"] and x["side"] == "long"
         premium = x["size"] * x["entry"] if long_opt and x["size"] is not None and x["entry"] is not None else None
         side_why = None if x["option"] else rules_wrong_side(x["side"], x["entry"], x["stop"], x["target"])
+        th = x["thesis"]
+        alt_thesis = isinstance(th, str) and bool(th.strip()) if _rules_is_alt(x) and x["side"] == "long" else None
         if long_opt:
             r[1] = "unknown" if premium is None else "ok" if premium <= risk_cap * (1 + 1e-9) else "violated"
         elif x["option"] or None in (x["stop"], x["size"], x["entry"]) or rules_wrong_side(x["side"], x["entry"], x["stop"], None):
@@ -8584,8 +8604,53 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
                 "big_premium": big,
                 "wrong_side": side_why,
                 "pause": pause,
+                "alt_long_thesis": alt_thesis,
+                "imported": x["imported"],
+                "averaging": avg[x["i"]][0],
+                "averaging_into": avg[x["i"]][1],
             }
         )
+    return out
+
+
+def _rules_averaging_at_open(xs: list[dict], now_ts: float) -> dict[int, tuple[str, list]]:
+    """Copy of analytics.rules_check._averaging_at_open: rule 7's averaging half at each opening, {row index: (status,
+    ids averaged into)}; violated only with real opening times and entries that are prices at the opening (no import)."""
+    groups: dict[tuple[str, bool, str], list[dict]] = {}
+    for x in xs:
+        if not x["option"] and x["base"] and x["side"] in ("long", "short"):
+            groups.setdefault((x["base"], x["hip3"], x["side"]), []).append(x)
+    out: dict[int, tuple[str, list]] = {x["i"]: ("na", []) for x in xs}
+    for g in groups.values():
+        g = sorted(g, key=lambda x: (x["opened"], x["i"]))
+        for x in g:
+            sign = 1.0 if x["side"] == "long" else -1.0
+            new = x["entry"] if x["entry"] is not None and x["entry"] > 0 else None
+            worse: list = []
+            n_unknown = n_better = 0
+            for y in g:
+                if y is x:
+                    continue
+                if not x["open_known"]:  # opened at some time before its close: any row not opened after it may overlap
+                    if not (y["open_known"] and y["opened"] >= x["closed"]):
+                        n_unknown += 1
+                    continue
+                t = x["opened"]
+                if not y["open_known"]:  # opened at some time before its close: maybe open at t
+                    n_unknown += 1 if y["closed"] > t else 0
+                    continue
+                held = y["closed"] > t if y["closed"] is not None else t <= max(float(now_ts), y["opened"])
+                if y["opened"] > t or not held:
+                    continue
+                e = y["entry"] if y["entry"] is not None and y["entry"] > 0 else None
+                if y["opened"] == t or x["imported"] or y["imported"] or e is None or new is None:
+                    n_unknown += 1
+                elif sign * (e - new) > 0:
+                    worse.append(y["id"])
+                else:
+                    n_better += 1
+            st = "violated" if worse else "unknown" if n_unknown else "ok" if n_better else "na"
+            out[x["i"]] = (st, worse)
     return out
 
 
@@ -8614,6 +8679,11 @@ def rules_weekly(rows: list[dict], now_ts: float, dep: float = RULES_DEPOSIT) ->
         pnls = [c["pnl"] for c in bad if c["pnl"] is not None]
         pnls_approx = [c["pnl"] for c in bad_approx if c["pnl"] is not None]
         alts = [c["alt_longs"] for c in cs if c["alt_longs"] is not None]
+        r6 = [c for c in cs if c["alt_long_thesis"] is not None]
+        r6_no = [c for c in r6 if not c["alt_long_thesis"]]
+        avg = [c["averaging"] for c in cs]
+        v7, u7 = avg.count("violated"), avg.count("unknown")
+        pnls7 = [c["pnl"] for c in cs if c["averaging"] == "violated" and c["pnl"] is not None]
         out.append(
             {
                 "week": wk,
@@ -8632,6 +8702,16 @@ def rules_weekly(rows: list[dict], now_ts: float, dep: float = RULES_DEPOSIT) ->
                 "pnl_violating": sum(pnls) if pnls else None,
                 "n_violating_approx": len(bad_approx),
                 "pnl_violating_approx": sum(pnls_approx) if pnls_approx else None,
+                "r6_alt_longs": len(r6),
+                "r6_no_thesis": len(r6_no),
+                "r6_no_thesis_import": sum(1 for c in r6_no if c["imported"]),
+                "r7_averaging": {
+                    "status": _rules_status(v7, v7 + avg.count("ok"), u7),
+                    "violated": v7,
+                    "checked": v7 + avg.count("ok"),
+                    "unknown": u7,
+                },
+                "pnl_averaging": sum(pnls7) if pnls7 else None,
             }
         )
     return out
@@ -8824,15 +8904,28 @@ def block_rules_pre(
     return f"<section>{_h2('Правила власника перед угодою', 'rules_pre')}{''.join(rows)}<p class='note'>{_e(note)}</p></section>"
 
 
-def _rule_cell(w: dict, n: int) -> str:
-    r = w["rules"][n]
+def _rule_counts(r: dict) -> str:
+    """«v з k · невідомо u» of one rule's weekly counts {status, violated, checked, unknown}."""
     st, v, k, u = r["status"], r["violated"], r["checked"], r["unknown"]
     if st == "na":
-        main = "<span class='mut'>—</span>"
-    elif st == "unknown":
-        main = f"<span class='mut'>невідомо ({u})</span>"
-    else:
-        main = f"<span class='{'bad' if v else 'ok'}'>{v} з {k}</span>" + (f" <span class='mut'>· невідомо {u}</span>" if u else "")
+        return "<span class='mut'>—</span>"
+    if st == "unknown":
+        return f"<span class='mut'>невідомо ({u})</span>"
+    return f"<span class='{'bad' if v else 'ok'}'>{v} з {k}</span>" + (f" <span class='mut'>· невідомо {u}</span>" if u else "")
+
+
+def _rule67_cells(w: dict) -> str:
+    """Rule 6 (alt longs without a recorded thesis: a warning, never «виконано») and rule 7's averaging half (with the
+    P&L of the trades that averaged), outside «Порушили»."""
+    n, no, imp = w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]
+    six = "<span class='mut'>—</span>" if not n else f"{no} з {n}" + (f"<br><span class='mut'>з них імпорт {imp}</span>" if imp else "")
+    r7, pnl = w["r7_averaging"], w["pnl_averaging"]
+    seven = _rule_counts(r7) + (f"<br><span class='mut'>P&amp;L {_e(_usd(pnl, True))}</span>" if r7["violated"] and pnl is not None else "")
+    return f"<td class='num'>{six}</td><td class='num'>{seven}</td>"
+
+
+def _rule_cell(w: dict, n: int) -> str:
+    main = _rule_counts(w["rules"][n])
     extra = []
     if n == 2 and w.get("max_alt_longs") is not None:
         extra.append(f"макс. одночасно {w['max_alt_longs']}")
@@ -8860,11 +8953,11 @@ def block_rules_week(rows: list[dict] | None, now: float) -> str:
     weeks = rules_weekly(rows, now)
     if not weeks:
         return _empty("Відкритих чи закритих угод з часом відкриття немає: перевіряти нема що.")
-    head = "".join(f"<th>{_e(t)}</th>" for _, t in RULES_WEEK_HEAD)
+    head = "".join(f"<th>{_e(t)}</th>" for _, t in RULES_WEEK_HEAD) + "".join(f"<th>{_e(t)}</th>" for t in RULES_WEEK_EXTRA_HEAD)
     out = [f"<div class='scroll'><table><tr><th>Тиждень</th><th>Угод</th>{head}<th>Порушили</th><th>P&amp;L цих угод</th></tr>"]
     for w in weeks[:RULES_WEEKS]:
         pnl, n_ax, pnl_ax = w["pnl_violating"], w["n_violating_approx"], w["pnl_violating_approx"]
-        cells = "".join(f"<td class='num'>{_rule_cell(w, n)}</td>" for n, _ in RULES_WEEK_HEAD)
+        cells = "".join(f"<td class='num'>{_rule_cell(w, n)}</td>" for n, _ in RULES_WEEK_HEAD) + _rule67_cells(w)
         ax_n = f"<br><span class='mut'>+ наближено {n_ax}</span>" if n_ax else ""
         ax_pnl = f"<br><span class='mut'>наближені {_usd(pnl_ax, True)}</span>" if n_ax and pnl_ax is not None else ""
         out.append(
@@ -8890,6 +8983,13 @@ def block_rules_week(rows: list[dict] | None, now: float) -> str:
             else ""
         )
         + (f" Показано {RULES_WEEKS} останніх тижнів з {len(weeks)}." if len(weeks) > RULES_WEEKS else "")
+    )
+    r6_n, r6_no = sum(w["r6_alt_longs"] for w in weeks), sum(w["r6_no_thesis"] for w in weeks)
+    r7 = [w["r7_averaging"] for w in weeks]
+    total += (
+        f" Окремо (не в «Порушили»): правило 7, усереднення — порушили {sum(r['violated'] for r in r7)} з "
+        f"{sum(r['checked'] for r in r7)} перевірених, невідомо {sum(r['unknown'] for r in r7)}; правило 6 — лонгів в альтах "
+        f"без записаної тези {r6_no} з {r6_n} (попередження, не порушення)."
     )
     out.append(f"<p class='note'>{_e(total)}</p><p class='note'>{_e(RULES_WEEK_NOTE)}</p>")
     return "".join(out)

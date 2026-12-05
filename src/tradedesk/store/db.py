@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import json
 import sqlite3
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1978,6 +1978,33 @@ class Store:
         cur = await self.conn.execute(sql, params)
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def liquidations_last_ts(self, *, until_ts: int, venue: str | None = None) -> Any:
+        """``ts`` (unix s) of the newest stored liquidation in 0 .. ``until_ts``, for one venue or all (any symbol), or
+        None when there is none. Rows stamped after ``until_ts`` (clock skew, another writer) are not counted; a text or
+        blob ts sorts above every number in SQLite and fails ``<=``, so the result is a number or None."""
+        where = ["ts >= 0", "ts <= ?"]
+        params: list[Any] = [until_ts]
+        if venue:
+            where.append("venue = ?")
+            params.append(venue)
+        cur = await self.conn.execute("SELECT MAX(ts) FROM liquidations WHERE " + " AND ".join(where), params)
+        row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def liquidation_stream_last_hour(self, *, until_ts: int, exchanges: Sequence[str] | None = None) -> Any:
+        """Start (unix s) of the newest UTC hour in 0 .. ``until_ts`` in which ``liquidation_stream_hour`` shows an open
+        connection (connected_s > 0) for ``exchanges`` (None = any; () = none, nothing is read), or None."""
+        if exchanges is not None and not exchanges:
+            return None
+        where = ["hour_ts >= 0", "hour_ts <= ?", "typeof(connected_s) IN ('integer', 'real')", "connected_s > 0"]
+        params: list[Any] = [until_ts]
+        if exchanges:
+            where.append(f"exchange IN ({','.join('?' * len(exchanges))})")
+            params.extend(exchanges)
+        cur = await self.conn.execute("SELECT MAX(hour_ts) FROM liquidation_stream_hour WHERE " + " AND ".join(where), params)
+        row = await cur.fetchone()
+        return row[0] if row else None
 
     # ---------- positions ----------
 

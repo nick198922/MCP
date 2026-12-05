@@ -157,7 +157,7 @@ async def test_liquidations_summary_skips_a_corrupt_row_instead_of_raising(rt, b
 
 
 async def test_liquidations_summary_only_corrupt_rows_is_not_ok(rt):
-    # An all-corrupt window must not read as "no liquidations" (the empty window stays ok=true, test_liquidations.py).
+    # An all-corrupt window must not read as "no liquidations" (an empty window with older rows is ok=true, test_liquidations.py).
     await _liqs(rt, ["abc", b"\x00"])
     env = await _call(build_server(rt)[0], "liquidations_summary", window_minutes=10)
     assert env["ok"] is False and env["data"] is None

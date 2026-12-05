@@ -1208,14 +1208,138 @@ async def _rt(state, tmp_path) -> Runtime:
     return rt
 
 
-async def test_liquidations_summary_empty_window(state, tmp_path):
+async def test_liquidations_summary_nothing_collected_is_not_ok(state, tmp_path):
+    # BACKLOG 6.53: an empty store answered ok=true "count 0", the same as a quiet window. A row of another venue, one
+    # stamped in the future (clock skew) and one with a text ts do not count as collected for the venue asked.
     rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
     srv, _ = build_server(rt)
     try:
         env = await _call(srv, "liquidations_summary", window_minutes=10)
-        assert env["ok"] is True
+        assert env["ok"] is False and env["data"] is None
+        (m,) = env["missing"]
+        assert m["field"] == "liquidations" and m["reason"] == "data_unavailable"
+        assert "nothing collected" in m["detail"] and "any venue" in m["detail"]
+        await rt.store.init()  # the session's lifespan closed the store
+        await rt.store.insert_liquidations([_liq_row(now_ts - 3600, "bybit"), _liq_row(now_ts + 600, "okx")])
+        await rt.store.conn.execute(
+            "INSERT INTO liquidations (ts, venue, symbol, side, qty, price, notional_usd) VALUES ('abc','okx','X','buy',1,1,1)"
+        )
+        await rt.store.conn.commit()
+        okx = await _call(srv, "liquidations_summary", window_minutes=10, venue="okx")
+        assert okx["ok"] is False and "venue 'okx'" in okx["missing"][0]["detail"]
+        assert "collector off" in okx["missing"][0]["detail"]
+        # An id no row is stored under ('binance' is the collector job's name; the filter is case-sensitive) is named as
+        # unknown rather than blamed on the collector.
+        for bad in ("binance", "Bybit"):
+            env = await _call(srv, "liquidations_summary", window_minutes=10, venue=bad)
+            (m,) = env["missing"]
+            assert env["ok"] is False and m["detail"].startswith(f"unknown venue '{bad}'")
+            assert "binanceusdm, bybit, okx" in m["detail"] and "collector off" not in m["detail"]
+        bybit = await _call(srv, "liquidations_summary", window_minutes=10, venue="bybit", symbol="ETHUSDT")
+        assert bybit["ok"] is True and bybit["data"]["count"] == 0 and bybit["data"]["last_stored_ts"] == now_ts - 3600
+    finally:
+        await rt.aclose()
+
+
+async def _open_hour(rt, exchange: str, hour_ts: int, connected_s: float = 3000.0) -> None:
+    await rt.store.add_liquidation_stream_hours(exchange, {hour_ts: {"connected_s": connected_s, "frames": 10}})
+
+
+async def test_liquidations_summary_quiet_window_has_no_staleness_warning(state, tmp_path):
+    # A Bybit row 40 min ago, the link open this hour: a normal quiet 10-minute window (Bybit's venue-wide gaps reached
+    # 2.8 h in our store), so ok=true, count 0, the newest row's time and no warning.
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    await rt.store.insert_liquidations([_liq_row(now_ts - 2400, "bybit"), _liq_row(now_ts - 30, "okx")])
+    await _open_hour(rt, "bybit", now_ts // 3600 * 3600)
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=10, venue="bybit")
+        assert env["ok"] is True and env["missing"] == [] and env["warnings"] == []
         d = env["data"]
-        assert d["count"] == 0 and d["total_notional_usd"] == 0.0
+        assert d["count"] == 0 and d["imbalance"] is None and d["total_notional_usd"] == 0.0
+        assert d["last_stored_ts"] == now_ts - 2400 and d["last_link_hour_ts"] == now_ts // 3600 * 3600
+        # The symbol filter is ignored for the check: OKX has a row inside the window, only ETH is quiet.
+        okx = await _call(srv, "liquidations_summary", window_minutes=10, venue="okx", symbol="ETH-USDT-SWAP")
+        assert okx["ok"] is True and okx["data"]["last_stored_ts"] == now_ts - 30 and okx["warnings"] == []
+        assert okx["data"]["last_link_hour_ts"] is None
+    finally:
+        await rt.aclose()
+
+
+async def test_liquidations_summary_stale_feed_without_journal_warns(state, tmp_path):
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    await rt.store.insert_liquidations([_liq_row(now_ts - 3 * 86400, "binanceusdm"), _liq_row(now_ts - 5 * 3600, "bybit")])
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=60)
+        assert env["ok"] is True and env["data"]["count"] == 0 and env["missing"] == []
+        assert env["data"]["last_stored_ts"] == now_ts - 5 * 3600 and env["warnings"] == []  # 5 h: under the 6 h threshold
+        old = await _call(srv, "liquidations_summary", window_minutes=60, venue="binanceusdm")
+        assert old["ok"] is True and old["data"]["last_stored_ts"] == now_ts - 3 * 86400
+        (w,) = old["warnings"]
+        assert w.startswith("No liquidation stored for venue 'binanceusdm' for 3.0 days (newest row at 2026-10-07 13:07 UTC)")
+        assert "cannot be told apart from rows alone" in w
+    finally:
+        await rt.aclose()
+
+
+async def test_liquidations_summary_journal_tells_stopped_from_quiet(state, tmp_path):
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    hour = now_ts // 3600 * 3600
+    await rt.store.insert_liquidations([_liq_row(now_ts - 4 * 3600, "binanceusdm"), _liq_row(now_ts - 7 * 3600, "bybit")])
+    await _open_hour(rt, "binance", hour - 4 * 3600)  # the link last open four hours ago: stopped
+    await _open_hour(rt, "bybit", hour)  # open this hour, no row for 7 h: up, but nothing came
+    await _open_hour(rt, "okx", hour + 7200)  # a future hour (clock skew, another writer) is not read
+    await _open_hour(rt, "binance", hour, connected_s=0.0)  # failed connects only: not an open link
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=60, venue="binanceusdm")
+        assert env["ok"] is True and env["data"]["last_link_hour_ts"] == hour - 4 * 3600
+        (w,) = env["warnings"]
+        assert "for 4.0 h" in w and "no open link after 2026-10-10 10:00 UTC" in w and "looks stopped" in w
+        # A 24 h window with a symbol filter holds the venue's 4 h old row, but the link is down: part of it is uncovered.
+        part = await _call(srv, "liquidations_summary", window_minutes=1440, venue="binanceusdm", symbol="ETHUSDT")
+        assert part["ok"] is True and part["data"]["count"] == 0
+        (w,) = part["warnings"]
+        assert w.startswith("The window is not fully covered for venue 'binanceusdm'") and "looks stopped" in w
+        up = await _call(srv, "liquidations_summary", window_minutes=60, venue="bybit")
+        assert up["data"]["last_link_hour_ts"] == hour
+        (w,) = up["warnings"]
+        assert "for 7.0 h" in w and "link open in the hour from 2026-10-10 13:00 UTC" in w and "quiet market" in w
+        assert "stream was up" not in w
+        # Every venue: the newest row (Binance, 4 h) and the newest open hour of any job (Bybit's; OKX's is in the future).
+        every = await _call(srv, "liquidations_summary", window_minutes=60)
+        assert every["data"]["last_stored_ts"] == now_ts - 4 * 3600 and every["data"]["last_link_hour_ts"] == hour
+        assert every["warnings"] == []
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.parametrize("method", ["liquidations_last_ts", "liquidation_stream_last_hour"])
+async def test_liquidations_summary_extra_read_failure_goes_to_missing(state, tmp_path, monkeypatch, method):
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    await rt.store.insert_liquidations([_liq_row(now_ts - 3600, "bybit")])
+
+    async def boom(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(rt.store, method, boom)
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=10)
+        assert env["ok"] is True and env["data"]["count"] == 0
+        (m,) = env["missing"]
+        assert m["reason"] == "backend_error" and "disk I/O error" in m["detail"]
+        assert len(env["warnings"]) == 1
+        if method == "liquidations_last_ts":
+            assert m["field"] == "last_stored_ts" and env["data"]["last_stored_ts"] is None
+        else:
+            assert m["field"] == "last_link_hour_ts" and env["data"]["last_stored_ts"] == now_ts - 3600
     finally:
         await rt.aclose()
 

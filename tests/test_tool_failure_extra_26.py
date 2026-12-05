@@ -7,8 +7,8 @@ and touch_probability. Their failing-SELECT, corrupt-row and float-limit cases a
 envelope comes back. This file pins, per tool, what that envelope says:
   - store switched off (`db_path=""`): ok=false, `missing: store` (config), no provider call;
   - store that cannot be opened (`Store.init()` raises): ok=false, `missing: store` (backend_error);
-  - freshly migrated, empty store: ok=false with `data_unavailable` for the tool's table (liquidations_summary keeps its
-    documented ok=true "no liquidations in the window"; rules_test reads a metric without rows as null, falsy);
+  - freshly migrated, empty store: ok=false with `data_unavailable` for the tool's table (liquidations_summary too since
+    2026-12-05: "nothing collected"; rules_test reads a metric without rows as null, falsy);
   - every HTTP request 500 and every ccxt call failing, with valid stored data: the store tools answer ok=true without
     touching a provider (they have none), and touch_probability (no store, no provider) answers as well.
 Plus event_study's events query failing (only its bars query had a test), and event_study on events whose bar windows
@@ -165,14 +165,16 @@ async def test_empty_store_is_not_ok(tmp_path, calls, tool):
     assert _missing(env, EMPTY_FIELD[tool], "data_unavailable")
 
 
-async def test_liquidations_summary_empty_store_is_an_empty_window(tmp_path, calls):
-    # Documented (test_liquidations.py): a window without liquidations is ok=true with count 0, not a failure.
+async def test_liquidations_summary_empty_store_is_not_ok(tmp_path, calls):
+    # Until 2026-12-05 an empty store answered ok=true "count 0", like a quiet window (BACKLOG 6.53); a window without
+    # liquidations is still ok=true when older rows exist (test_liquidations.py).
     rt = await _runtime(tmp_path, calls)
     try:
         env = await _call(rt, "liquidations_summary", window_minutes=10)
     finally:
         await rt.aclose()
-    assert env["ok"] is True and env["data"]["count"] == 0 and env["data"]["imbalance"] is None and env["missing"] == []
+    assert env["ok"] is False and env["data"] is None and calls == []
+    assert _missing(env, "liquidations", "data_unavailable", "nothing collected")
 
 
 async def test_rules_test_empty_store(tmp_path, calls):

@@ -1806,7 +1806,9 @@ class Store:
                 float(r["qty"]),
                 float(r["price"]),
                 float(r["notional_usd"]),
-                r.get("qty_src"),  # Binance: 'z' / 'q'; NULL = not marked (other venues, Binance rows of the old parser)
+                # Binance: 'z' / 'q' (COIN-M: 'z:coinm' / 'q:coinm', converted from contracts); NULL = not marked
+                # (other venues, Binance rows of the old parser)
+                r.get("qty_src"),
             )
             for r in rows
         ]

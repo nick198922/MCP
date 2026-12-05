@@ -287,12 +287,30 @@ async def _consume_liquidation_stream(rt: "Runtime", stream) -> int:
 
 
 async def _collect_liquidations_binance(rt: "Runtime", stats: Any = None) -> int:
-    """Open the Binance !forceOrder@arr stream for a bounded window (reconnecting inside it; ``stats``: StreamStats)."""
-    from ..providers.liquidations import binance_liquidation_stream  # noqa: PLC0415
+    """Open the Binance !forceOrder@arr stream for a bounded window (reconnecting inside it; ``stats``: StreamStats).
+
+    The stream also carries COIN-M liquidations sized in contracts, so the COIN-M contract sizes are read first
+    (dapi ``exchangeInfo``, cached 1 h). Without them the run still stores the USD-M rows and drops the COIN-M ones
+    (logged), rather than storing contracts as coins."""
+    from ..core.errors import ProviderError  # noqa: PLC0415
+    from ..providers.liquidations import binance_coinm_contract_sizes, binance_liquidation_stream  # noqa: PLC0415
 
     s = rt.settings
+    try:
+        info = (await rt.exchanges.public_get("binance", "dapiPublicGetExchangeInfo", {}, ttl=3600)).data
+    except ProviderError as e:
+        info = None
+        log.warning(
+            "Binance COIN-M contract sizes unavailable, COIN-M liquidations dropped this run: %s", e, extra={"job": "liquidations:binance"}
+        )
+    sizes = binance_coinm_contract_sizes(info)
+    if info is not None and not sizes:
+        log.warning(
+            "Binance COIN-M exchangeInfo held no contract sizes, COIN-M liquidations dropped this run",
+            extra={"job": "liquidations:binance"},
+        )
     return await _consume_liquidation_stream(
-        rt, binance_liquidation_stream(max_seconds=float(s.collect_liquidations_window_seconds), stats=stats)
+        rt, binance_liquidation_stream(coinm_sizes=sizes, max_seconds=float(s.collect_liquidations_window_seconds), stats=stats)
     )
 
 

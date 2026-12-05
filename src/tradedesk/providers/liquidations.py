@@ -77,8 +77,9 @@ def binance_coinm_contract_sizes(exchange_info: Any) -> dict[str, float]:
 
     Live 2026-12-05 (tests/fixtures/binance_coinm_exchange_info_2026-12-05.json): 30 symbols, quoteAsset USD,
     contractSize 100 for BTC, 10 for the others. Rows not quoted in USD or without a positive finite size are left
-    out; for them the parser falls back to the static table by base coin (a base missing there is dropped). Anything
-    else than the documented shape gives an empty mapping."""
+    out. For such a symbol the parser takes the static table by base coin when it looks like COIN-M (*USD_PERP /
+    *USD_YYMMDD; dropped if the base is not in the table either); any other symbol is not taken as COIN-M and is
+    stored as a linear row. Anything else than the documented shape gives an empty mapping."""
     symbols = exchange_info.get("symbols") if isinstance(exchange_info, dict) else None
     sizes: dict[str, float] = {}
     for s in symbols if isinstance(symbols, list) else []:

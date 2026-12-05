@@ -316,6 +316,31 @@ def test_uncovered_ticker_on_listed_chain_never_earns_a_pass():
     assert verdicts[("none", 1)] == verdicts[("true", 1)] == ("fail", pytest.approx(0.005))
 
 
+def test_native_eth_at_zero_address_counts_like_weth():
+    """Review 2026-12-04 dex-unlisted-symbol, remark 2: a quiet TKN / native ETH (0x0) pool was likely_fake True and
+    left out of liquidity_to_mcap, while the same pool against canonical WETH counted. Now both count alike; a fake
+    ticker at 0x0 (USDC) and the chain-blind label on avalanche stay excluded."""
+    from tradedesk.analytics.dex import summarise_pairs
+
+    zero = "0x0000000000000000000000000000000000000000"
+    native = {**FAKE_USDT_PAIR, "quoteToken": {"address": zero, "symbol": "ETH"}}
+    weth = {**FAKE_USDT_PAIR, "quoteToken": {"address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "symbol": "WETH"}}
+    results = {}
+    for name, pool in (("native", native), ("weth", weth)):
+        pairs = summarise_pairs([pool], chain="ethereum", limit=100)["pairs"]
+        assert pairs[0]["likely_fake"] is False, name
+        liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(pairs, TKN)
+        c = by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]
+        results[name] = (liq, mcap, n_fake, n_unverifiable, c["verdict"], c["value"])
+    assert results["native"] == results["weth"] == (5_000_000.0, 10_000_000, 0, 0, "pass", 0.5)
+    usdc0 = {**FAKE_USDT_PAIR, "quoteToken": {"address": zero, "symbol": "USDC"}}
+    pairs = summarise_pairs([usdc0], chain="ethereum", limit=100)["pairs"]
+    assert pairs[0]["likely_fake"] is True and cr.liquidity_from_pairs(pairs, TKN) == (None, None, 1, 0)
+    avax = {**native, "chainId": "avalanche"}
+    pairs = summarise_pairs([avax], chain="avalanche", limit=100)["pairs"]
+    assert pairs[0]["likely_fake"] is None and cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
+
+
 def test_top10_without_usable_shares_is_unknown():
     c = by_name(assess(clean_token(holders=[{"address": "0x" + "3" * 40, "percent": ""}])))["top10_holders"]
     assert c["verdict"] == "unknown" and c["value"] is None

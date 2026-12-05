@@ -459,6 +459,82 @@ def test_canonical_symbols_match_lists_and_major_symbols():
     assert not {"LINK", "DOGE", "XRP", "ADA", "AVAX", "TRX", "TON", "MATIC", "POL", "SUI", "HYPE"} & covered
 
 
+# Live DexScreener Uniswap v4 pools with the native coin at the zero address, 2026-12-05 (see `_source` in the file).
+DEX_NATIVE0 = json.loads((FIX / "dexscreener_native_zero_address_2026-12-05.json").read_text())
+ZERO = "0x0000000000000000000000000000000000000000"
+
+
+def _native0(prefix: str) -> dict:
+    return copy.deepcopy(next(p for p in DEX_NATIVE0["pairs"] if p["pairAddress"].startswith(prefix)))
+
+
+def test_native_zero_address_fixture_shape():
+    """What the live sample shows: 0x0 under "ETH" on ethereum and base, "BNB" on bsc, and the chain-blind label on
+    avalanche ("ETH" at ~$5, i.e. native AVAX); no zero-address pool that day met the >= $1M / < 1 % pattern."""
+    from tradedesk.analytics.dex import MAX_TURNOVER, MIN_LIQUIDITY_USD
+
+    native = {}
+    for p in DEX_NATIVE0["pairs"]:
+        side = p["baseToken"] if p["baseToken"]["address"] == ZERO else p["quoteToken"]
+        assert side["address"] == ZERO and "v4" in p["labels"]
+        native.setdefault(p["chainId"], set()).add(side["symbol"])
+        assert not (p["liquidity"]["usd"] >= MIN_LIQUIDITY_USD and p["volume"]["h24"] / p["liquidity"]["usd"] < MAX_TURNOVER)
+    assert native == {"ethereum": {"ETH"}, "base": {"ETH"}, "bsc": {"BNB"}, "avalanche": {"ETH"}}
+    assert float(_native0("0x6874d3d2b9")["priceUsd"]) < 10  # avalanche "ETH" is AVAX-priced
+    assert summarise_pairs(DEX_NATIVE0["pairs"])["likely_fake_count"] == 0
+
+
+def test_native_coin_at_zero_address_is_not_fake():
+    """Review 2026-12-04 dex-unlisted-symbol, remark 2: the real native coin at 0x0 got likely_fake True once its pool
+    was quiet and >= $1M. Live thin pools (weETH/ETH 0.13 %, base ETH/USDC 0.0002 % turnover) scaled to $2M liquidity
+    at the same turnover: the native side is not flagged (was True)."""
+    for prefix, chain in (("0xa2aa16b458", "ethereum"), ("0xfead056987", "base"), ("0xa77d89e40d", "bsc")):
+        p = _native0(prefix)
+        turnover = p["volume"]["h24"] / p["liquidity"]["usd"]
+        p["liquidity"]["usd"] = 2e6
+        p["volume"]["h24"] = 2e6 * min(turnover, 0.005)
+        out = summarise_pairs([p])
+        assert out["pairs"][0]["chain"] == chain
+        assert out["pairs"][0]["likely_fake"] is False and out["likely_fake_count"] == 0, prefix
+    assert likely_fake("ETH", 3e8, 2e6, chain="ethereum", address=ZERO) == (False, None)
+    assert likely_fake(" eth", 3e8, 2e6, chain=" Base ", address=f" {ZERO} ") == (False, None)  # case and space
+    assert likely_fake("BNB", 3e8, 2e6, chain="bsc", address=ZERO) == (False, None)
+
+
+def test_zero_address_exemption_is_native_ticker_and_listed_chain_only():
+    # Any other ticker at 0x0 is checked as before: True where the chain's list covers it, null where it does not.
+    for sym, chain in [("USDC", "ethereum"), ("WETH", "ethereum"), ("USDT", "ethereum"), ("WETH", "base"), ("USDC", "base")]:
+        assert likely_fake(sym, 3e8, 2e6, chain=chain, address=ZERO)[0] is True, (sym, chain)
+    assert likely_fake("WBNB", 3e8, 2e6, chain="bsc", address=ZERO)[0] is True
+    assert likely_fake("ETH", 3e8, 2e6, chain="bsc", address=ZERO)[0] is True  # bsc's native is BNB
+    assert likely_fake("BNB", 3e8, 2e6, chain="ethereum", address=ZERO)[0] is None  # not covered on ethereum
+    # Chains left out keep the old verdict: arbitrum (no zero-address pool seen) True, avalanche (no list) null.
+    assert likely_fake("ETH", 3e8, 2e6, chain="arbitrum", address=ZERO)[0] is True
+    assert likely_fake("ETH", 3e8, 2e6, chain="avalanche", address=ZERO)[0] is None
+    assert likely_fake("ETH", 3e8, 2e6, address=ZERO)[0] is True  # no chain: the bare rule
+    # A near-zero address is an ordinary contract address, not the native coin.
+    assert likely_fake("ETH", 3e8, 2e6, chain="ethereum", address="0x" + "0" * 39 + "1")[0] is True
+    # A pool with real native ETH can still be flagged through its other side.
+    p = _native0("0xa2aa16b458")  # weETH / ETH(0x0)
+    p["baseToken"] = {"address": "0x" + "ab" * 20, "symbol": "USDC", "name": "USD Coin"}
+    p["liquidity"]["usd"], p["volume"]["h24"] = 2e6, 1e3
+    row = summarise_pairs([p])["pairs"][0]
+    assert row["likely_fake"] is True and row["likely_fake_reason"].startswith("symbol USDC")
+
+
+async def test_dex_pairs_native_zero_address_tool():
+    pools = [_native0("0xa2aa16b458"), _native0("0x6874d3d2b9")]
+    for p in pools:
+        p["liquidity"]["usd"], p["volume"]["h24"] = 2e6, 1e3
+    env = await call(make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": pools})), "dex_pairs", addresses=[ZERO])
+    assert env["ok"] is True
+    by_chain = {p["chain"]: p for p in env["data"]["pairs"]}
+    assert by_chain["ethereum"]["likely_fake"] is False  # native ETH at 0x0 on ethereum
+    assert by_chain["avalanche"]["likely_fake"] is None  # no list for avalanche: unchanged
+    assert env["data"]["likely_fake_count"] == 0 and env["data"]["likely_fake_unverifiable_count"] == 1
+    assert not any("look like fake-ticker pools" in w for w in env["warnings"])
+
+
 def test_parse_pair_listed_chain_uncovered_side_and_precedence():
     link = "0x" + "1" * 40  # stands in for any LINK address: ethereum's list has none to compare with
     weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"

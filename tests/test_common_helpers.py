@@ -468,3 +468,19 @@ def test_pm_scripts_use_the_shared_needs_fetch(name, tmp_path):
     mod._write(ok, {"n": 200, "step": 60, "pts": [{"t": 1_790_000_000 + i, "p": 0.1} for i in range(200)]})
     assert err.stat().st_size > 600 and ok.stat().st_size > 600
     assert mod._needs_fetch(err) and not mod._needs_fetch(ok)
+
+
+def test_pm_favorites_trades_file_skips_a_long_own_error_record(tmp_path, monkeypatch):
+    # favorites imports _needs_fetch from yes-calibration (review of item 561, note 2): a long {"error": ...} in its own
+    # cache must fall through to the intact yes-calibration file, not be returned as data
+    fav = __import__("verify_pm_favorites")
+    yes = tmp_path / "yes"
+    monkeypatch.setattr(fav, "YES_CACHE", yes)
+    mid, h = "0xabc123", 24
+    own, cal = fav.tpath(tmp_path / "fav", mid, h), fav.yes_tpath(yes, mid, h)
+    fav._write(own, {"error": LONG_ERR[:200], "trades": []})  # the favorites trades stage's error record
+    fav._write(cal, {"trades": [{"price": 0.93, "size": 10.0, "timestamp": 1_790_000_000}]})
+    assert own.stat().st_size > 600
+    assert fav.trades_file(tmp_path / "fav", mid, h) == cal
+    cal.unlink()  # no intact file anywhere: nothing to read, the pair is fetched again
+    assert fav.trades_file(tmp_path / "fav", mid, h) is None

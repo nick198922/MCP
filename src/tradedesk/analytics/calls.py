@@ -11,9 +11,13 @@ Rules, chosen to be conservative where daily bars hide the order of events:
   call's own day, a limit resting at the edge would have filled at the edge. Kept because the hour of the call is unknown (it may have
   been made with the price already in the zone);
 * the stop counts from the touch bar itself, the target only from the next bar; a bar that reaches both is a stop;
-* a touch bar that opens at or beyond the stop (long: open <= stop; short: open >= stop) is never entered at its open:
-  the price passed the zone and the stop before the bar (on a 24/7 perp only the first bar of the window can do this,
-  i.e. on the call's own day, which is not watched; later, only after a hole in the data). The call counts as a resting
+* a touch bar that opens at or beyond the stop (long: open <= stop; short: open >= stop) is never entered at its open.
+  For a zone meant as a limit this means the price had passed the zone and the stop before the bar (on a 24/7 perp
+  only the first bar of the window can do this, i.e. on the call's own day, which is not watched; later, only after a
+  hole in the data). There are no stop entries: a breakout call (long on a break above the market, short mirrored) is
+  read as such a limit and "touched" at once although its trigger may never have fired. With the stop between the
+  market and the zone it shows as stopped_before (-1R); with the stop beyond the market, or no stop, it is entered at the open.
+  Neither is the call's result: check such rows by hand. The call counts as a resting
   limit filled at the zone's near edge (long ``zone_high``, short ``zone_low``) and stopped at the stop, a loss of 1R:
   status ``stopped_before``, ``entry`` = that edge, ``closed_on`` = ``touched_on`` = the touch bar's day, ``result``
   from the edge to the stop; ``max_gain`` / ``max_drawdown`` follow the rules below from that entry. Worst case on

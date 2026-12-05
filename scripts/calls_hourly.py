@@ -14,6 +14,9 @@ Bars: 1h perps from Binance USD-M, Bybit, Gate, MEXC, OKX, Bitget, then KuCoin s
 as in the daily tracker (docs/calls); a single entry price within 0.5 % of the market at the call is a market order
 (authors quote the current price rounded). A call whose market has no bar within 2 h of the call (listed later) or whose
 entry is more than 50 % away from the first open (another token under the same ticker) is reported as no_data.
+There is no stop-entry type: a breakout call (long on a break above the market, short on a break below) is replayed as
+a limit and filled at the first open without its trigger (stopped_before, -1R, if the stop lies between the market and
+the entry); check all breakout rows by hand.
 """
 
 from __future__ import annotations

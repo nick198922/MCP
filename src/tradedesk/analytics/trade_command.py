@@ -5,15 +5,17 @@
     /trade BTC-31OCT26-90000-C long 1200 size 0.01 target 95000 thesis ...      (an option: entry = USD per coin)
 
 Grammar: ``/trade SYMBOL SIDE ENTRY`` (side may come first; ENTRY may be written ``@ 84000`` or ``@84000``) followed
-by keyword-value pairs in any order: ``size`` (required, native units, as journal_add), ``stop``, ``target`` and
-``thesis`` (the rest of the message, newlines kept). Ukrainian aliases are accepted (лонг / шорт, розмір, стоп,
-ціль, теза). Numbers are plain ASCII decimals with an optional ``k`` (x1000) suffix; a decimal comma is accepted
+by keyword-value pairs in any order: ``size`` (required, native units, as journal_add), ``stop``, ``target``, ``liq``
+(the liquidation price, a linear trade only: checked against rule 3 in the reply, never written to the journal) and
+``thesis`` (the rest of the message, newlines kept, so a ``liq`` after it is thesis text). Ukrainian aliases are
+accepted (лонг / шорт, розмір, стоп, ціль, ліквідація, теза). Numbers are plain ASCII decimals with an optional ``k`` (x1000) suffix; a decimal comma is accepted
 ("0,1"), a thousands comma is not ("84,000" is ambiguous and rejected), and a ``$`` prefix is allowed. An option's
 entry is USD per coin: a value below 1 must carry the ``$`` ("$0.4"), since a bare "0.012" is most likely the premium
 in BTC / ETH as Deribit shows it.
 
 Pure (no I/O). The text is untrusted: the parser is strict (an unknown word is an error rather than a guess), caps
-the length, drops control and format characters from the thesis, and only ever yields the journal_add fields. It
+the length, drops control and format characters from the thesis, and only ever yields the journal_add fields
+(``trade``) and, apart from them, the liquidation price for the reply (``liq``). It
 never reads or changes a limit and has nothing to do with orders. Errors are codes with an English detail; the
 Telegram handler words them for the owner.
 """
@@ -47,6 +49,9 @@ KEYWORDS = {
     "теза": "thesis",
     "entry": "entry",
     "вхід": "entry",
+    "liq": "liq",
+    "liquidation": "liq",
+    "ліквідація": "liq",
 }
 _SYMBOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9/:._-]{0,39}", re.ASCII)
 _NUM_RE = re.compile(r"\$?(\d+)(?:([.,])(\d+))?([kK])?", re.ASCII)
@@ -54,7 +59,7 @@ _TOKEN_RE = re.compile(r"\S+")
 
 
 def _err(code: str, detail: str, field: str | None = None) -> dict[str, Any]:
-    return {"ok": False, "trade": None, "error": code, "field": field, "detail": detail}
+    return {"ok": False, "trade": None, "liq": None, "error": code, "field": field, "detail": detail}
 
 
 def parse_number(token: str) -> float | None:
@@ -86,13 +91,15 @@ def _symbol(token: str) -> str | None:
 
 
 def parse_trade_command(text: object, now: float | None = None) -> dict[str, Any]:
-    """{ok, trade, error, field, detail}. ``trade`` (when ok) holds the journal_add fields: symbol, side, entry,
-    size, stop, target, thesis (None when not given). ``error`` codes: empty, not_trade_command, too_long,
-    missing_symbol, bad_symbol, missing_side, missing_entry, bad_number, missing_value, unknown_word, duplicate,
-    missing_size, stop_wrong_side, target_wrong_side, thesis_too_long, option_entry_in_coin (an option premium
-    below 1 without '$': most likely BTC / ETH as Deribit quotes it, while the journal wants USD per coin),
-    option_expired (the option's expiry is before ``now``; checked only when ``now``, unix s, is given). Never
-    raises."""
+    """{ok, trade, liq, error, field, detail}. ``trade`` (when ok) holds the journal_add fields: symbol, side, entry,
+    size, stop, target, thesis (None when not given). ``liq``: the liquidation price (USD) when given, else None;
+    not a journal field (the reply checks rule 3 with it, nothing stores it). ``error`` codes: empty,
+    not_trade_command, too_long, missing_symbol, bad_symbol, missing_side, missing_entry, bad_number, missing_value,
+    unknown_word, duplicate, missing_size, stop_wrong_side, target_wrong_side, liq_wrong_side (a long's liquidation
+    at or above the entry, a short's at or below), liq_not_linear (liq for an option), thesis_too_long,
+    option_entry_in_coin (an option premium below 1 without '$': most likely BTC / ETH as Deribit quotes it, while
+    the journal wants USD per coin), option_expired (the option's expiry is before ``now``; checked only when
+    ``now``, unix s, is given). Never raises."""
     if not isinstance(text, str) or not text.strip():
         return _err("empty", "empty message")
     if len(text) > MAX_TEXT:
@@ -143,7 +150,7 @@ def parse_trade_command(text: object, now: float | None = None) -> dict[str, Any
         tok, end = rest[i]
         key = KEYWORDS.get(tok.lower())
         if key is None:
-            return _err("unknown_word", f"unexpected word {tok[:20]!r}: use size / stop / target / thesis", None)
+            return _err("unknown_word", f"unexpected word {tok[:20]!r}: use size / stop / target / liq / thesis", None)
         if key in fields:
             return _err("duplicate", f"{key} given twice", key)
         if key == "thesis":
@@ -167,8 +174,8 @@ def parse_trade_command(text: object, now: float | None = None) -> dict[str, Any
         return _err("missing_entry", "no entry price", "entry")
     if "size" not in fields:
         return _err("missing_size", "no size (native units: coins / contracts)", "size")
-    entry, stop, target = fields["entry"], fields.get("stop"), fields.get("target")
-    for name, v in (("entry", entry), ("stop", stop), ("target", target)):
+    entry, stop, target, liq = fields["entry"], fields.get("stop"), fields.get("target"), fields.get("liq")
+    for name, v in (("entry", entry), ("stop", stop), ("target", target), ("liq", liq)):
         if v is not None and v > MAX_PRICE:
             return _err("bad_number", f"{name} above {MAX_PRICE:g}", name)
     if fields["size"] > MAX_SIZE:
@@ -185,6 +192,10 @@ def parse_trade_command(text: object, now: float | None = None) -> dict[str, Any
         return _err("stop_wrong_side", f"a {side} needs the stop {'below' if side == 'long' else 'above'} the entry", "stop")
     if target is not None and not is_option and sign * (target - entry) <= 0:
         return _err("target_wrong_side", f"a {side} needs the target {'above' if side == 'long' else 'below'} the entry", "target")
+    if liq is not None and is_option:
+        return _err("liq_not_linear", "liq is for a linear trade (perp), not an option", "liq")
+    if liq is not None and sign * (entry - liq) <= 0:
+        return _err("liq_wrong_side", f"a {side} is liquidated {'below' if side == 'long' else 'above'} the entry", "liq")
     trade = {
         "symbol": symbol,
         "side": side,
@@ -194,4 +205,4 @@ def parse_trade_command(text: object, now: float | None = None) -> dict[str, Any
         "target": target,
         "thesis": fields.get("thesis"),
     }
-    return {"ok": True, "trade": trade, "error": None, "field": None, "detail": "parsed"}
+    return {"ok": True, "trade": trade, "liq": liq, "error": None, "field": None, "detail": "parsed"}

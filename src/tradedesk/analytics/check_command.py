@@ -4,6 +4,7 @@
     /check BTC call premium 80 expiry 36h target 95000 thesis ...       an option purchase, expiry in hours / days
     /check BTC-31OCT26-90000-C premium 80 target 95000 thesis ...       the expiry from the option symbol
     /check SOL long 180 stop 170 target 200 risk 90 thesis ...          a linear trade (perp), risk in USD to the stop
+    /check SOL long 180 stop 170 target 200 risk 90 liq 150             ... with the liquidation price (rule 3)
     /check BTC long 84000 size 0.1 stop 82000 target 90000 thesis ...   a /trade line works as it is (except an
                                                                         option sale, which /check refuses)
 
@@ -11,17 +12,19 @@ Grammar: ``/check SYMBOL [SIDE | KIND] [ENTRY]`` (the side or kind word may come
 then keyword-value pairs in any order, ``thesis`` taking the rest of the message. SIDE is long / short (лонг /
 шорт); KIND is call / put / option (кол / пут / опціон) and makes it an option purchase on the underlying SYMBOL,
 as does an option symbol with a date (Deribit / Bybit, 'BTC-31OCT26-90000-C'), which needs no side word. Keywords:
-the /trade ones (size, stop, target, thesis, entry and their aliases) plus ``premium`` (премія: USD paid in total),
+the /trade ones (size, stop, target, liq, thesis, entry and their aliases) plus ``premium`` (премія: USD paid in total),
 ``risk`` (ризик: USD to the stop) and ``expiry`` (exp, експірація: hours or days to the delivery, '36h', '2d',
 '1.5d', '36г', '2д'). Numbers are analytics.trade_command.parse_number (positive ASCII decimals, 'k', '$').
 
 * An option is a purchase only (a sale's risk depends on a stop or wings the line cannot show): ``premium`` (a
   value below 1 only with '$': below that it is a premium in BTC / ETH) or ``entry`` + ``size`` (USD per coin, as
-  /trade, a value below 1 only with '$'); ``target`` is the underlying price; ``stop`` and ``risk`` are refused (the
-  risk of a bought option is its premium). The expiry comes from the symbol or from ``expiry``, never both; a kind
+  /trade, a value below 1 only with '$'); ``target`` is the underlying price; ``stop``, ``risk`` and ``liq`` are
+  refused (the risk of a bought option is its premium, and it is never liquidated). The expiry comes from the symbol or from ``expiry``, never both; a kind
   word that contradicts a dated symbol's C / P is an error.
 * A linear trade needs a side and an entry; ``size`` or ``risk`` (not both), and ``risk`` needs a ``stop`` (the
-  size is then risk / |entry - stop|); stop and target on the right side of the entry, as /trade.
+  size is then risk / |entry - stop|); stop and target on the right side of the entry, as /trade. ``liq`` (ліквідація:
+  the liquidation price the venue shows, optional) below the entry of a long, above that of a short; it is not a
+  journal field (as_journal_row leaves it out): rules_check.liquidation_check judges it in the reply.
 
 Pure (no I/O, time passed in). The text is untrusted: the parser is strict (an unknown word is an error rather than
 a guess), caps the length and drops control and format characters (bidi, zero-width, NUL) from the thesis with the
@@ -86,13 +89,14 @@ def _right_of(symbol: str) -> str | None:
 def parse_check_command(text: object, now: float) -> dict[str, Any]:
     """{ok, check, error, field, detail}. ``check`` (when ok): kind ('option' | 'linear'), symbol, right ('call' |
     'put' | None), side, entry, size (None when not given or derived), premium (USD, an option), risk (USD: the
-    premium of an option, risk or size x |entry - stop| of a linear trade, else None), stop, target, thesis,
-    expiry_ts (unix s, an option), expiry_from ('symbol' | 'text'). ``now`` is unix s. ``error`` codes: empty,
-    not_check_command, too_long, missing_symbol, bad_symbol, missing_side, missing_entry, bad_number, missing_value,
-    unknown_word, duplicate, missing_size, stop_wrong_side, target_wrong_side, thesis_too_long,
-    option_entry_in_coin, option_premium_in_coin, option_expired, option_sale, option_field, kind_conflict,
-    missing_premium, premium_and_entry, missing_expiry, expiry_conflict, bad_expiry, not_an_option, size_and_risk,
-    risk_needs_stop. Never raises."""
+    premium of an option, risk or size x |entry - stop| of a linear trade, else None), stop, target, liq (the
+    liquidation price of a linear trade, None when not given), thesis, expiry_ts (unix s, an option), expiry_from
+    ('symbol' | 'text'). ``now`` is unix s. ``error`` codes: empty, not_check_command, too_long, missing_symbol,
+    bad_symbol, missing_side, missing_entry, bad_number, missing_value, unknown_word, duplicate, missing_size,
+    stop_wrong_side, target_wrong_side, liq_wrong_side, liq_not_linear, thesis_too_long, option_entry_in_coin,
+    option_premium_in_coin, option_expired, option_sale, option_field, kind_conflict, missing_premium,
+    premium_and_entry, missing_expiry, expiry_conflict, bad_expiry, not_an_option, size_and_risk, risk_needs_stop.
+    Never raises."""
     if not isinstance(text, str) or not text.strip():
         return _err("empty", "empty message")
     if len(text) > MAX_TEXT:
@@ -188,17 +192,20 @@ def parse_check_command(text: object, now: float) -> dict[str, Any]:
                 premium_raw = raw
         i += 2
 
-    for name in ("entry", "stop", "target", "premium", "risk"):
+    for name in ("entry", "stop", "target", "premium", "risk", "liq"):
         if fields.get(name) is not None and fields[name] > MAX_PRICE:
             return _err("bad_number", f"{name} above {MAX_PRICE:g}", name)
     if fields.get("size") is not None and fields["size"] > MAX_SIZE:
         return _err("bad_number", f"size above {MAX_SIZE:g}", "size")
     entry, size, stop, target = fields.get("entry"), fields.get("size"), fields.get("stop"), fields.get("target")
+    liq = fields.get("liq")
     base = {"symbol": symbol, "stop": stop, "target": target, "thesis": fields.get("thesis")}
 
     if sym_expiry is not None or kind_word:
         if side == "short":
             return _err("option_sale", "only an option purchase is checked: a sale's risk needs a stop or wings", "side")
+        if liq is not None:
+            return _err("liq_not_linear", "liq is for a linear trade (perp): a bought option is never liquidated", "liq")
         for k in ("stop", "risk"):
             if k in fields:
                 return _err("option_field", f"{k} is not for a bought option: its risk is the premium", k)
@@ -236,6 +243,7 @@ def parse_check_command(text: object, now: float) -> dict[str, Any]:
             "size": size,
             "premium": premium,
             "risk": premium,
+            "liq": None,
             "expiry_ts": expiry_ts,
             "expiry_from": expiry_from,
         }
@@ -257,6 +265,8 @@ def parse_check_command(text: object, now: float) -> dict[str, Any]:
         return _err("stop_wrong_side", f"a {side} needs the stop {'below' if side == 'long' else 'above'} the entry", "stop")
     if target is not None and sign * (target - entry) <= 0:
         return _err("target_wrong_side", f"a {side} needs the target {'above' if side == 'long' else 'below'} the entry", "target")
+    if liq is not None and sign * (entry - liq) <= 0:
+        return _err("liq_wrong_side", f"a {side} is liquidated {'below' if side == 'long' else 'above'} the entry", "liq")
     risk = fields.get("risk")
     if risk is not None:
         size = risk / abs(entry - stop)  # type: ignore[operator]
@@ -271,6 +281,7 @@ def parse_check_command(text: object, now: float) -> dict[str, Any]:
         "size": size,
         "premium": None,
         "risk": risk,
+        "liq": liq,
         "expiry_ts": None,
         "expiry_from": None,
     }

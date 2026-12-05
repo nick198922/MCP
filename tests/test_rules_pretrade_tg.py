@@ -183,6 +183,77 @@ def _line(out, n):
     return next((x for x in out.split("\n") if x.startswith(f"Правило {n} ")), None)
 
 
+def _reply(text, journal):
+    return rp.build_reply(rp.parse_check_command(text, NOW)["check"], NOW, journal)
+
+
+def test_rule_3_liquidation_half_with_liq():
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 150", [])
+    assert _line(out, 3) == (
+        "Правило 3 · ліквідація ≥ 2 × стоп від входу, номінал альтів ≤ 2 депозитів: ✓ виконано — ліквідація 150 ✓: "
+        "від входу 3 × відстані до стопу (треба ≥ 2 ×); альти ✓: номінал цієї $1 620; разом з відкритими в журналі "
+        "позиціями в альтах $1 620 при межі $20 000."
+    )
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✓ виконано: 1, 2, 3, 4, 5</b>"  # both halves passed
+    # exactly 2x passes; a hair closer is violated, and the multiple never reads as the limit itself
+    assert statuses(_reply("/check SOL long 180 stop 170 target 200 risk 90 liq 160", []))["3"] == "✓ виконано"
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 160.01", [])
+    assert statuses(out)["3"] == "✗ порушено" and "від входу 1.99 × відстані до стопу" in out
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✗ порушено: 3</b>"
+    # BTC: no notional half, the line shows for the liquidation alone; the disclaimer keeps "2 і 4"
+    out = _reply("/check BTC short 84000 stop 85000 target 80000 size 0.1 liq 85500", [])
+    assert _line(out, 3) == (
+        "Правило 3 · ліквідація ≥ 2 × стоп від входу: ✗ порушено — ліквідація 85 500 ✗: від входу 1.5 × відстані до стопу (треба ≥ 2 ×)."
+    )
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✗ порушено: 3</b>" and "2 і 4 — за реальними угодами журналу" in out
+    out = _reply("/check BTC long 84000 stop 83000 target 86000 size 0.1 liq 1.1", [])  # ~84 x the stop distance
+    assert statuses(out)["3"] == "✓ виконано" and "✓ виконано: 1, 2, 3, 4, 5" in out.split("\n")[0]
+
+
+def test_a_liquidation_pass_alone_never_passes_rule_3():
+    check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90 liq 150", NOW)["check"]
+    # the notional half unknown (no journal): rule 3 unknown, out of the verdict, the liquidation half still shown
+    out = rp.build_reply(check, NOW, None)
+    assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ✓" in _line(out, 3) and "альти ?: " in _line(out, 3)
+    assert "3" not in out.split("\n")[0]
+    # the notional half violated: rule 3 violated
+    doge = _row(1, "DOGE", "short", NOW - 5 * H, tags="[]", size=19000.0, entry=1.0, stop=1.001)
+    out = rp.build_reply(check, NOW, [doge])
+    assert statuses(out)["3"] == "✗ порушено" and "альти ✗: " in _line(out, 3) and "✗ порушено: 3" in out.split("\n")[0]
+    # no stop: the liquidation cannot be compared, unknown
+    out = _reply("/check SOL long 180 size 1 liq 150", [])
+    assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ?: без стопу відстані не порівняти — додайте stop" in out
+    assert "3" not in out.split("\n")[0]
+
+
+def test_without_liq_rule_3_is_as_before():
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90", [])
+    assert _line(out, 3).startswith("Правило 3 · лише номінал альтів ≤ 2 депозитів, ліквідацію не перевірено: ✓ виконано — ")
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✓ виконано: 1, 2, 4, 5</b>"
+    ev = rp.evaluate(rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"], NOW, [])
+    assert ev["statuses"][3] == "unknown" and ev["notional"] == "ok" and ev["liq"] is None  # never ok without liq
+    assert _line(_reply("/check BTC long 84000 stop 83000 size 0.1", []), 3) is None
+
+
+def test_the_reply_with_liq_keeps_at_most_12_lines():
+    opt = '["telegram", "option"]'
+    old = _row(422, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0)  # expired line
+    sol = _row(7, "SOLUSDT", "long", NOW - 5 * H, tags='["bybit", "import", "linear"]', size=5.0, entry=185.0, stop=175.0)
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 150", [old, sol])  # rules 3, 6, 7 and the expired line
+    lines = out.split("\n")
+    assert len(lines) == 12 and all(_line(out, n) for n in (1, 2, 3, 4, 5, 6, 7, 8)) and lines[4].startswith("Прострочені")
+
+
+def test_a_bad_liq_is_refused_in_words(journal_db):
+    for text, phrase in (
+        ("/check SOL long 180 stop 170 liq 190", "ціна ліквідації з іншого боку від входу"),
+        ("/check BTC call premium 80 expiry 5d liq 1000", "liq — лише для лінійної угоди (перп), не для опціону"),
+        ("/check SOL long 180 stop 170 liq -1", "число має бути додатним"),
+    ):
+        out = rp.handle(text, journal_db, NOW)
+        assert out.startswith("❌ Перевірку не виконано: " + phrase) and "(поле liq)" in out and "liq 150" in out, text
+
+
 def test_rule_6_is_a_warning_for_an_alt_long_and_never_a_pass():
     out = rp.build_reply(rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"], NOW, [])
     assert _line(out, 6) == (
@@ -249,6 +320,9 @@ def test_the_check_matches_the_trade_answer_on_the_same_line(journal_db, tmp_pat
             "SOL/USDT:USDT short 182.5 size 3",
             "BTC-27OCT26-90000-C long 1200 size 0.01 target 95000 thesis чому",
             "BTC-26OCT26-90000-P long 150 size 1",
+            "SOL long 180 size 3 stop 170 liq 150",
+            "BTC long 84000 size 0.1 stop 82000 liq 81000",
+            "AVAX long 29 size 1 liq 20",
         )
     ):
         other = tmp_path / f"trade{i}.sqlite"  # /trade writes its row: a fresh copy per line

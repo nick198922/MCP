@@ -121,10 +121,16 @@ def test_rules_6_and_7_on_the_second_line_apart_from_the_violations():
     (w,) = rc.weekly_violations(rw.real_trades(rows), now_ts=now)
     assert lines[2].startswith(f"Цей тиждень 2025-W41 (з 06.10): перевірено угод 17, точно порушили хоч одне правило {w['n_violating']}")
     assert lines[3].endswith(
-        "Правило 7, усереднення збиткової (окремо від «точно порушили»): 2, P&amp;L −$23. "
+        "Правило 7, усереднення збиткової (окремо від «точно порушили»): 2, P&amp;L доливок −$23. "
         "Правило 6 (попередження): лонгів в альтах 10, без записаної тези 9, з них імпорт з бірж 2."
     )
     assert "з правила 7 — лише усереднення" in rw.CAVEAT and "правило 6 — лише попередження" in rw.CAVEAT
+    # what the rules rest on (review 05.12, remarks 1 and 3): «open» is the journal's, rule 6 skips options and HIP-3
+    assert "відкрита — не закрита в журналі /close" in rw.CAVEAT and "хибне «порушено»" in rw.CAVEAT
+    assert "правило 6 — лише попередження (опціони й HIP-3 не враховано)" in rw.CAVEAT
+    # closing the forgotten row now does not clear past weeks (/close records the command's time; review of item 566)
+    assert "пізнє /close минулих не знімає" in rw.CAVEAT and "/cancel" not in rw.CAVEAT
+    assert lines[-1] == f"<i>{rw._h(rw.CAVEAT)}</i>"
     # rule 7 only unknown (an import's entry): not shown; no alt long: no rule 6 part
     imp = [{**r, "tags": trc.HL} for r in trc._averaging_rows() if r["id"] in (5, 6)]
     assert "Правило 7" not in rw.build_summary(imp, now) and "Правило 6" not in rw.build_summary(imp, now)

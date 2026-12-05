@@ -1166,9 +1166,12 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "в імпорті з бірж немає, Bybit не дає часу відкриття). «P&L цих угод» — результат угод, що точно порушили хоч "
         "одне правило; «наближено» — угоди, де єдине порушення — денний стоп, оцінений за часом закриття (окремо). "
         "Правило 8: «< 24 год» — куплено в останню добу до експірації; «1–3 доби без умов» — без тези й цілі (імпорт "
-        "з бірж їх не має). Окремо, поза «Порушили»: 6 — лонги в альтах без записаної тези (попередження, не порушення); "
-        "7 — доливка в збиткову позицію того ж активу й боку («порушено» лише для рядків /trade і journal_add з часом "
-        "відкриття; імпорт — «невідомо»).",
+        "з бірж їх не має). Окремо, поза «Порушили»: 6 — лонги в альтах без записаної тези (попередження, не порушення; "
+        "опціони й HIP-3 не враховано); 7 — доливка в збиткову позицію того ж активу й боку («порушено» лише для рядків "
+        "/trade і journal_add з часом відкриття; імпорт — «невідомо»). Відкрита для правила 7 — не закрита в журналі "
+        "(/close): забутий рядок дає хибне «порушено», тож у клітинці — id рядків «#доливка у #рядок» (до 5 пар). "
+        "Пізнє /close минулих «порушено» не знімає: часом закриття стає мить команди. Справжній час закриття задає лише "
+        "journal_close з closed_ts, поки рядок ще відкритий. «P&L доливок» — P&L лише рядків-доливок, не всієї позиції.",
         "Ефект правил міряє журнал: через 4–8 тижнів порівняй P&L угод з порушеннями і без. Правила змінює лише власник.",
     ),
     "rec_n": (
@@ -8107,6 +8110,8 @@ RULES_WEEK_HEAD = (
     (5, "5 · R:R ≥ 2"),
     (8, "8 · опціони"),
 )
+RULES_7_PAIRS_SHOWN = 5  # «#add у #row» pairs shown in a week's rule 7 cell; the rest as «ще N»
+RULES_7_INTO_SHOWN = 3  # journal rows named within one pair (oldest first); the rest as «+N»
 RULES_WEEK_NOTE = (
     "Правила власника, затверджені 18.10 (база знань «Торгова стратегія»). Тиждень — ISO-тиждень відкриття угоди (UTC), "
     "нові зверху; у клітинці «порушено з перевірених», «невідомо» — правило стосується угоди, але даних не вистачає. "
@@ -8136,11 +8141,17 @@ RULES_WEEK_NOTE = (
     "немає, тож такі купівлі — «порушено», а спота й IV на час відкриття журнал не має (ці дві умови — «невідомо»). "
     "Депозит — сьогоднішні $10 000 для всіх тижнів. Ліквідаційна половина 3 з журналу не перевіряється. "
     "6 і 7 — окремими колонками, поза «Порушили», «P&L цих угод» і плиткою «За правилами». "
-    "6 — лише попередження: скільки лонгів в альтах відкрито без записаної тези; чи теза — причина поза графіком, код "
+    "6 — лише попередження: скільки лонгів в альтах відкрито без записаної тези; опціони й символи HIP-3 не враховано, "
+    "тож число не повне; чи теза — причина поза графіком, код "
     "не оцінює, тож «виконано» тут не буває, а угода без тези — не порушення (в імпорті з бірж тези немає ніколи). "
     "7 — лише половина про усереднення: угода, відкрита, коли в журналі вже була відкрита угода того ж активу й боку з "
     "входом, гіршим за новий (у лонга — вищим, у шорта — нижчим: та позиція була в збитку), тобто доливка в збиткову "
-    "позицію. «Порушено» — лише коли в обох рядків є "
+    "позицію. Відкритою вважається угода, не закрита в журналі (/close): рядок, який забули закрити, хоч позицію на "
+    "біржі давно закрито, дає хибне «порушено», тож у клітинці видно id рядків журналу («#доливка у #рядок»; лише "
+    f"перші {RULES_7_PAIRS_SHOWN} пар тижня і до {RULES_7_INTO_SHOWN} рядків у парі, решта — «ще N» і «+N»). Пізнє /close "
+    "такого рядка минулих «порушено» не знімає: часом закриття стає мить команди, тож на час доливки рядок лишається "
+    "відкритим. Справжній час закриття задає лише journal_close з closed_ts, поки рядок ще відкритий. "
+    "«P&L доливок» — закритий P&L лише рядків-доливок, а не позиції, в яку доливали. «Порушено» — лише коли в обох рядків є "
     "справжній час відкриття й вхід — ціна на момент відкриття (рядки /trade і journal_add); вхід імпорту з бірж — "
     "середній за всі його fill, зокрема пізніші, а рядок Bybit без часу відкриття міг бути тоді відкритим — це "
     "«невідомо». Доливки всередині однієї імпортованої угоди не видно взагалі. «Стоп не відсувати» не перевіряється: "
@@ -8914,13 +8925,31 @@ def _rule_counts(r: dict) -> str:
     return f"<span class='{'bad' if v else 'ok'}'>{v} з {k}</span>" + (f" <span class='mut'>· невідомо {u}</span>" if u else "")
 
 
-def _rule67_cells(w: dict) -> str:
+def _rule7_into(rows: list[dict], now: float) -> dict[str, list[str]]:
+    """Rule 7's proven averaging by week: '#add у #row, #row' (journal ids), oldest opening first; within a pair at most
+    RULES_7_INTO_SHOWN rows (oldest first, so a forgotten row stays visible), the rest as «+N». «Open» means not closed
+    in the journal, so a forgotten row shows here; a late /close does not clear it (closed_ts is the command's time)."""
+    out: dict[str, list[str]] = {}
+    bad = [c for c in rules_trade_checks(rows, now) if c["averaging"] == "violated"]
+    for c in sorted(bad, key=lambda c: (c["opened_ts"], str(c["id"]))):
+        ids, more = c["averaging_into"], len(c["averaging_into"]) - RULES_7_INTO_SHOWN
+        into = ", ".join(f"#{i}" for i in ids[:RULES_7_INTO_SHOWN]) + (f" +{more}" if more > 0 else "")
+        out.setdefault(c["week"], []).append(f"#{c['id']} у {into}")
+    return out
+
+
+def _rule67_cells(w: dict, into: list[str] | None = None) -> str:
     """Rule 6 (alt longs without a recorded thesis: a warning, never «виконано») and rule 7's averaging half (with the
-    P&L of the trades that averaged), outside «Порушили»."""
+    P&L of the add-on rows only and the journal ids of the rows averaged into), outside «Порушили»."""
     n, no, imp = w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]
     six = "<span class='mut'>—</span>" if not n else f"{no} з {n}" + (f"<br><span class='mut'>з них імпорт {imp}</span>" if imp else "")
     r7, pnl = w["r7_averaging"], w["pnl_averaging"]
-    seven = _rule_counts(r7) + (f"<br><span class='mut'>P&amp;L {_e(_usd(pnl, True))}</span>" if r7["violated"] and pnl is not None else "")
+    seven = _rule_counts(r7) + (
+        f"<br><span class='mut'>P&amp;L доливок {_e(_usd(pnl, True))}</span>" if r7["violated"] and pnl is not None else ""
+    )
+    if into:
+        more = len(into) - RULES_7_PAIRS_SHOWN
+        seven += f"<br><span class='mut'>{_e('; '.join(into[:RULES_7_PAIRS_SHOWN]) + (f'; ще {more}' if more > 0 else ''))}</span>"
     return f"<td class='num'>{six}</td><td class='num'>{seven}</td>"
 
 
@@ -8955,9 +8984,10 @@ def block_rules_week(rows: list[dict] | None, now: float) -> str:
         return _empty("Відкритих чи закритих угод з часом відкриття немає: перевіряти нема що.")
     head = "".join(f"<th>{_e(t)}</th>" for _, t in RULES_WEEK_HEAD) + "".join(f"<th>{_e(t)}</th>" for t in RULES_WEEK_EXTRA_HEAD)
     out = [f"<div class='scroll'><table><tr><th>Тиждень</th><th>Угод</th>{head}<th>Порушили</th><th>P&amp;L цих угод</th></tr>"]
+    into7 = _rule7_into(rows, now)
     for w in weeks[:RULES_WEEKS]:
         pnl, n_ax, pnl_ax = w["pnl_violating"], w["n_violating_approx"], w["pnl_violating_approx"]
-        cells = "".join(f"<td class='num'>{_rule_cell(w, n)}</td>" for n, _ in RULES_WEEK_HEAD) + _rule67_cells(w)
+        cells = "".join(f"<td class='num'>{_rule_cell(w, n)}</td>" for n, _ in RULES_WEEK_HEAD) + _rule67_cells(w, into7.get(w["week"]))
         ax_n = f"<br><span class='mut'>+ наближено {n_ax}</span>" if n_ax else ""
         ax_pnl = f"<br><span class='mut'>наближені {_usd(pnl_ax, True)}</span>" if n_ax and pnl_ax is not None else ""
         out.append(

@@ -11,7 +11,14 @@ docs/ideas/IDEA-20261113-x-traders.md (item 3.1) and chosen to be conservative w
   ``zone_low``), as the daily tracker does (a zone already passed fills at the first open);
 * a limit fills on the first bar reaching it at ``min(open, entry)`` for a long; a stop order at ``max(open, entry)``;
 * the stop counts from the fill bar, the target from the next bar; a bar reaching both is a stop (worst case);
-  a stop on the wrong side of the fill is dropped (no R), a target on the wrong side is ignored;
+  a stop on the wrong side of the fill is dropped (no R), a target on the wrong side is ignored. This includes a limit
+  whose fill bar opens at or beyond the stop (long: open <= stop < entry): it fills at that open, the stop is dropped
+  and the trade is held to the target or the time exit, i.e. optimistically. The rule is part of the registrations
+  (3.1 KillaXBT, 3.2 Trader_XO, 3.3в btc_charlie) and is kept for them: such a trade has no R (left out of
+  ``per_call_r``) but its ``ret_net`` counts in ``per_call_ret`` (except an author's stop exit, ``author_stop``,
+  which then has no ``ret_net``). A recount of their runs on the cached bars (05.12,
+  standing-improvements item 556) found no such fill among the calls, their variants or 50 placebo sets each. ``trade_replay.replay`` (the hourly tracker) books this case as
+  ``stopped_before`` instead;
 * no exit within ``hold_ms`` after the fill bar → close of the last bar opening inside the hold window;
 * an author's exit (``author=("stop", t)``) books the stop price; ``("close", t)`` books the close of the bar holding
   ``t``; if our bars show no fill before ``t``, the author's word that he was in counts: the fill is the planned entry;
@@ -91,7 +98,7 @@ def plan_entry(
 
 @dataclass(frozen=True)
 class Trade:
-    status: str  # no_data | no_fill | pending | stop | target | time | open | author_stop | author_close
+    status: str  # no_data | no_fill | pending | stop | stopped_before | target | time | open | author_stop | author_close
     fill_t: int | None = None
     fill: float | None = None
     exit_t: int | None = None

@@ -112,6 +112,23 @@ def test_wrong_side_stop_gives_no_r_and_wrong_side_target_is_ignored():
     assert t.r_net is None and t.status in ("time", "open")
 
 
+def test_long_limit_filled_beyond_the_stop_keeps_the_registered_rule():
+    # registered in 3.1-3.3: the fill at an open below the stop drops the stop (no R) and holds to the target;
+    # trade_replay.replay books the same bars as stopped_before instead (standing-improvements item 556)
+    b = bars((90, 91, 89, 90.5), (90.5, 111, 90, 110))
+    t = simulate(b, Plan("long", "limit", 100.0, 95.0, 110.0), start_ms=T0, fill_ms=48 * H, hold_ms=48 * H, cost_frac=0.0015)
+    assert t.status == "target" and t.fill == 90.0 and t.risk is None and t.r_net is None
+    assert t.ret_net == pytest.approx(110 / 90 - 1 - 0.0015)
+    assert per_call_r([t]) == [] and per_call_ret([t]) == [pytest.approx(110 / 90 - 1 - 0.0015)]
+
+
+def test_short_limit_filled_beyond_the_stop_keeps_the_registered_rule():
+    b = bars((106, 107, 105.5, 106.5), (106.5, 107, 89, 90))
+    t = simulate(b, Plan("short", "limit", 100.0, 105.0, 90.0), start_ms=T0, fill_ms=48 * H, hold_ms=48 * H, cost_frac=0.0)
+    assert t.status == "target" and t.fill == 106.0 and t.risk is None and t.r_net is None
+    assert t.ret == pytest.approx(1 - 90 / 106)
+
+
 def test_author_stop_and_close():
     b = bars((105, 106, 99, 101), (101, 102, 96, 97), (97, 98, 96, 97))
     p = Plan("long", "limit", 100.0, 95.0, 110.0)

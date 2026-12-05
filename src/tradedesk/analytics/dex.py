@@ -103,11 +103,27 @@ CANONICAL_SYMBOLS: dict[str, frozenset[str]] = {
 }  # fmt: skip
 
 
+# DexScreener reports a chain's native coin (not a token contract) at the zero address, e.g. native ETH in Uniswap v4
+# pools. No contract can be deployed there, so it cannot be an impostor; but DexScreener's label for it is chain-blind
+# (live 2026-12-05: avalanche showed "ETH"/"Ether" at ~$5.3, i.e. native AVAX). So the zero address counts as the real
+# asset only under the chain's own native ticker, on the chains where live pools showed it so labelled: ethereum and
+# base "ETH", bsc "BNB". Any other ticker there (e.g. "USDC" or "WETH" at 0x0) is checked as before; arbitrum is left
+# out (no zero-address pool seen there), and chains without a canonical list stay null.
+ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+NATIVE_AT_ZERO: dict[str, str] = {"ethereum": "ETH", "base": "ETH", "bsc": "BNB"}
+
+
 def is_canonical(chain: str, address: str) -> bool:
     a = address.strip()
     if a.lower().startswith("0x"):
         a = a.lower()
     return a in CANONICAL_TOKENS.get(chain.strip().lower(), frozenset())
+
+
+def is_native_at_zero(chain: str, symbol: str, address: str) -> bool:
+    """The chain's native coin as DexScreener reports it: the zero address under that chain's native ticker."""
+    native = NATIVE_AT_ZERO.get(chain.strip().lower())
+    return native is not None and symbol.strip().upper() == native and address.strip().lower() == ZERO_ADDRESS
 
 
 # A major-ticker pool with at least this much liquidity is implausible when 24h volume / liquidity is below
@@ -172,7 +188,8 @@ def likely_fake(
 ) -> tuple[bool | None, str | None]:
     """Flag a token whose symbol imitates a major asset but whose pool liquidity/volume ratio is implausible.
 
-    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged. A pool that matches the pattern gets None
+    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged, nor is the native coin at the zero address
+    under its chain's native ticker (`NATIVE_AT_ZERO`: ETH on ethereum and base, BNB on bsc). A pool that matches the pattern gets None
     (the address could not be checked, so neither fake nor real) on a named chain without a canonical list, and on a
     listed chain whose list has no address for that ticker (`CANONICAL_SYMBOLS`, e.g. LINK on ethereum, DAI on base),
     whatever `address` is: a genuine token there would otherwise be called fake. An empty `chain` means "chain not
@@ -182,7 +199,7 @@ def likely_fake(
     sym = symbol.strip().upper()
     if sym not in MAJOR_SYMBOLS:
         return False, None
-    if address and is_canonical(chain, address):
+    if address and (is_canonical(chain, address) or is_native_at_zero(chain, sym, address)):
         return False, None
     if liquidity_usd is None or liquidity_usd < MIN_LIQUIDITY_USD:
         return False, None

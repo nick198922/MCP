@@ -1,0 +1,342 @@
+{
+ "_source": "api.dexscreener.com /latest/dex/tokens/{address}, fetched 2026-12-05 by Claude via core.http.Http from the server (tokens queried: 0x000...0, weETH, USDT on bsc and others); 6 Uniswap v4 pools whose base or quote is the native coin at the zero address, kept whole: ethereum ETH/USDC (deep) and weETH/ETH (thin turnover), base ETH/USDC (deep, and one thin), bsc USDT/BNB, avalanche 'ETH'/USDC priced ~$5.3 (native AVAX under DexScreener's chain-blind label). No zero-address pool seen that day had >= $1M liquidity with < 1 % turnover.",
+ "schemaVersion": "1.0.0",
+ "pairs": [
+  {
+   "chainId": "ethereum",
+   "dexId": "uniswap",
+   "url": "https://dexscreener.com/ethereum/0x98316e8405502774a5d0a0761276b5d26505a8195c1905169864008d5e7a3eea",
+   "pairAddress": "0x98316e8405502774a5d0a0761276b5d26505a8195c1905169864008d5e7a3eea",
+   "labels": [
+    "v4"
+   ],
+   "baseToken": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "name": "Ether",
+    "symbol": "ETH"
+   },
+   "quoteToken": {
+    "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+    "name": "USD Coin",
+    "symbol": "USDC"
+   },
+   "priceNative": "1411.5977",
+   "priceUsd": "1411.59",
+   "txns": {
+    "m5": {
+     "buys": 4,
+     "sells": 6
+    },
+    "h1": {
+     "buys": 35,
+     "sells": 36
+    },
+    "h6": {
+     "buys": 353,
+     "sells": 342
+    },
+    "h24": {
+     "buys": 1226,
+     "sells": 1311
+    }
+   },
+   "volume": {
+    "h24": 9635888.76,
+    "h6": 5571790.31,
+    "h1": 665284.5,
+    "m5": 62464.5
+   },
+   "priceChange": {
+    "m5": 0.08,
+    "h1": 0.1,
+    "h6": -8.76,
+    "h24": -12.67
+   },
+   "liquidity": {
+    "base": 6665.03895,
+    "quote": 184657,
+    "usd": 9593011.73
+   },
+   "pairCreatedAt": 1791934535000
+  },
+  {
+   "chainId": "ethereum",
+   "dexId": "uniswap",
+   "url": "https://dexscreener.com/ethereum/0xa2aa16b45871a7172aff8f765a17feddd75a9778deaa43955ba8803cd91b15ed",
+   "pairAddress": "0xa2aa16b45871a7172aff8f765a17feddd75a9778deaa43955ba8803cd91b15ed",
+   "labels": [
+    "v4"
+   ],
+   "baseToken": {
+    "address": "0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee",
+    "name": "Wrapped eETH",
+    "symbol": "weETH"
+   },
+   "quoteToken": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "name": "Ether",
+    "symbol": "ETH"
+   },
+   "priceNative": "1.1098",
+   "priceUsd": "1713.31",
+   "txns": {
+    "m5": {
+     "buys": 0,
+     "sells": 0
+    },
+    "h1": {
+     "buys": 0,
+     "sells": 0
+    },
+    "h6": {
+     "buys": 0,
+     "sells": 0
+    },
+    "h24": {
+     "buys": 1,
+     "sells": 1
+    }
+   },
+   "volume": {
+    "h24": 8.17
+   },
+   "priceChange": {
+    "h24": -0.32
+   },
+   "liquidity": {
+    "base": 1.8403,
+    "quote": 2.04263,
+    "usd": 6306.3
+   },
+   "fdv": 3492807484,
+   "marketCap": 3492807484,
+   "pairCreatedAt": 1742337959000
+  },
+  {
+   "chainId": "base",
+   "dexId": "uniswap",
+   "url": "https://dexscreener.com/base/0xe070797535b13431808f8fc81fdbe7b41362960ed0b55bc2b6117c49c51b7eb9",
+   "pairAddress": "0xe070797535b13431808f8fc81fdbe7b41362960ed0b55bc2b6117c49c51b7eb9",
+   "labels": [
+    "v4"
+   ],
+   "baseToken": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "name": "Ether",
+    "symbol": "ETH"
+   },
+   "quoteToken": {
+    "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "name": "USD Coin",
+    "symbol": "USDC"
+   },
+   "priceNative": "1411.3167",
+   "priceUsd": "1411.31",
+   "txns": {
+    "m5": {
+     "buys": 0,
+     "sells": 0
+    },
+    "h1": {
+     "buys": 129,
+     "sells": 42
+    },
+    "h6": {
+     "buys": 839,
+     "sells": 937
+    },
+    "h24": {
+     "buys": 1219,
+     "sells": 1666
+    }
+   },
+   "volume": {
+    "h24": 3139639.85,
+    "h6": 2850114.04,
+    "h1": 97156.95
+   },
+   "priceChange": {
+    "h1": 0.38,
+    "h6": -8.94,
+    "h24": -12.83
+   },
+   "liquidity": {
+    "base": 1778.02882,
+    "quote": 84397,
+    "usd": 2593759.05
+   },
+   "pairCreatedAt": 1738174853000
+  },
+  {
+   "chainId": "base",
+   "dexId": "uniswap",
+   "url": "https://dexscreener.com/base/0xfead056987a16ab9c0a62f8cfb6041bc2961abe156ff091c2bc24cb6c3c2a752",
+   "pairAddress": "0xfead056987a16ab9c0a62f8cfb6041bc2961abe156ff091c2bc24cb6c3c2a752",
+   "labels": [
+    "v4"
+   ],
+   "baseToken": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "name": "Ether",
+    "symbol": "ETH"
+   },
+   "quoteToken": {
+    "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "name": "USD Coin",
+    "symbol": "USDC"
+   },
+   "priceNative": "1418.07315",
+   "priceUsd": "1418.073",
+   "txns": {
+    "m5": {
+     "buys": 0,
+     "sells": 0
+    },
+    "h1": {
+     "buys": 0,
+     "sells": 1
+    },
+    "h6": {
+     "buys": 0,
+     "sells": 8
+    },
+    "h24": {
+     "buys": 0,
+     "sells": 16
+    }
+   },
+   "volume": {
+    "h24": 0.06,
+    "h6": 0.04,
+    "h1": 0.02
+   },
+   "priceChange": {
+    "h1": -6.12,
+    "h6": -9.52,
+    "h24": -13.53
+   },
+   "liquidity": {
+    "base": 19.283,
+    "quote": 0.8583,
+    "usd": 27345.62
+   },
+   "pairCreatedAt": 1788755391000
+  },
+  {
+   "chainId": "bsc",
+   "dexId": "uniswap",
+   "url": "https://dexscreener.com/bsc/0xa77d89e40ddd6a57b72ad4a8c55554b2fd6171026c903462a9f9c7be133811a6",
+   "pairAddress": "0xa77d89e40ddd6a57b72ad4a8c55554b2fd6171026c903462a9f9c7be133811a6",
+   "labels": [
+    "v4"
+   ],
+   "baseToken": {
+    "address": "0x55d398326f99059fF775485246999027B3197955",
+    "name": "Bridged USDT",
+    "symbol": "USDT"
+   },
+   "quoteToken": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "name": "BNB",
+    "symbol": "BNB"
+   },
+   "priceNative": "0.002317",
+   "priceUsd": "1.0011",
+   "txns": {
+    "m5": {
+     "buys": 16,
+     "sells": 15
+    },
+    "h1": {
+     "buys": 256,
+     "sells": 228
+    },
+    "h6": {
+     "buys": 1334,
+     "sells": 1673
+    },
+    "h24": {
+     "buys": 2587,
+     "sells": 3074
+    }
+   },
+   "volume": {
+    "h24": 70386.96,
+    "h6": 37196.84,
+    "h1": 3160.42,
+    "m5": 150.57
+   },
+   "priceChange": {
+    "m5": -0.23,
+    "h1": 0.19,
+    "h6": 0.12,
+    "h24": 0.04
+   },
+   "liquidity": {
+    "base": 9419.3924,
+    "quote": 1305.6495,
+    "usd": 573471.14
+   },
+   "fdv": 9195409311,
+   "marketCap": 9195409311,
+   "pairCreatedAt": 1738175382000
+  },
+  {
+   "chainId": "avalanche",
+   "dexId": "uniswap",
+   "url": "https://dexscreener.com/avalanche/0x6874d3d2b99e6b75ed2fae390907e1d921d4b06b7f48fc6d3fe9c547507e369c",
+   "pairAddress": "0x6874d3d2b99e6b75ed2fae390907e1d921d4b06b7f48fc6d3fe9c547507e369c",
+   "labels": [
+    "v4"
+   ],
+   "baseToken": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "name": "Ether",
+    "symbol": "ETH"
+   },
+   "quoteToken": {
+    "address": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+    "name": "USD Coin",
+    "symbol": "USDC"
+   },
+   "priceNative": "5.3484",
+   "priceUsd": "5.34",
+   "txns": {
+    "m5": {
+     "buys": 0,
+     "sells": 2
+    },
+    "h1": {
+     "buys": 21,
+     "sells": 23
+    },
+    "h6": {
+     "buys": 89,
+     "sells": 95
+    },
+    "h24": {
+     "buys": 261,
+     "sells": 293
+    }
+   },
+   "volume": {
+    "h24": 2893.68,
+    "h6": 1092.21,
+    "h1": 150.69,
+    "m5": 6.67
+   },
+   "priceChange": {
+    "m5": -0.58,
+    "h1": -1.15,
+    "h6": -10.1,
+    "h24": -14.7
+   },
+   "liquidity": {
+    "base": 5032.4592,
+    "quote": 1275.9641,
+    "usd": 28192.05
+   },
+   "pairCreatedAt": 1738251295000
+  }
+ ]
+}

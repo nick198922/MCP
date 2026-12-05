@@ -45,11 +45,12 @@ import logging
 import math
 import random
 import socket
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
-from ..analytics.liquidation_rows import BINANCE_COINM_MARK, BINANCE_VENUE, binance_coinm_base
+from ..analytics.liquidation_rows import BINANCE_COINM_CONTRACT_USD, BINANCE_COINM_MARK, BINANCE_VENUE, binance_coinm_base
 
 # USD-M market streams moved under /market/ (checked 2026-10-17): the old /ws/ path still accepts the connection but
 # sends nothing, not even btcusdt@aggTrade.
@@ -65,6 +66,10 @@ MAX_TS_MS = 10**13
 # Lower bound of a plausible event time in ms (2015-01-01 UTC, before any of these perp venues streamed liquidations):
 # a tiny `T` such as 1 would store a garbage row dated 1970 that any full-table query of `liquidations` would pick up.
 MIN_TS_MS = 1_420_070_400_000
+# Reasons ``parse_binance_force_order`` tallies (``coinm_tally``): two COIN-M drops and one stored-as-linear signal.
+COINM_UNKNOWN_SIZE = "unknown contract size"
+COINM_BAD_USD = "contracts x size not a positive finite USD / qty"
+ST2_LINEAR = "st=2 on a non-COIN-M symbol, stored as linear"
 
 
 def binance_coinm_contract_sizes(exchange_info: Any) -> dict[str, float]:
@@ -72,8 +77,8 @@ def binance_coinm_contract_sizes(exchange_info: Any) -> dict[str, float]:
 
     Live 2026-12-05 (tests/fixtures/binance_coinm_exchange_info_2026-12-05.json): 30 symbols, quoteAsset USD,
     contractSize 100 for BTC, 10 for the others. Rows not quoted in USD or without a positive finite size are left
-    out, so their liquidations are dropped rather than stored with a wrong size. Anything else than the documented
-    shape gives an empty mapping."""
+    out; for them the parser falls back to the static table by base coin (a base missing there is dropped). Anything
+    else than the documented shape gives an empty mapping."""
     symbols = exchange_info.get("symbols") if isinstance(exchange_info, dict) else None
     sizes: dict[str, float] = {}
     for s in symbols if isinstance(symbols, list) else []:
@@ -86,18 +91,28 @@ def binance_coinm_contract_sizes(exchange_info: Any) -> dict[str, float]:
     return sizes
 
 
-def parse_binance_force_order(event: dict[str, Any], coinm_sizes: Mapping[str, float] | None = None) -> dict[str, Any] | None:
+def parse_binance_force_order(
+    event: dict[str, Any],
+    coinm_sizes: Mapping[str, float] | None = None,
+    coinm_tally: Counter[tuple[str, str]] | None = None,
+) -> dict[str, Any] | None:
     """Translate one `!forceOrder@arr` payload into our internal shape.
 
     COIN-M: the USD-M stream also carries Binance COIN-M (inverse) liquidations (live 2026-12-05: BTCUSD_PERP,
     ETHUSD_PERP, TRXUSD_PERP; ``tests/fixtures/binance_force_order_coinm_2026-12-05.json``), whose ``q`` / ``l`` /
     ``z`` are contracts of a fixed USD face value. ``coinm_sizes`` (``binance_coinm_contract_sizes``) gives that value
-    per symbol: notional = contracts x size (USD), qty = notional / ``ap`` (coins), as OKX inverse; ``qty_src`` gets
-    ``BINANCE_COINM_MARK`` ('z:coinm'), so readers do not correct the row again (analytics/liquidation_rows.py).
-    A message is taken as COIN-M when its symbol is in ``coinm_sizes``, looks like one (*USD_PERP / *USD_YYMMDD) or
-    carries ``st`` == 2 (undocumented; 2 on the 5 COIN-M and 1 on the 5 USD-M messages kept from the 2026-12-05 capture);
-    without a known size it is dropped, never stored in contracts. Until 2026-12-05 these were stored with qty in
-    contracts and notional = contracts x price.
+    per symbol; a symbol missing there takes the static table by base coin (``BINANCE_COINM_CONTRACT_USD``, BTC 100,
+    others 10 USD). Notional = contracts x size (USD), qty = notional / ``ap`` (coins), as OKX inverse; ``qty_src``
+    gets ``BINANCE_COINM_MARK`` ('z:coinm'), so readers do not correct the row again (analytics/liquidation_rows.py).
+    A message is taken as COIN-M when its symbol is in ``coinm_sizes`` or looks like one (*USD_PERP / *USD_YYMMDD);
+    without a size it is dropped, never stored in contracts. ``st`` == 2 (undocumented; 2 on the 5 COIN-M and 1 on
+    the 113 USD-M messages captured 2026-12-05) alone does not make a message COIN-M: such a message is stored as a
+    linear one, so a change of that flag cannot silently drop USD-M rows. Until 2026-12-05 COIN-M rows were stored
+    with qty in contracts and notional = contracts x price.
+
+    ``coinm_tally`` (optional) counts ``(symbol, reason)`` for every COIN-M message dropped here
+    (``COINM_UNKNOWN_SIZE``, ``COINM_BAD_USD``) and every ``st`` == 2 message stored as linear (``ST2_LINEAR``), so the
+    collector can log them per window.
 
     Returns ``None`` for anything that is not a forceOrder with a filled quantity > 0 and the other fields we need
     (symbol, side, price, ts), and for still-working orders.
@@ -155,15 +170,24 @@ def parse_binance_force_order(event: dict[str, Any], coinm_sizes: Mapping[str, f
         return None
     notional = qty * price
     sizes = coinm_sizes or {}
-    if symbol in sizes or binance_coinm_base(symbol) is not None or o.get("st") == 2:
+    base = binance_coinm_base(symbol)
+    if symbol in sizes or base is not None:
         size = sizes.get(symbol)
+        if size is None and base is not None:
+            size = BINANCE_COINM_CONTRACT_USD.get(base)
         if size is None:
+            if coinm_tally is not None:
+                coinm_tally[(symbol, COINM_UNKNOWN_SIZE)] += 1
             return None  # inverse with an unknown contract size: dropped, never stored in contracts
         notional = qty * size  # qty was contracts
         qty = notional / price
         qty_src += BINANCE_COINM_MARK
         if not (math.isfinite(notional) and 0 < qty < math.inf):
+            if coinm_tally is not None:
+                coinm_tally[(symbol, COINM_BAD_USD)] += 1
             return None
+    elif o.get("st") == 2 and coinm_tally is not None:
+        coinm_tally[(symbol, ST2_LINEAR)] += 1
     return {
         "ts": ts_ms // 1000,
         "venue": BINANCE_VENUE,
@@ -645,13 +669,23 @@ async def _ws_consume(
 
 
 async def binance_liquidation_stream(
-    *, coinm_sizes: Mapping[str, float] | None = None, max_seconds: float = 60.0, stats: StreamStats | None = None
+    *,
+    coinm_sizes: Mapping[str, float] | None = None,
+    coinm_tally: Counter[tuple[str, str]] | None = None,
+    max_seconds: float = 60.0,
+    stats: StreamStats | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Async-iterate parsed liquidation rows from Binance for at most max_seconds. ``coinm_sizes`` comes from
-    ``binance_coinm_contract_sizes``; COIN-M liquidations of symbols not in it are dropped."""
-    sizes = dict(coinm_sizes or {})
+    ``binance_coinm_contract_sizes`` and is read on every message (not copied), so the caller may fill it while the
+    stream runs; COIN-M symbols missing there take the static table by base, the rest are dropped and counted in
+    ``coinm_tally`` (see ``parse_binance_force_order``)."""
+    sizes = coinm_sizes if coinm_sizes is not None else {}
     async for row in _ws_consume(
-        BINANCE_WS_URL, None, lambda ev: parse_binance_force_order(ev, sizes), max_seconds=max_seconds, stats=stats
+        BINANCE_WS_URL,
+        None,
+        lambda ev: parse_binance_force_order(ev, sizes, coinm_tally),
+        max_seconds=max_seconds,
+        stats=stats,
     ):
         yield row
 

@@ -4,7 +4,7 @@ Read-only SQLite: a script that reads the live store opens it with ``mode=ro`` (
 URL-quoted, so a ``?``, ``#`` or ``%`` in the path cannot cut the file name short or drop the read-only flag.
 A verification script that works on a copy of the store makes it with ``backup_db`` (sqlite3 online backup).
 Long verification runs log their peak memory with ``rss_mb``; their per-file JSON caches go through ``read_json`` /
-``write_json``, and day numbers / epoch milliseconds print as dates with ``ymd_day`` / ``ymd_ms``.
+``write_json`` (``needs_fetch`` tells which entries to fetch again), and day numbers / epoch milliseconds print as dates with ``ymd_day`` / ``ymd_ms``.
 """
 
 from __future__ import annotations
@@ -73,6 +73,29 @@ def write_json(p: Path, obj: Any) -> None:
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, separators=(",", ":")))
     tmp.replace(p)
+
+
+_ERROR_HEAD = b'{"error":'
+
+
+def needs_fetch(p: Path) -> bool:
+    """True when the per-file JSON cache entry ``p`` has to be fetched (again): missing or unreadable, an error record
+    of any size, or damaged; False for a whole answer. Reads only the first and the last bytes (the caches hold
+    thousands of files): every writer stores an error record as a dict with "error" as its FIRST key (``json.dumps``
+    keeps insertion order), so it starts with ``{"error":`` whatever the length of the message; a whole JSON object
+    starts with ``{`` and ends with ``}``, so an empty or cut-short file is fetched again. Not detected here: damage in
+    the middle of a file, or a cut that falls exactly after an inner ``}`` (files are written atomically through a
+    renamed temp file, so both need a broken disk); the stage that parses such a file then fails loudly."""
+    try:
+        with p.open("rb") as f:
+            head = f.read(len(_ERROR_HEAD))
+            if head == _ERROR_HEAD or not head.startswith(b"{"):
+                return True
+            size = f.seek(0, 2)
+            f.seek(max(0, size - 16))
+            return not f.read().rstrip().endswith(b"}")
+    except OSError:
+        return True
 
 
 def ymd_day(day: int) -> str:

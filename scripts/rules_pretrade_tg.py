@@ -14,10 +14,13 @@ trades (no airdrop, no *-paper rows), open_risk and day_stops with the row inclu
 gets the same statuses here (an option sale, which /trade records, is refused). Rules 1, 5 and 8 depend on the row only; 2, 3 and 4 on the journal, read over a
 ``mode=ro`` connection (rules_weekly_tg.load_journal), so they are 'unknown' when it cannot be read (rule 3 is still
 'violated' when the planned notional alone is over its cap). 'unknown' is
-never 'ok'. At most 9 lines: the verdict, the trade, rules 1, 2, 4, 5, 8 and one disclaimer line, plus for an alt
+never 'ok'. The verdict, the trade, rules 1, 2, 4, 5, 8 and one disclaimer line, plus for an alt
 rule 3's alt-notional half (open alt notional with the planned one, size x entry, <= 2 deposits; the size of a
 risk-and-stop line is risk / |entry - stop|, as check_command derives it). The liquidation half of rule 3 is not
-checked; rule 3 enters the verdict only when violated.
+checked; rule 3 enters the verdict only when violated. For an alt long rule 6 is a warning line (a reason outside the
+chart: whether a thesis is recorded; never a pass, never in the verdict). For a linear trade with an open real trade on
+the same asset and side, the averaging half of rule 7 (rules_check.averaging_check: a worse entry averages a losing
+position); stop moves are not checked, so it enters the verdict only when violated, as rule 3.
 
 Rule 8 (b) and (c) in the 1-3 day zone come from the assistant snapshot (``--snapshot``, the dashboard's file, read
 with dashboard.load_snapshot): a dated option symbol whose expiry is the snapshot's ``chain_near`` and whose strike
@@ -44,13 +47,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dashboard as db  # noqa: E402
 import rules_weekly_tg as rw  # noqa: E402
-from journal_trade_tg import SIDE_UA, STATUS_UA, _h, expired_line, fmt, rule3_line, rule3_status, rule4_why, usd  # noqa: E402
+from journal_trade_tg import (  # noqa: E402
+    SIDE_UA,
+    STATUS_UA,
+    _h,
+    expired_line,
+    fmt,
+    rule3_line,
+    rule3_status,
+    rule4_why,
+    rule6_line,
+    rule7_line,
+    usd,
+)
 
 from tradedesk.analytics import rules_check as rc  # noqa: E402
 from tradedesk.analytics.check_command import CHECK_ID, MAX_THESIS, as_journal_row, parse_check_command  # noqa: E402
 
-RULES = (1, 2, 3, 4, 5, 8)
-HALF_RULE = 3  # only its alt-notional half is checked: in the verdict only when violated, never as a pass
+RULES = (1, 2, 3, 4, 5, 7, 8)  # rule 6 is a warning only, never in the verdict
+# half checked: in the verdict only when violated, never as a pass (3: its alt-notional half, 7: its averaging half)
+HALF_RULES = (3, 7)
 RIGHT_UA = {"call": "кол", "put": "пут"}
 NO_JOURNAL = "журнал не прочитано"
 USAGE = (
@@ -346,8 +362,10 @@ def evaluate(
     check: dict[str, Any], now: float, journal: list[dict[str, Any]] | None, market: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Rule statuses of the planned trade: {statuses: {n: status}, check: its trade_checks row, risk: open_risk or
-    None, stops: day_stops or None, conditions: rule8_conditions or None}. ``journal`` = all journal rows (None = not
-    read: rules 2 and 4 'unknown', rule 3 too unless the row alone is over the cap);``market`` = market_inputs (None = no snapshot: rule 8 (b), (c) 'unknown').
+    None, stops: day_stops or None, conditions: rule8_conditions or None, reason: rule 6 (alt_long_reason), averaging:
+    rule 7's averaging half (averaging_check; its status is statuses[7])}. ``journal`` = all journal rows (None = not
+    read: rules 2, 4 and 7 'unknown', rule 3 too unless the row alone is over the cap); ``market`` = market_inputs
+    (None = no snapshot: rule 8 (b), (c) 'unknown').
     Pure: analytics.rules_check on the hypothetical row among the real trades, as journal_trade_tg.build_reply; in the
     1-3 day zone with snapshot inputs rule 8 is pre_trade_option's on the bought leg."""
     row = as_journal_row(check, now)
@@ -363,19 +381,30 @@ def evaluate(
     else:
         alt = c["rules"][2]
         st[2] = rc.NA if risk["status"] == alt == rc.NA else rc.conditions_status(risk["status"], alt)
+    avg = rc.averaging_check(others, row)
+    st[7] = avg["status"]
     cond = None
     if market is not None and c["buy_zone"] == rc.ZONE_COND:
         cond = rule8_conditions(check, now, market)
         if cond is not None:
             st[8] = cond["status"]
-    return {"statuses": st, "check": c, "risk": risk, "stops": stops, "conditions": cond}
+    return {
+        "statuses": st,
+        "check": c,
+        "risk": risk,
+        "stops": stops,
+        "conditions": cond,
+        "reason": rc.alt_long_reason(row),
+        "averaging": avg,
+    }
 
 
 def verdict_text(st: dict[int, str]) -> str:
     """'✗ порушено: 8 · ? невідомо: 2, 4' or '✓ виконано: 1, 2, 4, 8': violated first, unknown never counted as ok.
-    Rule 3 (HALF_RULE) shows only when violated: half checked, its pass or unknown is not a verdict on the rule."""
+    Rules 3 and 7 (HALF_RULES) show only when violated: half checked, a pass or unknown is not a verdict on the rule.
+    Rule 6 is never in it (a warning: code cannot judge the reason)."""
     groups = {
-        s: [str(n) for n in RULES if st.get(n) == s and (n != HALF_RULE or s == rc.VIOLATED)] for s in (rc.VIOLATED, rc.UNKNOWN, rc.OK)
+        s: [str(n) for n in RULES if st.get(n) == s and (n not in HALF_RULES or s == rc.VIOLATED)] for s in (rc.VIOLATED, rc.UNKNOWN, rc.OK)
     }
     if not groups[rc.VIOLATED] and not groups[rc.UNKNOWN]:
         return VERDICT_UA[rc.OK] + ": " + (", ".join(groups[rc.OK]) or "—")
@@ -383,13 +412,15 @@ def verdict_text(st: dict[int, str]) -> str:
 
 
 def build_reply(check: dict[str, Any], now: float, journal: list[dict[str, Any]] | None, market: dict[str, Any] | None = None) -> str:
-    """Telegram HTML, at most 10 lines: verdict, the trade, rules 1, 2, the expired options still open in the journal
-    (only when there are any), 3 (its alt-notional half; only for an alt), 4, 5, 8, one disclaimer. Pure (time
-    passed in)."""
+    """Telegram HTML, at most 12 lines: verdict, the trade, rules 1, 2, the expired options still open in the journal
+    (only when there are any), 3 (its alt-notional half; only for an alt), 4, 5, 6 (a warning; only for an alt long),
+    7 (its averaging half; only for a linear trade with the same asset and side open, or an unread journal), 8, one
+    disclaimer. Pure (time passed in)."""
     ev = evaluate(check, now, journal, market)
     st, c = ev["statuses"], ev["check"]
     verdict = verdict_text(st)
     exp = expired_line(ev["risk"])
+    r67 = [x for x in (rule6_line(ev["reason"]), rule7_line(ev["averaging"], check["side"], check["entry"])) if x is not None]
     lines = [
         f"<b>Перевірка перед угодою: {_h(verdict)}</b>",
         _what_line(check, now),
@@ -399,6 +430,7 @@ def build_reply(check: dict[str, Any], now: float, journal: list[dict[str, Any]]
         *([rule3_line(c, check["symbol"], st[3], journal is not None)] if st[3] != rc.NA else []),
         _rule4(ev["stops"], st[4], now, c["pause"]),
         _rule5(check, st[5]),
+        *r67,
         _rule8(check, c, st[8], ev["conditions"], market),
         f"<i>{_h(DISCLAIMER.format(rules='2, 3 і 4' if st[3] != rc.NA else '2 і 4'))}</i>",
     ]

@@ -41,7 +41,7 @@ from __future__ import annotations
 import math
 import re
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -1821,11 +1821,95 @@ PNL_MISMATCH_TAIL = (
     "(за публічними даними), P&L правильний. Пізніші не доведені: scripts/verify_demo_pnl_mismatch.py"
 )
 
+# Item 569 (docs/reviews/2026-12-05-demo-trader-states.md, findings 3 and 4): two states the demo trader neither checks
+# nor repairs; the fixes belong to execution/, this only names the rows. Copy of execution/demo_trader.py
+# ``UNKNOWN_GRACE_MS`` (analytics/ may not import execution/; pinned equal in tests/test_demo_state_notes.py): an
+# 'unknown' entry whose order the venue still does not know after it is rejected, but ``_resolve_unknown`` runs only on
+# the hourly cycle, so a row older than this waits for that cycle (finding 4).
+UNKNOWN_GRACE_MS = 10 * 60_000
+# ``_complete_entry`` writes ``open`` and then, in the same call, places the target (``_place_target`` writes
+# ``tp_link``), seconds apart; a row younger than this may be in that gap and is not named.
+TARGET_GRACE_MS = 10 * 60_000
+# Tails of the two notes: one segment each with no '; ' inside and <= NOTE_CHARS // 3 of tools/demo_status.py, so its
+# compact cut keeps them whole
+NO_TARGET_TAIL = (
+    "; запасний take-profit позиції (коли лімітку цілі відхилено) журнал не пише, тож ціль може бути на біржі: "
+    "перевірити ціль і стоп на біржі (рев'ю 2026-12-05, знахідка 3)"
+)
+UNKNOWN_TAIL = (
+    "; трейдер розв'язує unknown лише годинним циклом. Старший за годину: цикл його не розв'язав, перевірити лог "
+    "трейдера й ордер на біржі за link id у дужках (рев'ю 2026-12-05, знахідка 4)"
+)
+
+
+def _since(t: Mapping[str, Any]) -> float | None:
+    """The row's time: ``opened_ts`` (the fill of an ``open`` row, the placement of an ``unknown`` one), else its signal
+    bar (an older or hand-edited row; earlier, as in ``stuck_demo``); None without either."""
+    return next((v for k in ("opened_ts", "signal_ts") if (v := _num(t.get(k))) is not None), None)
+
+
+def _age(ms: float) -> str:
+    return f"{ms / 60_000:.0f} хв" if ms < 3_600_000 else f"{ms / 3_600_000:.0f} год"
+
+
+def _aged(
+    trades: Sequence[Mapping[str, Any]],
+    now_ms: int,
+    grace_ms: int,
+    keep: Callable[[Mapping[str, Any]], bool],
+    link: bool = False,
+) -> str | None:
+    """«N — S38 X/USDT:USDT 3 год, …» of the rows ``keep`` accepts whose time (``_since``) is more than ``grace_ms``
+    before ``now_ms``, oldest first; None when there is none. ``link``: append «(link_id)» to a row named by its symbol
+    (a row without a symbol is already named by its link id)."""
+    rows = sorted(
+        ((s, t) for t in trades if keep(t) and (s := _since(t)) is not None and now_ms - s > grace_ms),
+        key=lambda x: (x[0], str(x[1].get("link_id"))),
+    )
+    if not rows:
+        return None
+
+    def name(s: float, t: Mapping[str, Any]) -> str:
+        text = f"{t.get('setup') or '?'} {t.get('symbol') or t.get('link_id')} {_age(now_ms - s)}"
+        return f"{text} ({t['link_id']})" if link and t.get("symbol") and t.get("link_id") else text
+
+    return f"{len(rows)} — {', '.join(name(s, t) for s, t in rows)}"
+
+
+def demo_state_notes(trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[str]:
+    """Item 569: ``open`` rows with no target order in the journal (``tp_link`` empty) and no time exit under way
+    (``exit_ts`` empty), filled more than ``TARGET_GRACE_MS`` ago (finding 3: nobody re-places a lost target), and
+    ``unknown`` rows (the entry order's reply lost or not recorded; the venue may hold no order) placed more than
+    ``UNKNOWN_GRACE_MS`` ago, each with its ``link_id`` (finding 4; nothing else in the tool prints it). An empty
+    ``tp_link`` is not proof of no target: when the venue refuses the target limit the trader sets a position-level
+    take-profit, which the journal does not record. A non-string ``tp_link`` and a non-numeric or zero ``exit_ts`` count
+    as empty (the row is then named: a check rather than silence). Only ``open`` rows: the four closed without
+    ``tp_link`` (21-22.10) predate the target limit. A row without ``opened_ts`` is dated by its signal bar, one with
+    neither time is skipped. Empty list when there is nothing."""
+
+    def no_target(t: Mapping[str, Any]) -> bool:
+        tp = t.get("tp_link")
+        return t.get("status") == "open" and not (isinstance(tp, str) and tp.strip()) and not _num(t.get("exit_ts"))
+
+    notes = []
+    if text := _aged(trades, now_ms, TARGET_GRACE_MS, no_target):
+        notes.append(
+            "демо-угоди open без ордера цілі в журналі (tp_link порожній, виходу за часом нема, вхід понад "
+            f"{TARGET_GRACE_MS // 60_000} хв тому): {text}{NO_TARGET_TAIL}"
+        )
+    if text := _aged(trades, now_ms, UNKNOWN_GRACE_MS, lambda t: t.get("status") == "unknown", link=True):
+        notes.append(
+            "демо-угоди unknown (відповідь на ордер входу загублено або не записано, ордера на біржі може не бути) "
+            f"понад {UNKNOWN_GRACE_MS // 60_000} хв від розміщення: {text}{UNKNOWN_TAIL}"
+        )
+    return notes
+
 
 def demo_notes(rows: Sequence[Mapping[str, Any]], trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[str]:
     """The report's notes on the demo as a whole, in the report's order: three or more setups with «ні» on one side of
-    their band (a systemic cause), the stuck ``open`` trades (``stuck_demo``) and the closed trades whose P&L disagrees
-    with the prices (``demo_pnl_check``). ``rows``: the report's rows (only the demo R rows are read)."""
+    their band (a systemic cause), the stuck ``open`` trades (``stuck_demo``), ``open`` trades with no target order in
+    the journal and aged ``unknown`` entries (``demo_state_notes``) and the closed trades whose P&L disagrees with the
+    prices (``demo_pnl_check``). ``rows``: the report's rows (only the demo R rows are read)."""
     demo_no = [r for r in rows if r["group"] == "demo" and not r["key"].endswith(":fill") and r["verdict"] == NO]
     notes: list[str] = []
     for side in ("нижче", "вище"):
@@ -1839,6 +1923,7 @@ def demo_notes(rows: Sequence[Mapping[str, Any]], trades: Sequence[Mapping[str, 
             + ", ".join(f"{t['setup']} {t['symbol']}" for t in stuck)
             + "; вони не входять у закриті вибірки, тож n демо неповне, доки їх не закрито"
         )
+    notes += demo_state_notes(trades, now_ms)
     bad_pnl = pnl_mismatches(trades)
     if bad_pnl:
         notes.append(

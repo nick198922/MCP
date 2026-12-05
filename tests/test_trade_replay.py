@@ -85,6 +85,65 @@ def test_stop_on_wrong_side_is_dropped():
     assert r.status == "time" and r.r_gross is None
 
 
+def test_long_limit_filled_at_an_open_beyond_the_stop_is_stopped_before():
+    # the first bar opens at 90, below both the limit (100) and the stop (95); the price then runs to the target
+    b = bars((90, 91, 89, 90.5), (90.5, 111, 90, 110), (110, 112, 109, 111))
+    r = replay(b, side="long", start_ms=T0, entry=100, stop=95, target=110, cost_frac=0.002)
+    # the old rule filled at 90, dropped the stop and booked the target: +22 %, no R
+    assert r.status == "stopped_before" and r.fill == 100 and r.fill_t == T0
+    assert r.exit == 95 and r.exit_t == T0 and r.bars_to_exit == 0
+    assert r.ret == pytest.approx(-0.05) and r.r_gross == pytest.approx(-1.0)
+    assert r.r_net == pytest.approx(-1.0 - 0.002 * 100 / 5)
+    assert r.mfe_r is None and r.mae_r == pytest.approx(-11 / 5)
+    assert r.paper_status == "target" and r.target_after_stop is True
+    be = replay(b, side="long", start_ms=T0, entry=100, stop=95, target=110, cost_frac=0.002, be_at_r=1.0)
+    assert be.status == "stopped_before" and be.r_gross == pytest.approx(-1.0)
+
+
+def test_short_limit_filled_at_an_open_beyond_the_stop_is_stopped_before():
+    b = bars((106, 107, 105.5, 106.5), (106.5, 107, 89, 90))
+    r = replay(b, side="short", start_ms=T0, entry=100, stop=105, target=90, cost_frac=0.0)
+    assert r.status == "stopped_before" and r.fill == 100 and r.exit == 105
+    assert r.ret == pytest.approx(-0.05) and r.r_gross == pytest.approx(-1.0) and r.r_net == pytest.approx(-1.0)
+    assert r.mae_r == pytest.approx(-7 / 5)
+
+
+def test_open_exactly_at_the_stop_is_beyond_it_and_just_inside_is_a_gap_fill():
+    at = replay(bars((95, 96, 94.5, 95.5), (95.5, 111, 95.5, 110)), side="long", start_ms=T0, entry=100, stop=95,
+                target=110, cost_frac=0.0)  # fmt: skip
+    assert at.status == "stopped_before" and at.r_gross == pytest.approx(-1.0)
+    inside = replay(bars((95.5, 96, 95.2, 95.8), (95.8, 111, 95.5, 110)), side="long", start_ms=T0, entry=100, stop=95,
+                    target=110, cost_frac=0.0)  # fmt: skip
+    assert inside.status == "target" and inside.fill == 95.5 and inside.r_gross == pytest.approx(14.5 / 5)
+
+
+def test_open_beyond_the_stop_after_a_hole_in_the_data():
+    # the limit waits above the market; the bars resume after a hole already below the stop
+    b = bars((105, 106, 104, 105)) + bars((92, 93, 91, 92), (92, 111, 92, 110), t0=T0 + 5 * H)
+    r = replay(b, side="long", start_ms=T0, entry=100, stop=95, target=110, cost_frac=0.0)
+    assert r.status == "stopped_before" and r.fill_t == T0 + 5 * H and r.fill == 100 and r.exit == 95
+
+
+def test_market_entry_beyond_the_stop_still_drops_the_stop():
+    b = bars((90, 91, 89, 90.5), (90.5, 92, 90, 91), (91, 91, 91, 91))
+    r = replay(b, side="long", start_ms=T0, entry=None, stop=95, target=None, hold_ms=2 * H, cost_frac=0.0)
+    assert r.status == "time" and r.r_gross is None
+
+
+def test_script_summary_counts_stopped_before_as_a_stop():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import calls_hourly as ch
+
+    b = bars((90, 91, 89, 90.5), (90.5, 111, 90, 110))
+    r = replay(b, side="long", start_ms=T0, entry=100, stop=95, target=110, cost_frac=0.0)
+    row = {"evaluable": "y", "setup": "s", "side": "long", "asset": "BTC"}
+    md = ch.summarise([(row, r, "x", 100.0, 95.0, r)])
+    assert "| усі (y) | 1 | 0 | 1 | 0 | 0 % | -1.00 |" in md
+
+
 def test_bad_side():
     with pytest.raises(ValueError):
         replay([], side="buy", start_ms=0, entry=1, stop=None, target=None)

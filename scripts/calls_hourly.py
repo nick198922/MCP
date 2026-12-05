@@ -163,7 +163,8 @@ def summarise(results: list[tuple[dict, Replay, str, float | None, float | None,
     out = ["# Заклики на годинних свічках: підсумок", ""]
     out.append(
         f"Правила: вхід — ліміт на ближньому краї зони (чекаємо {FILL_H} год; година заклику — хвилинні свічки; одна ціна в межах 0.5 % від ринку = вхід за ринком), стоп від "
-        f"бару входу, перша ціль з наступного бару, обидва в одному барі = стоп, вихід за часом через {HOLD_H} год; "
+        f"бару входу, перша ціль з наступного бару, обидва в одному барі = стоп, ліміт, бар заповнення якого відкрився вже за "
+        f"стопом, = стоп до входу (−1R), вихід за часом через {HOLD_H} год; "
         f"R — від запланованого ризику; витрати {COST * 100:.2f} % за коло."
     )
     out.append("")
@@ -174,7 +175,7 @@ def summarise(results: list[tuple[dict, Replay, str, float | None, float | None,
         rn = [r.r_net for _, r in rows]
         lo, hi = boot_ci(rn) if len(rn) >= 5 else (float("nan"), float("nan"))
         st = {k: sum(r.status == k for _, r in rows) for k in ("target", "stop", "time")}
-        st["stop"] += sum(r.status == "breakeven" for _, r in rows)
+        st["stop"] += sum(r.status in ("breakeven", "stopped_before") for _, r in rows)
         return [
             f"| {title} | {len(rows)} | {st['target']} | {st['stop']} | {st['time']} | "
             f"{sum(x > 0 for x in rn) / len(rn) * 100:.0f} % | {statistics.fmean(rn):+.2f} | [{lo:+.2f}; {hi:+.2f}] | "

@@ -1171,7 +1171,9 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "/trade і journal_add з часом відкриття; імпорт — «невідомо»). Відкрита для правила 7 — не закрита в журналі "
         "(/close): забутий рядок дає хибне «порушено», тож у клітинці — id рядків «#доливка у #рядок» (до 5 пар). "
         "Пізнє /close минулих «порушено» не знімає: часом закриття стає мить команди. Справжній час закриття задає лише "
-        "journal_close з closed_ts, поки рядок ще відкритий. «P&L доливок» — P&L лише рядків-доливок, не всієї позиції.",
+        "journal_close з closed_ts, поки рядок ще відкритий. «P&L доливок» — P&L лише рядків-доливок, не всієї позиції. "
+        "«Стоп відсунуто» — лише за переносами, записаними /movestop (будь-яке послаблення, навіть стопу в плюсі); "
+        "без запису — «невідомо», не «виконано».",
         "Ефект правил міряє журнал: через 4–8 тижнів порівняй P&L угод з порушеннями і без. Правила змінює лише власник.",
     ),
     "rec_n": (
@@ -8154,10 +8156,15 @@ RULES_WEEK_NOTE = (
     "«P&L доливок» — закритий P&L лише рядків-доливок, а не позиції, в яку доливали. «Порушено» — лише коли в обох рядків є "
     "справжній час відкриття й вхід — ціна на момент відкриття (рядки /trade і journal_add); вхід імпорту з бірж — "
     "середній за всі його fill, зокрема пізніші, а рядок Bybit без часу відкриття міг бути тоді відкритим — це "
-    "«невідомо». Доливки всередині однієї імпортованої угоди не видно взагалі. «Стоп не відсувати» не перевіряється: "
-    "журнал не зберігає переносів стопу."
+    "«невідомо». Доливки всередині однієї імпортованої угоди не видно взагалі. «Стоп не відсувати» — лише за "
+    "переносами, які власник записав командою /movestop у Telegram: перенос, що збільшив ризик (у лонга стоп нижче, у "
+    "шорта — вище), — «стоп відсунуто», будь-яке послаблення, навіть стопу, що вже в зоні прибутку; угода без жодного "
+    "записаного переносу — «невідомо», бо перенос на біржі без запису журнал не бачить; перенос від стопу, якого в "
+    "журналі не було, і перший перенос, коли стоп у журналі не на збитковому боці від входу (одруківка або стоп, уже "
+    "перенесений на біржі), оцінити не можна. Переноси, скасовані /movestop ID undo, не враховано. Рахується в тижні "
+    "відкриття угоди."
 )
-RULES_WEEK_EXTRA_HEAD = ("6 · лонг в альті без тези (попередження)", "7 · усереднення збиткової (окремо)")
+RULES_WEEK_EXTRA_HEAD = ("6 · лонг в альті без тези (попередження)", "7 · усереднення збиткової, стоп (окремо)")
 
 
 def rules_option_expiry_ts(symbol: object) -> float | None:
@@ -8430,9 +8437,45 @@ def _rules_normalize(rows: list[dict]) -> list[dict]:
                 "target": _num(t.get("target")),
                 "thesis": rules_owner_thesis(t.get("thesis"), tags),
                 "pnl": _num(t.get("pnl")) if status == "closed" else None,
+                "stop_moves": t.get("stop_moves"),
             }
         )
     return out
+
+
+def rules_stop_move_status(side: object, old_stop: object, new_stop: object) -> str:
+    """Copy of analytics.rules_check.stop_move_status: rule 7, one recorded stop move: violated when it adds risk (a
+    long's stop lowered, a short's raised; any loosening, even of a stop in profit), ok for a tightening or the same
+    price, unknown without a stop before."""
+    sign = 1.0 if side == "long" else -1.0 if side == "short" else None
+    o, n = _num(old_stop), _num(new_stop)
+    if sign is None or o is None or n is None or o <= 0 or n <= 0:
+        return "unknown"
+    return "violated" if sign * (o - n) > 0 else "ok"
+
+
+def rules_stop_move_statuses(side: object, moves: list[dict], entry: object) -> list[str]:
+    """Copy of analytics.rules_check.stop_move_statuses: each move's status, in recording order; the first one is
+    unknown when the journal's stop it starts from is not on the loss side of the entry (or the entry is unknown)."""
+    st = [rules_stop_move_status(side, m.get("old_stop"), m.get("new_stop")) for m in moves]
+    if st and st[0] != "unknown":
+        sign = 1.0 if side == "long" else -1.0
+        e, o = _num(entry), _num(moves[0].get("old_stop"))
+        if e is None or e <= 0 or o is None or sign * (e - o) <= 0:
+            st[0] = "unknown"
+    return st
+
+
+def rules_stop_moves_status(side: object, moves: object, entry: object = None, option: bool = False) -> tuple[str, int]:
+    """Copy of analytics.rules_check.stop_moves_status: (status, moves that added risk); unknown with no recorded move."""
+    if option or side not in ("long", "short"):
+        return "na", 0
+    ms = [m for m in moves if isinstance(m, dict)] if isinstance(moves, list) else []
+    if not ms:
+        return "unknown", 0
+    st = rules_stop_move_statuses(side, ms, entry)
+    away = st.count("violated")
+    return ("violated" if away else "unknown" if "unknown" in st else "ok"), away
 
 
 def _rules_day_stops(xs: list[dict], day_loss: float, streak: int = RULES_STREAK) -> dict[str, dict]:
@@ -8594,6 +8637,7 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
             r[8] = "violated" if late or big else "unknown" if late is None or big is None else "ok"
         else:
             r[8] = "na"
+        moved, n_away = rules_stop_moves_status(x["side"], x["stop_moves"], x["entry"], x["option"])
         out.append(
             {
                 "id": x["id"],
@@ -8619,6 +8663,8 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
                 "imported": x["imported"],
                 "averaging": avg[x["i"]][0],
                 "averaging_into": avg[x["i"]][1],
+                "stop_moved": moved,
+                "stop_moves_away": n_away,
             }
         )
     return out
@@ -8695,6 +8741,9 @@ def rules_weekly(rows: list[dict], now_ts: float, dep: float = RULES_DEPOSIT) ->
         avg = [c["averaging"] for c in cs]
         v7, u7 = avg.count("violated"), avg.count("unknown")
         pnls7 = [c["pnl"] for c in cs if c["averaging"] == "violated" and c["pnl"] is not None]
+        sm = [c["stop_moved"] for c in cs]
+        vs, ks = sm.count("violated"), sm.count("violated") + sm.count("ok")
+        pnls_s = [c["pnl"] for c in cs if c["stop_moved"] == "violated" and c["pnl"] is not None]
         out.append(
             {
                 "week": wk,
@@ -8723,6 +8772,13 @@ def rules_weekly(rows: list[dict], now_ts: float, dep: float = RULES_DEPOSIT) ->
                     "unknown": u7,
                 },
                 "pnl_averaging": sum(pnls7) if pnls7 else None,
+                "r7_stop": {
+                    "status": _rules_status(vs, ks, sm.count("unknown")),
+                    "violated": vs,
+                    "checked": ks,
+                    "unknown": sm.count("unknown"),
+                },
+                "pnl_stop_moved": sum(pnls_s) if pnls_s else None,
             }
         )
     return out
@@ -8950,6 +9006,11 @@ def _rule67_cells(w: dict, into: list[str] | None = None) -> str:
     if into:
         more = len(into) - RULES_7_PAIRS_SHOWN
         seven += f"<br><span class='mut'>{_e('; '.join(into[:RULES_7_PAIRS_SHOWN]) + (f'; ще {more}' if more > 0 else ''))}</span>"
+    rs, pnl_s = w["r7_stop"], w["pnl_stop_moved"]
+    if rs["checked"]:  # only trades with a recorded /movestop; the rest are unknown and not shown here
+        seven += f"<br><span class='{'bad' if rs['violated'] else 'mut'}'>стоп відсунуто {rs['violated']} з {rs['checked']}</span>" + (
+            f" <span class='mut'>· P&amp;L {_e(_usd(pnl_s, True))}</span>" if rs["violated"] and pnl_s is not None else ""
+        )
     return f"<td class='num'>{six}</td><td class='num'>{seven}</td>"
 
 
@@ -9020,6 +9081,11 @@ def block_rules_week(rows: list[dict] | None, now: float) -> str:
         f" Окремо (не в «Порушили»): правило 7, усереднення — порушили {sum(r['violated'] for r in r7)} з "
         f"{sum(r['checked'] for r in r7)} перевірених, невідомо {sum(r['unknown'] for r in r7)}; правило 6 — лонгів в альтах "
         f"без записаної тези {r6_no} з {r6_n} (попередження, не порушення)."
+    )
+    rs = [w["r7_stop"] for w in weeks]
+    total += (
+        f" Правило 7, стоп не відсувати — відсунули в {sum(r['violated'] for r in rs)} з {sum(r['checked'] for r in rs)} угод "
+        f"із записаним /movestop, невідомо (без записаних переносів або не оцінити) {sum(r['unknown'] for r in rs)}."
     )
     out.append(f"<p class='note'>{_e(total)}</p><p class='note'>{_e(RULES_WEEK_NOTE)}</p>")
     return "".join(out)
@@ -9659,6 +9725,23 @@ def fc_weekly(rows: list[dict]) -> list[dict]:
     return out
 
 
+def journal_with_stop_moves(con: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """``rows`` (journal rows with their ids) with ``stop_moves`` = [{ts, old_stop, new_stop}, ...] (in recording
+    order: by id, not ts, which a clock step back could reorder) set on the rows that have recorded stop moves (table
+    journal_stop_moves, schema v47: /movestop; rule 7). Moves voided by "/movestop ID undo" are left out. A store
+    before v47 or a row without moves gets no key: rules_trade_checks reads it as no move recorded (unknown)."""
+    if not rows or not cmn.has_table(con, "journal_stop_moves"):
+        return rows
+    moves: dict[object, list[dict]] = {}
+    sql = "SELECT journal_id, ts, old_stop, new_stop FROM journal_stop_moves WHERE void = 0 ORDER BY journal_id, id"
+    for r in con.execute(sql):
+        moves.setdefault(r[0], []).append({"ts": r[1], "old_stop": r[2], "new_stop": r[3]})
+    for t in rows:
+        if t.get("id") in moves:
+            t["stop_moves"] = moves[t["id"]]
+    return rows
+
+
 def load_journal(path: Path) -> tuple[dict | None, str | None]:
     """{'journal': rows | None, 'rec_paper': rows | None, 'trade_plan': rows | None, 'plan_shadow': int,
     'forecast_log': rows | None} (None = no such table; trade_plan without the demo trader's shadow plans, which are
@@ -9670,12 +9753,15 @@ def load_journal(path: Path) -> tuple[dict | None, str | None]:
         con.row_factory = sqlite3.Row
         out: dict = {"journal": None, "rec_paper": None, "trade_plan": None, "plan_shadow": 0, "forecast_log": None}
         if cmn.has_table(con, "journal"):
-            out["journal"] = [
-                dict(r)
-                for r in con.execute(
-                    "SELECT * FROM journal ORDER BY COALESCE(closed_ts, opened_ts) DESC, id DESC LIMIT ?", (JOURNAL_MAX_ROWS,)
-                )
-            ]
+            out["journal"] = journal_with_stop_moves(
+                con,
+                [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT * FROM journal ORDER BY COALESCE(closed_ts, opened_ts) DESC, id DESC LIMIT ?", (JOURNAL_MAX_ROWS,)
+                    )
+                ],
+            )
         if cmn.has_table(con, "rec_paper"):
             out["rec_paper"] = [
                 dict(r) for r in con.execute("SELECT * FROM rec_paper ORDER BY opened_ts DESC, id DESC LIMIT ?", (REC_MAX_ROWS,))

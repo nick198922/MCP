@@ -3788,6 +3788,29 @@ def test_rules_copies_match_the_analytics_reference():
     for th in ("імпорт з Bybit: теза не записана", "CPI: up", "", None, 5):
         for tags in (["bybit", "import", "option"], ["option"], []):
             assert db.rules_owner_thesis(th, tags) == rc.owner_thesis(th, tags), (th, tags)
+    for side in ("long", "short", None, "buy"):  # rule 7, one recorded stop move, and a trade's moves
+        for old in (None, 0.0, 95.0, 100.0, float("nan"), True):
+            for new in (None, 90.0, 100.0, 105.0):
+                assert db.rules_stop_move_status(side, old, new) == rc.stop_move_status(side, old, new), (side, old, new)
+        for ms in (
+            None,
+            [],
+            "[]",
+            [{"old_stop": 100.0, "new_stop": 90.0}],
+            [{"old_stop": None, "new_stop": 90.0}, 5],
+            [{"old_stop": 100.0, "new_stop": 95.0}, {"old_stop": 95.0, "new_stop": 90.0}],  # the first from the journal's stop
+        ):
+            for entry in (None, 0.0, 95.0, 100.0, 105.0, float("nan")):  # the journal stop 100 on either side of the entry
+                for opt in (False, True):
+                    assert db.rules_stop_moves_status(side, ms, entry, opt) == rc.stop_moves_status(side, ms, entry=entry, option=opt), (
+                        side,
+                        ms,
+                        entry,
+                        opt,
+                    )
+                if isinstance(ms, list) and side in ("long", "short"):
+                    ds = [m for m in ms if isinstance(m, dict)]
+                    assert db.rules_stop_move_statuses(side, ds, entry) == rc.stop_move_statuses(side, ds, entry), (side, ms, entry)
     import test_rules_check as trc
 
     rows = _rules_rows()
@@ -3820,6 +3843,8 @@ def test_rules_copies_match_the_analytics_reference():
             trc._alt_notional_rows() + [{**r, "id": 600 + r["id"]} for r in trc._alt_notional_lower_rows()],
             trc._averaging_rows(),  # rules 6 and 7, apart from RULES
             rows + [{**r, "id": 700 + r["id"], "thesis": "funding skew" if r["id"] % 2 else None} for r in trc._averaging_rows()],
+            trc._stop_move_rows(),  # rule 7's stop half (moves recorded by /movestop)
+            rows + [{**r, "id": 800 + r["id"]} for r in trc._stop_move_rows()],
         ):
             _same(db.rules_trade_checks(rs, now, dep), rc.trade_checks(rs, now_ts=now, deposit_usd=dep))
             _same(db.rules_weekly(rs, now, dep), rc.weekly_violations(rs, now_ts=now, deposit_usd=dep))
@@ -4133,6 +4158,51 @@ def test_journal_tab_shows_weekly_rule_violations(tmp_path):
     bare = tmp_path / "bare.sqlite"
     sqlite3.connect(bare).execute("CREATE TABLE funding_hist (ts INTEGER)").connection.close()
     assert "Таблиці journal у базі ще немає: перевіряти нема що." in db.render_journal(*db.load_journal(bare), now)
+
+
+def test_journal_weekly_block_shows_rule_7_stop_moves_and_the_loader_attaches_them(tmp_path):
+    import test_rules_check as trc
+
+    rows = trc._stop_move_rows()
+    now = trc.D + 20 * H
+    block = db.block_rules_week(rows, now)
+    row = _between(block, "2025-W41", "</tr>")
+    # SOL 31 (long, 170 -> 160) and ETH 33 (long, 3900 -> 3850) moved away, SOL 32 (short) tightened: 3 judged
+    assert "<span class='bad'>стоп відсунуто 2 з 3</span> <span class='mut'>· P&amp;L −$40</span>" in row
+    # SOL 35 (no stop before its move) and SOL 37 (a journal stop above the entry of a long) are unknown, as is BTC 34
+    assert (
+        "Правило 7, стоп не відсувати — відсунули в 2 з 3 угод із записаним /movestop, невідомо (без записаних переносів "
+        "або не оцінити) 3." in block
+    )
+    assert "«Стоп не відсувати» — лише за переносами, які власник записав командою /movestop" in block
+    assert "будь-яке послаблення, навіть стопу, що вже в зоні прибутку" in block
+    assert "перший перенос, коли стоп у журналі не на збитковому боці від входу" in block
+    assert "Переноси, скасовані /movestop ID undo, не враховано." in block
+    assert (
+        "«Стоп відсунуто» — лише за переносами, записаними /movestop (будь-яке послаблення, навіть стопу в плюсі)"
+        in (db.HELP["rules_week"][2])
+    )
+    # without any recorded move the cell shows nothing for the stop half; «unknown» is never «виконано»
+    plain = [{k: v for k, v in r.items() if k != "stop_moves"} for r in rows]
+    assert "стоп відсунуто" not in _between(db.block_rules_week(plain, now), "2025-W41", "</tr>")
+    # the loader reads table journal_stop_moves (schema v47) read-only and attaches the moves to their rows in
+    # recording order (id, not ts: the clock stepped back before the second one), voided moves left out
+    p = _journal_db(tmp_path / "m.sqlite", [_jrow(0, "SOLUSDT", "long", '["telegram"]', "open", None, None)], None)
+    con = sqlite3.connect(p)
+    con.executemany(
+        "INSERT INTO journal_stop_moves (journal_id, ts, old_stop, new_stop, void) VALUES (?, ?, ?, ?, ?)",
+        [(1, 200, 170.0, 165.0, 0), (1, 100, 165.0, 1600.0, 1), (1, 150, 165.0, 160.0, 0), (2, 100, 1.0, 2.0, 0)],
+    )
+    con.commit()
+    con.close()
+    before = p.read_bytes()
+    got, err = db.load_journal(p)
+    assert err is None and p.read_bytes() == before
+    (j,) = got["journal"]
+    assert j["stop_moves"] == [{"ts": 200, "old_stop": 170.0, "new_stop": 165.0}, {"ts": 150, "old_stop": 165.0, "new_stop": 160.0}]
+    # a store before v47 (no such table) reads as before: no key, so the stop half is unknown
+    old = _journal_db(tmp_path / "o.sqlite", [_jrow(0, "SOLUSDT", "long", '["telegram"]', "open", None, None)], None, range(47))
+    assert "stop_moves" not in db.load_journal(old)[0]["journal"][0]
 
 
 def test_journal_weekly_block_shows_rules_6_and_7_apart():

@@ -918,3 +918,101 @@ def test_rules_6_and_7_stay_out_of_the_journal_checks():
         _t(2, "SOLUSDT", "long", D - H, None, None, entry=180.0, status="open"),  # an add below the first: averaging
     ]
     assert all(set(c["rules"]) == set(rc.RULES) for c in rc.trade_checks(rows, now_ts=D))
+
+
+# ---------------------------------------------------------------- rules 6 and 7 on the journal, apart from RULES
+
+TG = '["telegram"]'  # a /trade row: its entry is the price at the opening
+
+
+def _averaging_rows():
+    """Rule 7's averaging half judged at each opening; /trade rows unless tagged otherwise. Expectations in the test."""
+    return [
+        _t(1, "SOLUSDT", "long", D, D + 10 * H, -50.0, TG, entry=185.0),
+        _t(2, "SOL", "long", D + 2 * H, D + 10 * H, -20.0, TG, entry=180.0),  # SOL 1 open at 185: averaging
+        _t(3, "SOLUSDT", "long", D + 3 * H, D + 4 * H, 5.0, TG, entry=190.0),  # above both open entries: not averaging
+        _t(4, "SOLUSDT", "long", D + 10 * H, D + 11 * H, 1.0, TG, entry=170.0),  # 1 and 2 closed at that second: nothing open
+        _t(5, "AVAXUSDT", "short", D, None, None, TG, entry=20.0, status="open"),
+        _t(6, "AVAX", "short", D + H, D + 2 * H, -3.0, TG, entry=21.0),  # a short: above the open entry is averaging
+        _t(7, "DOGEUSDT", "long", D, D + 5 * H, -9.0, HL, entry=0.2),  # an import: its entry averages later fills
+        _t(8, "DOGE", "long", D + H, D + 2 * H, -1.0, TG, entry=0.1),  # below it, but the import's entry is no price: unknown
+        _t(9, "XRPUSDT", "long", D + 6 * H, D + 6 * H, -4.0, BYBIT, entry=3.0),  # Bybit: no opening time, closed at 06:00
+        _t(10, "XRP", "long", D + 5 * H, D + 7 * H, -2.0, TG, entry=2.0),  # XRP 9 may have been open at 05:00: unknown
+        _t(11, "XRP", "long", D + 8 * H, D + 9 * H, 1.0, TG, entry=1.0),  # 9 closed before 08:00; 10 closed at 07:00: na
+        _t(12, "ETHUSDT", "long", D, D + 3 * H, -5.0, TG, entry=4000.0),
+        _t(13, "ETH", "long", D, D + H, -1.0, TG, entry=3900.0),  # the same second: the order cannot be told
+        _t(14, "BTCUSDT", "long", D + 2 * H, D + 2 * H, -6.0, BYBIT, entry=90000.0),  # no opening time, BTC 15 opened before its close
+        _t(15, "BTCUSDT", "long", D + H, D + 3 * H, 2.0, TG, entry=91000.0),
+        _t(16, "SOL-17OCT25-200-C", "long", D + 2 * H, D + 3 * H, -1.0, '["option"]', entry=1.0, size=0.1),  # an option
+    ]
+
+
+def test_rule_7_on_the_journal_judged_at_each_opening():
+    c = _by_id(rc.trade_checks(_averaging_rows(), now_ts=D + 20 * H))
+    st = {i: c[i]["averaging"] for i in c}
+    assert st == {
+        1: rc.NA,  # nothing of SOL long open before it (no lookahead: 2 and 3 opened later)
+        2: rc.VIOLATED,
+        3: rc.OK,
+        4: rc.NA,
+        5: rc.NA,
+        6: rc.VIOLATED,
+        7: rc.NA,
+        8: rc.UNKNOWN,
+        9: rc.UNKNOWN,  # its opening is some time before 06:00: XRP 10 (opened 05:00) may have been open then
+        10: rc.UNKNOWN,
+        11: rc.NA,
+        12: rc.UNKNOWN,
+        13: rc.UNKNOWN,
+        14: rc.UNKNOWN,
+        15: rc.UNKNOWN,  # BTC 14 has no opening time and closed after 01:00: maybe open
+        16: rc.NA,
+    }
+    assert c[2]["averaging_into"] == [1] and c[6]["averaging_into"] == [5] and c[8]["averaging_into"] == []
+    # a short at or below the open entry, a long at or above it: not averaging a loser (this half only)
+    rows = _averaging_rows()[:6]
+    rows[5] = {**rows[5], "entry": 20.0}
+    assert _by_id(rc.trade_checks(rows, now_ts=D + 20 * H))[6]["averaging"] == rc.OK
+    # an open row is held up to now_ts inclusive: a row opened after now is not compared with it
+    late = _t(17, "AVAX", "short", D + 30 * H, D + 31 * H, 1.0, TG, entry=25.0)
+    assert _by_id(rc.trade_checks([*_averaging_rows()[4:5], late], now_ts=D + 30 * H))[17]["averaging"] == rc.VIOLATED
+    assert _by_id(rc.trade_checks([*_averaging_rows()[4:5], late], now_ts=D + 29 * H))[17]["averaging"] == rc.NA
+
+
+def test_rules_6_and_7_in_the_weekly_report_apart_from_the_violation_counts():
+    rows = _averaging_rows() + [
+        {**_t(20, "PEPE", "long", D + 4 * H, D + 5 * H, 3.0, TG), "thesis": "листинг на Upbit"},
+        {**_t(21, "WIF", "long", D + 4 * H, D + 5 * H, 3.0, BYBIT), "thesis": "імпорт з Bybit: теза не записана"},
+        {**_t(22, "SUI", "long", D + 4 * H, D + 5 * H, 3.0, TG), "thesis": "  "},
+        {**_t(23, "xyz:TSLA", "long", D + 4 * H, D + 5 * H, 3.0, TG)},  # HIP-3: not a crypto alt
+    ]
+    now = D + 20 * H
+    c = _by_id(rc.trade_checks(rows, now_ts=now))
+    assert {i: c[i]["alt_long_thesis"] for i in (1, 5, 7, 12, 16, 20, 21, 22, 23)} == {
+        1: False,
+        5: None,  # a short
+        7: False,
+        12: None,  # a major
+        16: None,  # an option
+        20: True,
+        21: False,  # an import's placeholder is no thesis
+        22: False,
+        23: None,
+    }
+    (w,) = rc.weekly_violations(rows, now_ts=now)
+    # alt longs: SOL 1-4, DOGE 7-8, XRP 9-11, PEPE, WIF, SUI = 12; with a thesis only PEPE; imports DOGE 7, XRP 9, WIF
+    assert (w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]) == (12, 11, 3)
+    assert w["r7_averaging"] == {"status": rc.VIOLATED, "violated": 2, "checked": 3, "unknown": 7}
+    assert w["pnl_averaging"] == pytest.approx(-23.0)
+    # rules 6 and 7 move nothing in the existing counts or in the share «by the rules»: the two trades that averaged
+    # (2, 6) break none of RULES, so they are neither in n_violating nor in the tile's «violated»
+    assert all(set(x["rules"]) == set(rc.RULES) for x in c.values())
+    assert not any(st == rc.VIOLATED for i in (2, 6) for st in c[i]["rules"].values())
+    exact = {i for i in c if any(st == rc.VIOLATED and not (n == 4 and c[i]["approx"]) for n, st in c[i]["rules"].items())}
+    assert w["n_violating"] == len(exact) and 2 not in exact and 6 not in exact
+    assert rc.compliance_summary(rows, now_ts=now)["n_violated"] == len(exact)
+    # the thesis column changes rule 6 only
+    plain = rc.weekly_violations([{k: v for k, v in r.items() if k != "thesis"} for r in rows], now_ts=now)[0]
+    assert plain["r6_no_thesis"] == 12 and {k: v for k, v in plain.items() if k != "r6_no_thesis"} == {
+        k: v for k, v in w.items() if k != "r6_no_thesis"
+    }

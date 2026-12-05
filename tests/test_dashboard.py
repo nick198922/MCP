@@ -3818,6 +3818,8 @@ def test_rules_copies_match_the_analytics_reference():
             trc._alt_notional_lower_rows(),
             trc._alt_notional_bound_rows(),
             trc._alt_notional_rows() + [{**r, "id": 600 + r["id"]} for r in trc._alt_notional_lower_rows()],
+            trc._averaging_rows(),  # rules 6 and 7, apart from RULES
+            rows + [{**r, "id": 700 + r["id"], "thesis": "funding skew" if r["id"] % 2 else None} for r in trc._averaging_rows()],
         ):
             _same(db.rules_trade_checks(rs, now, dep), rc.trade_checks(rs, now_ts=now, deposit_usd=dep))
             _same(db.rules_weekly(rs, now, dep), rc.weekly_violations(rs, now_ts=now, deposit_usd=dep))
@@ -4131,6 +4133,30 @@ def test_journal_tab_shows_weekly_rule_violations(tmp_path):
     bare = tmp_path / "bare.sqlite"
     sqlite3.connect(bare).execute("CREATE TABLE funding_hist (ts INTEGER)").connection.close()
     assert "Таблиці journal у базі ще немає: перевіряти нема що." in db.render_journal(*db.load_journal(bare), now)
+
+
+def test_journal_weekly_block_shows_rules_6_and_7_apart():
+    import test_rules_check as trc
+
+    pepe = {**trc._t(20, "PEPE", "long", trc.D + 4 * H, trc.D + 5 * H, 3.0, trc.TG), "thesis": "листинг на Upbit"}
+    rows = trc._averaging_rows() + [pepe]
+    now = trc.D + 20 * H
+    block = db.block_rules_week(rows, now)
+    for head in db.RULES_WEEK_EXTRA_HEAD:
+        assert f"<th>{head}</th>" in block
+    (w,) = db.rules_weekly(rows, now)
+    row = _between(block, "2025-W41", "</tr>")
+    # rule 6: alt longs SOL 1-4, DOGE 7-8, XRP 9-11 and PEPE; only PEPE has a thesis; DOGE 7 and XRP 9 are imports
+    assert "<td class='num'>9 з 10<br><span class='mut'>з них імпорт 2</span></td>" in row
+    # rule 7: SOL 2 and AVAX 6 averaged (−$20, −$3), SOL 3 added above the open entries; 7 unknown
+    assert "<span class='bad'>2 з 3</span> <span class='mut'>· невідомо 7</span><br><span class='mut'>P&amp;L −$23</span>" in row
+    # «Порушили» keeps its meaning: neither averaging trade broke one of rules 1-5, 8
+    assert f"<td class='num'>{w['n_violating']}</td>" in row or f"<td class='num'>{w['n_violating']}<br>" in row
+    assert "Окремо (не в «Порушили»): правило 7, усереднення — порушили 2 з 3 перевірених, невідомо 7; правило 6 — " in block
+    assert "лонгів в альтах без записаної тези 9 з 10 (попередження, не порушення)." in block
+    assert "6 і 7 — окремими колонками" in block and "Доливки всередині однієї імпортованої угоди не видно" in block
+    quiet = db.block_rules_week([trc._t(1, "BTCUSDT", "short", trc.D, trc.D + H, 1.0, trc.TG, entry=90000.0)], now)
+    assert "<td class='num'><span class='mut'>—</span></td><td class='num'><span class='mut'>—</span></td>" in quiet
 
 
 def test_journal_tile_share_of_trades_by_the_rules(tmp_path):

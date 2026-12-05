@@ -15,8 +15,10 @@ docs/ideas/IDEA-20261113-x-traders.md (item 3.1) and chosen to be conservative w
   whose fill bar opens at or beyond the stop (long: open <= stop < entry): it fills at that open, the stop is dropped
   and the trade is held to the target or the time exit, i.e. optimistically. The rule is part of the registrations
   (3.1 KillaXBT, 3.2 Trader_XO, 3.3в btc_charlie) and is kept for them: such a trade has no R (left out of
-  ``per_call_r``) but its ``ret_net`` counts in ``per_call_ret`` (except an author's stop exit, ``author_stop``,
-  which then has no ``ret_net``). A recount of their runs on the cached bars (05.12,
+  ``per_call_r``), and its ``ret_net`` counts in ``per_call_ret`` unless the author reported a stop exit
+  (``author=("stop", t)``): with the stop dropped there is no stop price to book, so ``simulate`` returns
+  ``author_stop`` with no ``ret`` / ``ret_net`` and the call drops out of both lists (``("close", t)`` still books a
+  ``ret_net``). A recount of their runs on the cached bars (05.12,
   standing-improvements item 556) found no such fill among the calls, their variants or 50 placebo sets each. ``trade_replay.replay`` (the hourly tracker) books this case as
   ``stopped_before`` instead;
 * no exit within ``hold_ms`` after the fill bar → close of the last bar opening inside the hold window;

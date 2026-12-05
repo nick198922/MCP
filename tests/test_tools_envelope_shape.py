@@ -343,6 +343,10 @@ async def _seed_store(rt: Runtime) -> None:
         slippage=0.0005,
     )  # fmt: skip
     await rt.store.insert_ohlcv_batch("binanceusdm", "BTC/USDT:USDT", "4h", _sweep_bars(now_ts // 14_400 * 14_400))
+    # liquidations_summary: an empty store is ok=false since 2026-12-05 (nothing collected), so one stored liquidation.
+    await rt.store.insert_liquidations(
+        [{"ts": now_ts - 60, "venue": "bybit", "symbol": "BTCUSDT", "side": "sell", "qty": 0.1, "price": 80000.0, "notional_usd": 8000.0}]
+    )
     for i in range(20):
         ts = now_ts - (19 - i) * 3600
         await rt.store.insert_funding(

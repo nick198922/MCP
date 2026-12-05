@@ -28,8 +28,9 @@ BINANCE_COINM_MARK = ":coinm"
 # pairs quoted in USD1 / U (BTCUSD1, BTCU) do not match: they are linear.
 _COINM_SYMBOL = re.compile(r"([A-Z0-9]+)USD_(?:PERP|\d{6})")
 # USD face value of one COIN-M contract by base coin, from Binance dapi/v1/exchangeInfo `contractSize` on 2026-12-05
-# (tests/fixtures/binance_coinm_exchange_info_2026-12-05.json: BTC 100, the 19 other bases 10). Used only to correct
-# stored rows of the old parser; the live parser reads exchangeInfo itself. A base missing here is not guessed.
+# (tests/fixtures/binance_coinm_exchange_info_2026-12-05.json: BTC 100, the 19 other bases 10). Corrects stored rows
+# of the old parser; the live parser takes exchangeInfo sizes first and falls back to this table for a symbol missing
+# there (exchangeInfo down and nothing known from an earlier run). A base missing here is not guessed.
 BINANCE_COINM_CONTRACT_USD: Mapping[str, float] = {
     "BTC": 100.0,
     **dict.fromkeys(

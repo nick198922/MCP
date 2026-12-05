@@ -6,8 +6,11 @@ notional = contracts x price. Fixed in the parser (exchangeInfo sizes) and corre
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import logging
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -105,15 +108,40 @@ def test_parse_live_coinm_converts_contracts_to_coins_and_usd():
     assert parse_binance_force_order(no_z, SIZES)["qty_src"] == "q:coinm"
 
 
-def test_parse_coinm_without_a_known_size_is_dropped():
+def test_parse_coinm_without_exchange_info_takes_the_static_table():
+    # Item 558: with no exchangeInfo sizes at all the static table by base converts them (557 dropped every one).
     for ev in _coinm_events():
-        assert parse_binance_force_order(ev) is None  # no sizes at all (exchangeInfo unavailable)
-        assert parse_binance_force_order(ev, {"BTCUSDT": 1.0}) is None
+        assert parse_binance_force_order(ev) == parse_binance_force_order(ev, SIZES)
+        assert parse_binance_force_order(ev, {"BTCUSDT": 1.0}) == parse_binance_force_order(ev, SIZES)
+    ev = _coinm_events()[2]
+    ev["o"]["s"] = "BTCUSD_270924"  # a dated contract listed after the last exchangeInfo read: base BTC, 100 USD
+    assert parse_binance_force_order(ev, SIZES)["notional_usd"] == pytest.approx(187_800.0)
+    assert parse_binance_force_order(ev, {"BTCUSD_270924": 10.0})["notional_usd"] == pytest.approx(18_780.0)  # live first
+
+
+def test_parse_coinm_drops_are_tallied_and_st2_alone_keeps_a_linear_row():
+    tally: Counter = Counter()
     ev = _coinm_events()[0]
-    ev["o"]["s"] = "NEWUSD_PERP"  # looks like COIN-M, not in exchangeInfo
-    assert parse_binance_force_order(ev, SIZES) is None
-    ev["o"]["s"] = "NEWCOIN"  # unknown name format, but st == 2 (COIN-M on the live stream)
-    assert parse_binance_force_order(ev, SIZES) is None
+    ev["o"]["s"] = "NEWUSD_PERP"  # looks like COIN-M, base in neither exchangeInfo nor the static table
+    assert parse_binance_force_order(ev, SIZES, tally) is None
+    assert parse_binance_force_order(ev, SIZES, tally) is None
+    huge = _coinm_events()[3]
+    huge["o"]["z"] = "1e308"  # contracts x price (0.25) is finite, contracts x 10 USD overflows
+    assert parse_binance_force_order(huge, SIZES, tally) is None
+    # st == 2 on a symbol that is not COIN-M (557 dropped it silently): stored as a linear row, tallied for the log.
+    lin = copy.deepcopy(CAPTURE["linear"][1])
+    lin["o"]["st"] = 2
+    row = parse_binance_force_order(lin, SIZES, tally)
+    assert row == parse_binance_force_order(CAPTURE["linear"][1]) and row["qty_src"] == "z"
+    assert row["notional_usd"] == pytest.approx(0.148 * 44320.8)
+    assert tally == Counter(
+        {("NEWUSD_PERP", liq.COINM_UNKNOWN_SIZE): 2, ("TRXUSD_PERP", liq.COINM_BAD_USD): 1, ("BTCUSDT", liq.ST2_LINEAR): 1}
+    )
+    # Good messages leave the tally alone.
+    before = Counter(tally)
+    for good in [*_coinm_events(), *CAPTURE["linear"]]:
+        assert parse_binance_force_order(copy.deepcopy(good), SIZES, tally) is not None
+    assert tally == before
     ev["o"]["s"] = "ODDNAME"  # in exchangeInfo under a name the pattern does not know: still converted
     row = parse_binance_force_order(ev, {"ODDNAME": 10.0})
     assert row["notional_usd"] == pytest.approx(180.0) and row["qty_src"] == "z:coinm"
@@ -247,11 +275,18 @@ async def test_liquidations_summary_corrects_old_coinm_rows(state, tmp_path):
 async def test_liquidations_summary_only_unknown_coinm_rows_is_not_ok(state, tmp_path):
     rt = await _rt(state, tmp_path)
     now = int(NOW.timestamp())
-    await rt.store.insert_liquidations([_at({**_stored(_coinm_events()[2], "z"), "symbol": "NEWUSD_PERP"}, now - 60)])
+    old = _stored(_coinm_events()[2], "z")
+    await rt.store.insert_liquidations([_at({**old, "symbol": "NEWUSD_PERP"}, now - 1800), _at({**old, "qty": 0.0}, now - 60)])
     srv, _ = build_server(rt)
     try:
-        env = await _call(srv, "liquidations_summary", window_minutes=10)
-        assert env["ok"] is False and env["missing"] and any("1 of them" in w for w in env["warnings"])
+        env = await _call(srv, "liquidations_summary", window_minutes=60)
+        assert env["ok"] is False and env["missing"] and any("2 of them" in w for w in env["warnings"])
+        # The count covers bad qty / price rows too (correct_binance_coinm's `dropped`), so the reason names both.
+        assert env["missing"][0]["detail"] == (
+            "all 2 rows in the window are COIN-M rows with an unknown contract size or a bad qty / price"
+        )
+        env = await _call(srv, "liquidations_summary", window_minutes=10)  # only the qty-0 row: known size, bad qty
+        assert env["ok"] is False and "bad qty / price" in env["missing"][0]["detail"]
     finally:
         await rt.aclose()
 
@@ -284,28 +319,49 @@ async def test_rule_metrics_correct_old_coinm_rows(state, tmp_path):
 
 
 class DapiEx(FakeEx):
-    """FakeEx serving the live COIN-M exchangeInfo; ``down`` makes the endpoint fail."""
+    """FakeEx serving the live COIN-M exchangeInfo; ``down`` makes the endpoint fail, ``extra`` adds symbols, ``gate``
+    (an Event) holds the answer until it is set."""
 
     down = False
     calls = 0
+    extra: list = []
+    gate: asyncio.Event | None = None
 
     async def dapiPublicGetExchangeInfo(self, params):  # noqa: N802 - ccxt implicit endpoint name
         DapiEx.calls += 1
+        if DapiEx.gate is not None:
+            await DapiEx.gate.wait()
         if self.down:
             raise ccxt.NetworkError("dapi down")
-        return copy.deepcopy(INFO)
+        info = copy.deepcopy(INFO)
+        info["symbols"] += copy.deepcopy(DapiEx.extra)
+        return info
+
+
+# NEWUSD_PERP: a COIN-M symbol whose base is not in the static table, so only exchangeInfo can size it (10 USD here).
+NEW_INFO = {"symbol": "NEWUSD_PERP", "quoteAsset": "USD", "contractSize": 10}
+
+
+def _new_event() -> dict:
+    ev = _coinm_events()[0]  # ETHUSD_PERP z=18 at 1397.11
+    ev["o"]["s"] = "NEWUSD_PERP"
+    return ev
 
 
 @pytest.fixture
 def replay(monkeypatch):
+    events = [*CAPTURE["linear"], *CAPTURE["coinm"]]  # a test may append to it
+
     async def fake(url, subscribe, parser, *, max_seconds, **_):
-        for ev in [*CAPTURE["linear"], *CAPTURE["coinm"]]:
+        for ev in events:
             row = parser(copy.deepcopy(ev))
             if row:
                 yield row
 
     monkeypatch.setattr(liq, "_ws_consume", fake)
-    DapiEx.down, DapiEx.calls = False, 0
+    DapiEx.down, DapiEx.calls, DapiEx.extra, DapiEx.gate = False, 0, [], None
+    yield events
+    DapiEx.extra, DapiEx.gate = [], None
 
 
 async def test_binance_job_stores_coinm_converted_and_marked(state, tmp_path, replay):
@@ -327,13 +383,84 @@ async def test_binance_job_stores_coinm_converted_and_marked(state, tmp_path, re
         await rt.aclose()
 
 
-async def test_binance_job_without_contract_sizes_keeps_linear_and_drops_coinm(state, tmp_path, replay, caplog):
+async def test_binance_job_without_exchange_info_uses_the_static_table(state, tmp_path, replay, caplog):
+    # 557 dropped every COIN-M row when exchangeInfo failed; the static table sizes the known bases.
     rt = await _rt(state, tmp_path, DapiEx)
     DapiEx.down = True
+    caplog.set_level(logging.WARNING, logger="tradedesk.collector")
     try:
-        assert await sched_mod._collect_liquidations_binance(rt) == 2  # the run does not fail
+        assert await sched_mod._collect_liquidations_binance(rt) == 7  # the run does not fail
         rows = await rt.store.liquidations_in_window(since_ts=0, until_ts=2_000_000_000)
-        assert sorted(r["symbol"] for r in rows) == ["BTCUSDT", "ETHUSDT"] and {r["qty_src"] for r in rows} == {"z"}
-        assert any("COIN-M liquidations dropped" in r.getMessage() for r in caplog.records)
+        coinm = [r for r in rows if r["qty_src"] == "z:coinm"]
+        assert len(coinm) == 5 and sum(r["notional_usd"] for r in coinm) == pytest.approx(180 + 100 + 187_800 + 170 + 50)
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("contract sizes unavailable, using the static table" in m for m in msgs)
+        assert not any("dropped" in m for m in msgs)
     finally:
+        await rt.aclose()
+
+
+async def test_binance_job_keeps_the_last_known_sizes_when_exchange_info_fails(state, tmp_path, replay, caplog):
+    rt = await _rt(state, tmp_path, DapiEx)
+    DapiEx.extra = [NEW_INFO]
+    sizes: dict[str, float] = {}  # the job's dict (build_scheduler keeps one per job)
+    caplog.set_level(logging.WARNING, logger="tradedesk.collector")
+    try:
+        assert await sched_mod._collect_liquidations_binance(rt, coinm_sizes=sizes) == 7
+        assert sizes["NEWUSD_PERP"] == 10.0 and len(sizes) == 31
+        DapiEx.down = True  # the next run: dapi down, and NEWUSD_PERP (not in the static table) liquidates
+        replay.append(_new_event())
+        assert await sched_mod._collect_liquidations_binance(rt, coinm_sizes=sizes) == 8
+        (row,) = await rt.store.liquidations_in_window(since_ts=0, until_ts=2_000_000_000, symbol="NEWUSD_PERP")
+        assert row["notional_usd"] == pytest.approx(180.0) and row["qty_src"] == "z:coinm"  # 18 contracts x 10 USD
+        assert any("using last known sizes (31 symbols)" in r.getMessage() for r in caplog.records)
+    finally:
+        await rt.aclose()
+
+
+async def test_binance_job_counts_and_logs_dropped_coinm_rows(state, tmp_path, replay, caplog):
+    from tradedesk.collector.bad_rows import count_bad_rows  # noqa: PLC0415
+
+    rt = await _rt(state, tmp_path, DapiEx)
+    replay += [_new_event(), _new_event()]  # exchangeInfo does not list NEWUSD_PERP: dropped (557: silently)
+    st2 = copy.deepcopy(CAPTURE["linear"][0])
+    st2["o"]["st"] = 2  # ETHUSDT flagged st=2: stored as linear and logged (557: dropped silently)
+    replay.append(st2)
+    caplog.set_level(logging.WARNING, logger="tradedesk.collector")
+    try:
+        with count_bad_rows() as bad:
+            assert await sched_mod._collect_liquidations_binance(rt) == 8
+        assert bad.n == 2  # system_health -> collector[].last_rows_dropped
+        msgs = [r.getMessage() for r in caplog.records]
+        assert "Binance COIN-M liquidations dropped this window: 2: NEWUSD_PERP (unknown contract size) x2" in msgs
+        (st2_msg,) = [m for m in msgs if "st=2" in m]
+        assert st2_msg.endswith(f": 1: ETHUSDT ({liq.ST2_LINEAR}) x1")
+        eth = await rt.store.liquidations_in_window(since_ts=0, until_ts=2_000_000_000, symbol="ETHUSDT")
+        assert len(eth) == 2 and {r["qty_src"] for r in eth} == {"z"}
+    finally:
+        await rt.aclose()
+
+
+async def test_binance_job_does_not_wait_for_exchange_info(state, tmp_path, monkeypatch):
+    # 557 awaited exchangeInfo (up to ~30 s of retries) before connecting. Here dapi answers only after the stream has
+    # delivered a row: awaiting it first would deadlock (wait_for fails).
+    DapiEx.down, DapiEx.calls, DapiEx.extra, DapiEx.gate = False, 0, [], asyncio.Event()
+    seen: list = []
+
+    async def fake(url, subscribe, parser, *, max_seconds, **_):
+        for ev in [*CAPTURE["linear"], *CAPTURE["coinm"]]:
+            row = parser(copy.deepcopy(ev))
+            if row:
+                seen.append(row)
+                yield row
+        DapiEx.gate.set()
+
+    monkeypatch.setattr(liq, "_ws_consume", fake)
+    rt = await _rt(state, tmp_path, DapiEx)
+    sizes: dict[str, float] = {}
+    try:
+        assert await asyncio.wait_for(sched_mod._collect_liquidations_binance(rt, coinm_sizes=sizes), 5) == 7
+        assert len(seen) == 7 and DapiEx.calls == 1 and len(sizes) == 30  # sized by the static table meanwhile
+    finally:
+        DapiEx.gate = None
         await rt.aclose()

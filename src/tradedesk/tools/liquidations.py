@@ -95,7 +95,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
                     "liquidations",
                     "store",
                     "data_unavailable",
-                    f"all {fix.dropped} rows in the window are COIN-M rows with an unknown contract size",
+                    f"all {fix.dropped} rows in the window are COIN-M rows with an unknown contract size or a bad qty / price",
                 )
                 return b.build(None, ok=False)
         if not rows:

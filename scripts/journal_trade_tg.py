@@ -1,5 +1,7 @@
 """Record a trade in the local journal from the owner's Telegram command and answer with rules 1-5 and 8 for it (of
-rule 3 only the alt-notional half: open alt notional <= 2 deposits; the liquidation distance is not checked).
+rule 3 only the alt-notional half: open alt notional <= 2 deposits; the liquidation distance is not checked), rule 6
+as a warning for an alt long (a reason outside the chart: code cannot judge it) and of rule 7 only the averaging half
+(the journal's open position on the same asset and side has a better entry; stop moves are not checked).
 
     uv run python scripts/journal_trade_tg.py --text "/trade BTC long 84000 size 0.1 stop 82000 target 90000 thesis ..."
     uv run python scripts/journal_trade_tg.py --text "..." --db PATH      # another SQLite file
@@ -184,6 +186,43 @@ def rule3_line(check: dict[str, Any], symbol: str, status: str, journal_read: bo
     return f"{head}: {STATUS_UA[status]} — {_h('; '.join(parts))}."
 
 
+RULE6_HEAD = "Правило 6 · лонг в альті лише з причиною поза графіком (новина, перекіс funding, подія)"
+RULE7_HEAD = "Правило 7 · лише «не усереднювати збиткову», «стоп не відсувати» не перевірено"
+RULE7_IDS_SHOWN = 3  # open rows named in the rule 7 line; the rest are counted
+
+
+def rule6_line(reason: dict[str, Any]) -> str | None:
+    """Rule 6 for an alt long (rules_check.alt_long_reason) as a warning, never a pass: code cannot judge whether the
+    thesis is a reason outside the chart. None when the rule does not apply (not an alt long)."""
+    if not reason["applies"]:
+        return None
+    why = "теза записана — чи це причина поза графіком, код не оцінює" if reason["thesis"] else "тези немає — причину не записано"
+    return f"{RULE6_HEAD}: ⚠ перевірте самі — {_h(why)}."
+
+
+def _open_rows(items: list[dict[str, Any]], side: str) -> str:
+    shown = [f"#{x['id']} {x['symbol']}" + (f" за {fmt(x['entry'])}" if x["entry"] is not None else " без ціни входу") for x in items]
+    more = len(shown) - RULE7_IDS_SHOWN
+    return f"відкритий {SIDE_UA.get(side, side)} " + ", ".join(shown[:RULE7_IDS_SHOWN]) + (f" …ще {more}" if more > 0 else "")
+
+
+def rule7_line(avg: dict[str, Any], side: str, entry: float) -> str | None:
+    """The averaging half of rule 7 (rules_check.averaging_check) in words: the open rows on the same asset and side the
+    new entry is worse for, or why it cannot tell; 'do not move the stop' is not checked (the head says so). None when
+    it does not apply (an option, nothing open on that asset and side). Journal symbols are escaped."""
+    st = avg["status"]
+    if st == rc.NA:
+        return None
+    if st == rc.VIOLATED:
+        why = f"{_open_rows(avg['worse'], side)}; вхід {fmt(entry)} гірший — це усереднення збиткової позиції"
+        return f"{RULE7_HEAD}: {STATUS_UA[st]} — {_h(why)}."
+    if st == rc.UNKNOWN:
+        why = _open_rows(avg["unknown"], side) + " — не порівняти" if avg["unknown"] else NO_JOURNAL
+        return f"{RULE7_HEAD}: {STATUS_UA[st]} — {_h(why)}."
+    why = f"{_open_rows(avg['better'], side)}; вхід {fmt(entry)} не гірший — додавання за кращою ціною не порушує цієї половини"
+    return f"{RULE7_HEAD}: ✓ не усереднення збиткової — {_h(why)}."
+
+
 def pause_why(pause: dict[str, Any] | None) -> str | None:
     """Rule 4's 48 h pause after a big-loss day (rules_check.in_pause) in words; None outside a pause."""
     if pause is None:
@@ -267,9 +306,11 @@ def _rule8_line(trade: dict[str, Any], check: dict[str, Any], cap: float, now: f
 
 
 def build_reply(trade: dict[str, Any], trade_id: int, now: float, journal: list[dict[str, Any]] | None = None) -> str:
-    """Telegram HTML for a recorded trade: what was written and rules 1, 2, 4, 5 and 8 on it. Pure (time passed in);
-    the rules are analytics.rules_check (trade_checks, open_risk, day_stops) with its default thresholds on this row
-    among the real trades of ``journal`` (all journal rows; None = not read: rules 2 and 4 are 'unknown')."""
+    """Telegram HTML for a recorded trade: what was written and rules 1, 2, 4, 5 and 8 on it (3: its alt-notional
+    half, for an alt; 6: a warning for an alt long; 7: its averaging half, when the journal has the same asset and side
+    open). Pure (time passed in); the rules are analytics.rules_check (trade_checks, open_risk, day_stops,
+    alt_long_reason, averaging_check) with its default thresholds on this row among the real trades of ``journal``
+    (all journal rows; None = not read: rules 2, 4 and 7 are 'unknown')."""
     row = {
         "id": trade_id,
         "opened_ts": int(now),
@@ -311,6 +352,8 @@ def build_reply(trade: dict[str, Any], trade_id: int, now: float, journal: list[
         lines.append(rule3_line(check, trade["symbol"], st3, others is not None))
     lines.append(_rule4_line(check, None if others is None else rc.day_stops(rows)))
     lines.append(_rule5_line(trade, check["rules"][5]))
+    avg = rc.averaging_check(others, row)
+    lines += [x for x in (rule6_line(rc.alt_long_reason(row)), rule7_line(avg, trade["side"], trade["entry"])) if x is not None]
     lines.append(_rule8_line(trade, check, rc.DEPOSIT_USD * rc.PREMIUM_PCT / 100.0, now))
     caveat = CAVEAT.format(rules="2, 3 і 4" if st3 != rc.NA else "2 і 4")
     lines += ["", f"<i>{_h(caveat)} Закрити: /close {trade_id} ЦІНА_ВИХОДУ; не відбулася: /cancel {trade_id}.</i>"]

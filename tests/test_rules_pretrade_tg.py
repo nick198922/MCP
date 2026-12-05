@@ -179,10 +179,64 @@ def test_rule_3_alt_notional_half_with_the_open_alts():
     assert "3" not in statuses(out) and "Правило 3" not in out and "2 і 4 — за реальними угодами журналу" in out
 
 
+def _line(out, n):
+    return next((x for x in out.split("\n") if x.startswith(f"Правило {n} ")), None)
+
+
+def test_rule_6_is_a_warning_for_an_alt_long_and_never_a_pass():
+    out = rp.build_reply(rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"], NOW, [])
+    assert _line(out, 6) == (
+        "Правило 6 · лонг в альті лише з причиною поза графіком (новина, перекіс funding, подія): ⚠ перевірте самі — "
+        "тези немає — причину не записано."
+    )
+    assert "6" not in statuses(out) and "6" not in out.split("\n")[0]  # not a status, not in the verdict
+    check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90 thesis перекіс funding <b>", NOW)["check"]
+    out = rp.build_reply(check, NOW, [])
+    assert "⚠ перевірте самі — теза записана — чи це причина поза графіком, код не оцінює." in _line(out, 6)
+    assert "виконано" not in _line(out, 6) and "<b>" not in out.split("\n", 1)[1]  # the thesis text is never echoed raw
+    # a short, BTC / ETH and options get no rule 6 line
+    for text in ("/check SOL short 180 size 1", "/check BTC long 84000 size 0.1", "/check BTC call premium 80 expiry 5d"):
+        assert _line(rp.build_reply(rp.parse_check_command(text, NOW)["check"], NOW, []), 6) is None, text
+
+
+def test_rule_7_averaging_into_an_open_losing_position():
+    sol = _row(7, "SOLUSDT", "long", NOW - 5 * H, tags='["bybit", "import", "linear"]', size=5.0, entry=185.0, stop=175.0)
+    check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"]
+    out = rp.build_reply(check, NOW, [sol])
+    assert _line(out, 7) == (
+        "Правило 7 · лише «не усереднювати збиткову», «стоп не відсувати» не перевірено: ✗ порушено — "
+        "відкритий лонг #7 SOLUSDT за 185; вхід 180 гірший — це усереднення збиткової позиції."
+    )
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✗ порушено: 7</b>"
+    # adding at a better price: not a violation, and never "виконано" for the whole rule 7
+    out = rp.build_reply(rp.parse_check_command("/check SOL long 190 stop 180 target 210 risk 90", NOW)["check"], NOW, [sol])
+    assert _line(out, 7).startswith("Правило 7 · лише «не усереднювати збиткову», «стоп не відсувати» не перевірено: ✓ не усереднення")
+    assert "7" not in statuses(out) and "7" not in out.split("\n")[0] and "виконано" not in _line(out, 7)
+    # an open row without an entry: unknown, not in the verdict (half checked)
+    out = rp.build_reply(check, NOW, [{**sol, "entry": None}])
+    assert statuses(out)["7"] == "? невідомо" and "#7 SOLUSDT без ціни входу — не порівняти" in out
+    assert "7" not in out.split("\n")[0]
+    # nothing open on that asset and side, a paper row, an option: no rule 7 line
+    for journal, text in (
+        ([{**sol, "side": "short"}], "/check SOL long 180 size 1"),
+        ([{**sol, "tags": '["carry-paper"]'}], "/check SOL long 180 size 1"),
+        ([sol], "/check SOL-27NOV26-200-C premium 50"),
+    ):
+        assert _line(rp.build_reply(rp.parse_check_command(text, NOW)["check"], NOW, journal), 7) is None, text
+
+
+def test_rule_7_escapes_journal_symbols_and_counts_beyond_three():
+    # the journal's symbol is untrusted text: 'SOL/<b>&' is still the asset SOL (base_asset), shown escaped
+    bad = [_row(i, "SOL/<b>&", "long", NOW - H, tags="[]", entry=200.0 + i) for i in range(1, 6)]
+    out = rp.build_reply(rp.parse_check_command("/check SOL long 180 size 1", NOW)["check"], NOW, bad)
+    line = _line(out, 7)
+    assert "<b>" not in line and "#1 SOL/&lt;b&gt;&amp; за 201, #2" in line and "#4" not in line and "…ще 2;" in line
+
+
 def test_an_unreadable_journal_makes_rules_2_and_4_unknown(tmp_path):
     out = rp.handle("/check SOL long 180 stop 170 target 200 risk 90", tmp_path / "missing.sqlite", NOW)
-    assert statuses(out)["2"] == statuses(out)["3"] == statuses(out)["4"] == "? невідомо"
-    assert out.count("журнал не прочитано") == 3
+    assert statuses(out)["2"] == statuses(out)["3"] == statuses(out)["4"] == statuses(out)["7"] == "? невідомо"
+    assert out.count("журнал не прочитано") == 4  # rules 2, 3, 4 and 7's averaging half
     assert statuses(out)["1"] == "✓ виконано" and "? невідомо: 2, 4" in out.split("\n")[0]
     assert not (tmp_path / "missing.sqlite").exists()  # never created
 

@@ -1,0 +1,305 @@
+{
+ "_source": "Live GET https://dapi.binance.com/dapi/v1/exchangeInfo (Binance COIN-M) from the Contabo server 2026-12-05 (serverTime 1796439250766), fetched through rt.exchanges.public_get('binance', 'dapiPublicGetExchangeInfo'). Only these fields of each of the 30 symbols are kept: symbol, pair, contractType, contractSize, contractStatus, baseAsset, quoteAsset, marginAsset. contractSize is the USD face value of one contract (quoteAsset USD).",
+ "symbols": [
+  {
+   "symbol": "BTCUSD_PERP",
+   "pair": "BTCUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 100,
+   "contractStatus": "TRADING",
+   "baseAsset": "BTC",
+   "quoteAsset": "USD",
+   "marginAsset": "BTC"
+  },
+  {
+   "symbol": "AAVEUSD_PERP",
+   "pair": "AAVEUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "AAVE",
+   "quoteAsset": "USD",
+   "marginAsset": "AAVE"
+  },
+  {
+   "symbol": "ADAUSD_PERP",
+   "pair": "ADAUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "ADA",
+   "quoteAsset": "USD",
+   "marginAsset": "ADA"
+  },
+  {
+   "symbol": "AVAXUSD_PERP",
+   "pair": "AVAXUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "AVAX",
+   "quoteAsset": "USD",
+   "marginAsset": "AVAX"
+  },
+  {
+   "symbol": "BCHUSD_PERP",
+   "pair": "BCHUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "BCH",
+   "quoteAsset": "USD",
+   "marginAsset": "BCH"
+  },
+  {
+   "symbol": "BNBUSD_PERP",
+   "pair": "BNBUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "BNB",
+   "quoteAsset": "USD",
+   "marginAsset": "BNB"
+  },
+  {
+   "symbol": "DOGEUSD_PERP",
+   "pair": "DOGEUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "DOGE",
+   "quoteAsset": "USD",
+   "marginAsset": "DOGE"
+  },
+  {
+   "symbol": "DOTUSD_PERP",
+   "pair": "DOTUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "DOT",
+   "quoteAsset": "USD",
+   "marginAsset": "DOT"
+  },
+  {
+   "symbol": "ETCUSD_PERP",
+   "pair": "ETCUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "ETC",
+   "quoteAsset": "USD",
+   "marginAsset": "ETC"
+  },
+  {
+   "symbol": "ETHUSD_PERP",
+   "pair": "ETHUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "ETH",
+   "quoteAsset": "USD",
+   "marginAsset": "ETH"
+  },
+  {
+   "symbol": "FILUSD_PERP",
+   "pair": "FILUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "FIL",
+   "quoteAsset": "USD",
+   "marginAsset": "FIL"
+  },
+  {
+   "symbol": "LINKUSD_PERP",
+   "pair": "LINKUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "LINK",
+   "quoteAsset": "USD",
+   "marginAsset": "LINK"
+  },
+  {
+   "symbol": "LTCUSD_PERP",
+   "pair": "LTCUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "LTC",
+   "quoteAsset": "USD",
+   "marginAsset": "LTC"
+  },
+  {
+   "symbol": "NEARUSD_PERP",
+   "pair": "NEARUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "NEAR",
+   "quoteAsset": "USD",
+   "marginAsset": "NEAR"
+  },
+  {
+   "symbol": "SOLUSD_PERP",
+   "pair": "SOLUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "SOL",
+   "quoteAsset": "USD",
+   "marginAsset": "SOL"
+  },
+  {
+   "symbol": "SUIUSD_PERP",
+   "pair": "SUIUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "SUI",
+   "quoteAsset": "USD",
+   "marginAsset": "SUI"
+  },
+  {
+   "symbol": "TRXUSD_PERP",
+   "pair": "TRXUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "TRX",
+   "quoteAsset": "USD",
+   "marginAsset": "TRX"
+  },
+  {
+   "symbol": "UNIUSD_PERP",
+   "pair": "UNIUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "UNI",
+   "quoteAsset": "USD",
+   "marginAsset": "UNI"
+  },
+  {
+   "symbol": "XLMUSD_PERP",
+   "pair": "XLMUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "XLM",
+   "quoteAsset": "USD",
+   "marginAsset": "XLM"
+  },
+  {
+   "symbol": "XRPUSD_PERP",
+   "pair": "XRPUSD",
+   "contractType": "PERPETUAL",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "XRP",
+   "quoteAsset": "USD",
+   "marginAsset": "XRP"
+  },
+  {
+   "symbol": "BNBUSD_261225",
+   "pair": "BNBUSD",
+   "contractType": "CURRENT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "BNB",
+   "quoteAsset": "USD",
+   "marginAsset": "BNB"
+  },
+  {
+   "symbol": "BTCUSD_261225",
+   "pair": "BTCUSD",
+   "contractType": "CURRENT_QUARTER",
+   "contractSize": 100,
+   "contractStatus": "TRADING",
+   "baseAsset": "BTC",
+   "quoteAsset": "USD",
+   "marginAsset": "BTC"
+  },
+  {
+   "symbol": "ETHUSD_261225",
+   "pair": "ETHUSD",
+   "contractType": "CURRENT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "ETH",
+   "quoteAsset": "USD",
+   "marginAsset": "ETH"
+  },
+  {
+   "symbol": "SOLUSD_261225",
+   "pair": "SOLUSD",
+   "contractType": "CURRENT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "SOL",
+   "quoteAsset": "USD",
+   "marginAsset": "SOL"
+  },
+  {
+   "symbol": "XRPUSD_261225",
+   "pair": "XRPUSD",
+   "contractType": "CURRENT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "XRP",
+   "quoteAsset": "USD",
+   "marginAsset": "XRP"
+  },
+  {
+   "symbol": "BTCUSD_270326",
+   "pair": "BTCUSD",
+   "contractType": "NEXT_QUARTER",
+   "contractSize": 100,
+   "contractStatus": "TRADING",
+   "baseAsset": "BTC",
+   "quoteAsset": "USD",
+   "marginAsset": "BTC"
+  },
+  {
+   "symbol": "ETHUSD_270326",
+   "pair": "ETHUSD",
+   "contractType": "NEXT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "ETH",
+   "quoteAsset": "USD",
+   "marginAsset": "ETH"
+  },
+  {
+   "symbol": "XRPUSD_270326",
+   "pair": "XRPUSD",
+   "contractType": "NEXT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "XRP",
+   "quoteAsset": "USD",
+   "marginAsset": "XRP"
+  },
+  {
+   "symbol": "BNBUSD_270326",
+   "pair": "BNBUSD",
+   "contractType": "NEXT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "BNB",
+   "quoteAsset": "USD",
+   "marginAsset": "BNB"
+  },
+  {
+   "symbol": "SOLUSD_270326",
+   "pair": "SOLUSD",
+   "contractType": "NEXT_QUARTER",
+   "contractSize": 10,
+   "contractStatus": "TRADING",
+   "baseAsset": "SOL",
+   "quoteAsset": "USD",
+   "marginAsset": "SOL"
+  }
+ ]
+}

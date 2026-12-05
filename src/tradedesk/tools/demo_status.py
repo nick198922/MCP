@@ -22,7 +22,7 @@ from ._util import READ_ONLY, STORE_ERRORS, drop_corrupt_rows, r, store_failed, 
 COMPACT_OPEN = 10  # open positions listed in full by default (newest fills first); the rest only counted
 RECENT_CLOSED = 50  # closed trades listed with include_details (newest closes first)
 MAX_ROWS = 100_000  # demo_trade rows read (newest first); a read that fills it may leave the oldest trades out
-NOTE_CHARS = 600  # a demo note longer than this (a long list of stuck / orphaned / P&L-mismatch trades) is cut by default
+NOTE_CHARS = 600  # a demo note longer than this (a long list of stuck / orphaned / no-target trades...) is cut by default
 # demo_trade columns the analytics or the views read as numbers (a string / inf there drops the row with a warning)
 NUMERIC = (
     "signal_ts", "entry", "stop", "target", "qty", "leverage", "risk_usd", "fill", "opened_ts", "exit", "closed_ts",
@@ -186,7 +186,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "(score >= 2) trades and ones without a signal time are left out and named in its notes "
             "(include_details=true). `s12_stop_rule`: the owner's S12 stop rule (v9: n >= 30 and mean below -0.827 -> stop "
             "and review the execution; v4 entry: n >= 100 and below -0.524 -> drop) with a 95 % CI clustered by signal day. "
-            "`notes` (Ukrainian): stuck, orphaned and P&L-mismatch trades, 'no' verdicts on 3+ setups; by default a note "
+            "`notes` (Ukrainian): stuck, orphaned and P&L-mismatch trades, 'no' verdicts on 3+ setups, open trades "
+            "with no target order in the journal (empty tp_link, no time exit, filled over 10 min ago; the venue may "
+            "still hold a position-level take-profit, check there) and 'unknown' entries (order reply lost or not "
+            "recorded; the venue may hold no order) placed over 10 min ago, each with its link id in brackets, which "
+            "the demo trader resolves only hourly (older than an hour: check the trader log); by default a note "
             f"longer than {NOTE_CHARS} characters is cut to that length: the trade list at its last ', ' that fits, so "
             "trade ids stay whole (by characters if no ', ' is in the second half), ' …' where it was cut, the "
             "explanatory tail after the list (from the last '; ', up to a third of the limit) kept; a warning says so. "

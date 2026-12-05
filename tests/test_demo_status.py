@@ -35,6 +35,8 @@ def _row(lid: str, setup: str, status: str, opened: int | None, **kw) -> dict:
         "link_id": lid, "venue": "bybit-demo", "symbol": f"{lid.upper()}/USDT:USDT", "side": "long", "setup": setup,
         "timeframe": "4h", "signal_ts": (opened or V9) - 8 * H, "entry": 1.0, "stop": 0.9, "target": 1.2, "qty": 100.0,
         "leverage": 5, "risk_usd": 100.0, "comment": "c", "status": status, "opened_ts": opened, "fill": 1.0 if opened else None,
+        # an open trade has its resting target limit, as every live one had on 05.12 (item 569)
+        "tp_link": f"tp-{lid}" if status == "open" else None,
     }  # fmt: skip
     return base | kw
 
@@ -305,6 +307,51 @@ async def test_demo_status_compact_cut_keeps_the_whole_funding_explanation(tmp_p
     assert cp.PNL_MISMATCH_TAIL.count("; ") == 1 and cp.PNL_MISMATCH_TAIL.startswith("; ")  # the cut splits on the last '; '
     assert "11 угод, закритих до 03.12 06:11 UTC" in cut and "Пізніші не доведені: scripts/verify_demo_pnl_mismatch.py" in cut
     assert "часткове закриття" not in whole
+    assert any("1 long note(s) cut" in w for w in default["warnings"])
+
+
+async def test_demo_status_names_open_trades_without_a_target_and_aged_unknown_entries(tmp_path):
+    # item 569 (review 2026-12-05-demo-trader-states, findings 3 and 4): the two states the trader does not repair are
+    # named in `notes`, the same text as the report's; fresh rows and rows with a target or a time exit are not
+    db = str(tmp_path / "demo.sqlite")
+    rows = demo_rows() + [
+        _row("notp", "S38", "open", NOW - 3 * H, version="v5", tp_link=None),
+        _row("blank", "S14", "open", NOW - 2 * H, version="v3", tp_link=""),
+        _row("fresh", "S38", "open", NOW - 5 * 60_000, version="v5", tp_link=None),  # target placement still under way
+        _row("timex", "S38", "open", NOW - 9 * 24 * H, version="v5", tp_link=None, exit_ts=NOW - H),
+        _row("unk", "S12", "unknown", NOW - 45 * 60_000, version="v9"),
+        _row("unk2", "S12", "unknown", NOW - 9 * 60_000, version="v9"),
+    ]
+    await seed(db, rows)
+    default, full = await demo_envs(db, {}, {"include_details": True})
+    assert default["ok"] and full["ok"]
+    con = script.connect_ro(db)
+    rep = script.build_report({"demo_trades": script.load_demo(con)}, NOW)
+    con.close()
+    assert default["data"]["notes"] == full["data"]["notes"] == rep["notes"]
+    (no_tp,) = [n for n in rep["notes"] if n.startswith("демо-угоди open без ордера цілі")]
+    assert ": 2 — S38 NOTP/USDT:USDT 3 год, S14 BLANK/USDT:USDT 2 год;" in no_tp and no_tp.endswith(cp.NO_TARGET_TAIL)
+    (unk,) = [n for n in rep["notes"] if n.startswith("демо-угоди unknown")]
+    # the link id is printed: nothing else in demo_status shows it for an unknown row
+    assert ": 1 — S12 UNK/USDT:USDT 45 хв (unk);" in unk and unk.endswith(cp.UNKNOWN_TAIL)
+    rt = demo_rt(db)
+    try:
+        srv, _ = build_server(rt)
+        desc = " ".join(next(t.description or "" for t in await srv.list_tools() if t.name == "demo_status").split())
+    finally:
+        await rt.aclose()
+    assert "open trades with no target order in the journal" in desc and "'unknown' entries" in desc
+    assert "each with its link id" in desc and "check the trader log" in desc
+
+
+async def test_demo_status_cuts_a_long_no_target_note_and_keeps_its_tail(tmp_path):
+    db = str(tmp_path / "demo.sqlite")
+    rows = [_row(f"no-target-long-symbol-{i:02d}", "S38", "open", NOW - (i + 1) * H, version="v5", tp_link=None) for i in range(30)]
+    await seed(db, rows)
+    default, full = await demo_envs(db, {}, {"include_details": True})
+    (whole,) = [n for n in full["data"]["notes"] if n.startswith("демо-угоди open без ордера цілі")]
+    (cut,) = [n for n in default["data"]["notes"] if n.startswith("демо-угоди open без ордера цілі")]
+    assert len(whole) > demo_status_tool.NOTE_CHARS >= len(cut) and cut.endswith(" …" + cp.NO_TARGET_TAIL)
     assert any("1 long note(s) cut" in w for w in default["warnings"])
 
 

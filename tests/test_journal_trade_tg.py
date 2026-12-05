@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import journal_cancel_tg as jc  # noqa: E402
 import journal_trade_tg as jt  # noqa: E402
 
 from tradedesk.analytics import rules_check as rc  # noqa: E402
@@ -223,6 +224,44 @@ def test_liq_is_checked_in_the_reply_and_never_written(journal_db, tmp_path):
     # after the thesis it is thesis text, written as such
     out = jt.handle("/trade BTC long 84000 size 0.01 stop 82000 thesis liq 81000", journal_db, NOW)
     assert "Правило 3" not in out and rows(journal_db)[-1]["thesis"] == "liq 81000"
+
+
+HINT = "⚠ liq після thesis — це текст тези, ліквідацію не перевірено (угоду вже записано; щоб перевірити ліквідацію: /cancel "
+
+
+def test_a_liq_after_the_thesis_gets_a_hint_and_is_still_written_as_thesis(journal_db):
+    out = jt.handle("/trade BTC long 84000 size 0.01 stop 82000 thesis пробій, ліквідація 81000.", journal_db, NOW)
+    lines = out.split("\n")
+    tid = rows(journal_db)[-1]["id"]
+    assert f"{HINT}{tid}, тоді той самий /trade з liq перед thesis)." in lines and "Правило 3" not in out
+    assert "/check" not in out  # the row is written: /check would count it twice
+    assert rows(journal_db)[-1]["thesis"] == "пробій, ліквідація 81000."  # the parser and the row are unchanged
+    # an alt: the hint follows the rule 3 line, which still says the liquidation is not checked
+    out = jt.handle("/trade SOL long 180 size 3 stop 170 thesis Liquidation: 150", journal_db, NOW)
+    lines = out.split("\n")
+    i = next(n for n, x in enumerate(lines) if x.startswith("Правило 3 · лише номінал альтів"))
+    assert lines[i + 1].startswith(HINT)
+
+
+def test_following_the_liq_hint_counts_the_trade_once(journal_db):
+    jt.handle("/trade SOL long 180 size 70 stop 179 target 200 thesis liq=150", journal_db, NOW)
+    tid = rows(journal_db)[-1]["id"]
+    assert "Скасовано" in jc.handle(f"/cancel {tid}", journal_db, NOW + 60)
+    out = jt.handle("/trade SOL long 180 size 70 stop 179 target 200 liq 150", journal_db, NOW + 120)
+    assert "відкритий ризик $70 при межі $300 (відкритих угод 1)" in out
+    assert "разом з відкритими в журналі позиціями в альтах $12 600 " in out
+    assert "✗ порушено — відкритий" not in out and "усереднення" not in out
+
+
+def test_no_liq_hint_when_liq_is_given_or_the_thesis_has_no_price(journal_db):
+    for text in (
+        "/trade SOL long 180 size 3 stop 170 liq 150 thesis liq 150",  # liq given: checked, no hint
+        "/trade SOL long 180 size 3 stop 170 thesis liq буде нижче",  # no number after the keyword
+        "/trade SOL long 180 size 3 stop 170 thesis 150 liq",  # the number before it
+        "/trade BTC-27NOV26-90000-C long 800 size 0.1 thesis liq 1",  # an option is never liquidated
+        "/trade SOL long 180 size 3 stop 170",  # no thesis
+    ):
+        assert "liq після thesis" not in jt.handle(text, journal_db, NOW), text
 
 
 def test_a_bad_liq_writes_nothing(journal_db):

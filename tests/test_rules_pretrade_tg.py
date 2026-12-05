@@ -212,10 +212,10 @@ def test_rule_3_liquidation_half_with_liq():
 
 def test_a_liquidation_pass_alone_never_passes_rule_3():
     check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90 liq 150", NOW)["check"]
-    # the notional half unknown (no journal): rule 3 unknown, out of the verdict, the liquidation half still shown
+    # the notional half unknown (no journal): rule 3 unknown, and with liq given it is in the verdict's unknown group
     out = rp.build_reply(check, NOW, None)
     assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ✓" in _line(out, 3) and "альти ?: " in _line(out, 3)
-    assert "3" not in out.split("\n")[0]
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ? невідомо: 2, 3, 4</b>"
     # the notional half violated: rule 3 violated
     doge = _row(1, "DOGE", "short", NOW - 5 * H, tags="[]", size=19000.0, entry=1.0, stop=1.001)
     out = rp.build_reply(check, NOW, [doge])
@@ -223,7 +223,52 @@ def test_a_liquidation_pass_alone_never_passes_rule_3():
     # no stop: the liquidation cannot be compared, unknown
     out = _reply("/check SOL long 180 size 1 liq 150", [])
     assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ?: без стопу відстані не порівняти — додайте stop" in out
-    assert "3" not in out.split("\n")[0]
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ? невідомо: 1, 2, 3, 5</b>"
+
+
+def test_with_liq_an_unknown_rule_3_is_never_hidden_behind_a_pass():
+    # review C 2026-12-05, note 2: the journal is read, but an open Hyperliquid import (its size an upper bound) puts
+    # the alt notional over the cap without proof, so the notional half is unknown; the liquidation half passes.
+    # Rules 1, 2, 4, 5 pass, so hiding 3 read as a clean «✓ виконано»
+    doge = _row(1, "DOGE", "short", NOW - 5 * H, size=18381.0, entry=1.0, stop=1.001)  # a Hyperliquid import by default
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 150", [doge])
+    assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ✓" in _line(out, 3)
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ? невідомо: 3</b>"
+    # without liq the same journal keeps rule 3 out of the verdict, as before
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90", [doge])
+    assert statuses(out)["3"] == "? невідомо" and out.split("\n")[0] == "<b>Перевірка перед угодою: ✓ виконано: 1, 2, 4, 5</b>"
+    assert rp.verdict_text({1: "ok", 3: "unknown"}) == "✓ виконано: 1"
+    assert rp.verdict_text({1: "ok", 3: "unknown"}, liq_given=True) == "? невідомо: 3"
+
+
+LIQ_HINT = "⚠ liq після thesis — це текст тези, ліквідацію не перевірено; поставте liq перед thesis."
+
+
+def test_a_liq_after_the_thesis_gets_a_hint():
+    # BTC: no rule 3 line at all, so without the hint nothing says the typed liquidation was ignored
+    check = rp.parse_check_command("/check BTC long 84000 stop 83000 target 86000 size 0.1 thesis пробій liq 81000", NOW)["check"]
+    assert check["liq"] is None and check["thesis"] == "пробій liq 81000"  # the parser is unchanged
+    out = rp.build_reply(check, NOW, [])
+    assert LIQ_HINT in out.split("\n") and _line(out, 3) is None
+    # an alt: right after the rule 3 line, which says the liquidation is not checked; the Ukrainian keyword too
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 thesis ліквідація 150", [])
+    lines = out.split("\n")
+    i = lines.index(_line(out, 3))
+    assert "ліквідацію не перевірено" in lines[i] and lines[i + 1] == LIQ_HINT
+    for text in (
+        "/check SOL long 180 stop 170 target 200 risk 90 liq 150 thesis liq 150",  # liq given
+        "/check SOL long 180 stop 170 target 200 risk 90 thesis ліквідація далеко",  # no number
+        "/check BTC call premium 80 expiry 5d thesis liq 1000",  # an option
+    ):
+        assert "liq після thesis" not in _reply(text, []), text
+
+
+def test_the_reply_with_the_hint_keeps_at_most_13_lines():
+    opt = '["telegram", "option"]'
+    old = _row(422, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0)  # expired line
+    sol = _row(7, "SOLUSDT", "long", NOW - 5 * H, tags='["bybit", "import", "linear"]', size=5.0, entry=185.0, stop=175.0)
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 thesis liq 150", [old, sol])  # rules 3, 6, 7, expired, hint
+    assert len(out.split("\n")) == 13 and LIQ_HINT in out.split("\n")
 
 
 def test_without_liq_rule_3_is_as_before():

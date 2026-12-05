@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dashboard as db  # noqa: E402
 
 from tradedesk.analytics import rules_check as rc  # noqa: E402
-from tradedesk.analytics.trade_command import MAX_THESIS, parse_trade_command  # noqa: E402
+from tradedesk.analytics.trade_command import KEYWORDS, MAX_THESIS, parse_number, parse_trade_command  # noqa: E402
 from tradedesk.store.db import Store  # noqa: E402
 
 DB_DEFAULT = Path(os.environ.get("TRADEDESK_DATA_DIR", "/var/lib/tradedesk-mcp")) / "tradedesk.sqlite"  # = dashboard.JOURNAL_DB
@@ -52,6 +52,8 @@ USAGE = (
 )
 LIQ_WRONG_SIDE_UA = "ціна ліквідації з іншого боку від входу (у лонга — нижче, у шорта — вище)"
 LIQ_NOT_LINEAR_UA = "liq — лише для лінійної угоди (перп), не для опціону"
+# a liquidation price typed after 'thesis' is thesis text (the parser gives thesis the rest of the message)
+LIQ_IN_THESIS_UA = "⚠ liq після thesis — це текст тези, ліквідацію не перевірено"  # each reply adds what to do
 ERRORS_UA = {
     "empty": "порожнє повідомлення",
     "not_trade_command": "повідомлення має починатися з /trade",
@@ -172,6 +174,18 @@ MARK = {rc.OK: "✓", rc.VIOLATED: "✗", rc.UNKNOWN: "?"}
 def show_rule3(status: str, liq: dict[str, Any] | None) -> bool:
     """A rule 3 line in the reply: for an alt (its notional half applies), or when a liquidation price was given."""
     return status != rc.NA or liq is not None
+
+
+def liq_in_thesis(thesis: str | None, liq: float | None, option: bool) -> bool:
+    """True when no ``liq`` was given for a linear trade but the thesis holds a liquidation keyword the parser knows
+    (liq / liquidation / ліквідація) followed by a number, after a space or '=' (parse_number; a trailing '.', ',' or ':' ignored): most
+    likely a liquidation price typed after 'thesis', so rule 3's liquidation half went unchecked. A reply hint only:
+    the parser and what is written are unchanged. False for an option (it is never liquidated)."""
+    if liq is not None or option or not thesis:
+        return False
+    toks = [t.rstrip(".,;:") for t in thesis.split()]
+    pairs = [*zip(toks, toks[1:], strict=False), *(t.split("=", 1) for t in toks if "=" in t)]  # 'liq 150', 'liq=150'
+    return any(KEYWORDS.get(a.lower()) == "liq" and parse_number(b) is not None for a, b in pairs)
 
 
 def liq_why(liq: dict[str, Any]) -> str:
@@ -358,7 +372,8 @@ def build_reply(
     warning for an alt long; 7: its averaging half, when the journal has the same asset and side open). Pure (time
     passed in); the rules are analytics.rules_check (trade_checks, open_risk, day_stops, liquidation_check,
     alt_long_reason, averaging_check) with its default thresholds on this row among the real trades of ``journal``
-    (all journal rows; None = not read: rules 2, 4 and 7 are 'unknown'). ``liq`` is never written anywhere."""
+    (all journal rows; None = not read: rules 2, 4 and 7 are 'unknown'). ``liq`` is never written anywhere; without it,
+    a liq-like price in the thesis (liq_in_thesis) adds a hint line after rule 3's place."""
     row = {
         "id": trade_id,
         "opened_ts": int(now),
@@ -402,6 +417,9 @@ def build_reply(
         note = "ціну ліквідації в журнал не записано"
     if show_rule3(st3, lq):  # an alt, or a liquidation price given, as /check shows it
         lines.append(rule3_line(check, trade["symbol"], st3, others is not None, lq, note))
+    if liq_in_thesis(trade["thesis"], liq, "option" in row["tags"]):  # the row is written: cancel it before a new /trade
+        redo = f"щоб перевірити ліквідацію: /cancel {trade_id}, тоді той самий /trade з liq перед thesis"
+        lines.append(f"{_h(LIQ_IN_THESIS_UA)} (угоду вже записано; {redo}).")
     lines.append(_rule4_line(check, None if others is None else rc.day_stops(rows)))
     lines.append(_rule5_line(trade, check["rules"][5]))
     avg = rc.averaging_check(others, row)

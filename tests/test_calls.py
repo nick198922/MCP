@@ -109,6 +109,23 @@ def test_open_exactly_at_the_stop_counts_as_beyond_it():
     assert r.status == "stopped" and r.entry == 87.5 and abs(r.result - (1 - 88 / 87.5)) < 1e-12
 
 
+def test_open_beyond_the_stop_analogues():
+    # one-price zone: the same rule, entry at that price (the old code booked +7.1 % long, +4.3 % short)
+    r = evaluate_call(call(zone_low=82.0, stop=75.0), bars((70, 72, 69, 71)), D0 + timedelta(days=2))
+    assert r.status == "stopped_before" and r.entry == 82.0 and abs(r.result - (75 / 82 - 1)) < 1e-12
+    s = call(side="short", zone_low=85.0, zone_high=85.0, stop=88.0)
+    r = evaluate_call(s, bars((92, 93, 90, 91)), D0 + timedelta(days=2))
+    assert r.status == "stopped_before" and r.entry == 85.0 and abs(r.result - (1 - 88 / 85)) < 1e-12
+    # no stop: nothing to pass, a gap through the zone still fills at the open
+    r = evaluate_call(call(), bars((70, 72, 69, 71)), D0 + timedelta(days=2))
+    assert r.status == "open" and r.entry == 70 and abs(r.result - (71 / 70 - 1)) < 1e-12
+    # a stop at or inside the zone never reaches the evaluator
+    rows = ["L1,2026-10-15,S,BTC,long,80,82,,81,,,", "L2,2026-10-15,S,BTC,long,80,82,,80,,,"]
+    rows += ["S1,2026-10-15,S,BTC,short,85,86,,85.5,,,", "S2,2026-10-15,S,BTC,short,85,86,,86,,,"]
+    calls, errors = parse_calls(HEADER + "\n".join(rows))
+    assert calls == [] and len(errors) == 4
+
+
 def test_both_target_and_stop_on_one_bar_is_a_stop():
     r = evaluate_call(call(target=90.0, stop=75.0), bars((85, 86, 81, 84), (84, 91, 74, 80)), D0 + timedelta(days=3))
     assert r.status == "stopped"

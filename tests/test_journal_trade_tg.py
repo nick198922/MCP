@@ -280,6 +280,40 @@ def test_rules_2_4_5_unknown_without_a_stop_or_the_journal(journal_db, monkeypat
     assert len(rows(journal_db)) == 4
 
 
+def test_rules_6_and_7_for_an_alt_long_added_below_the_open_entry(journal_db):
+    seed(
+        journal_db,
+        {"symbol": "SOLUSDT", "opened": NOW - 5 * H, "size": 3.0, "entry": 185.0, "stop": 175.0},
+        # the demo bot's open SOL long at a higher price is not the owner's: no averaging into it
+        {"symbol": "SOL/USDT:USDT", "opened": NOW - H, "size": 3.0, "entry": 199.0, "tags": ["demo-paper", "auto"]},
+    )
+    out = jt.handle("/trade SOL long 180 size 3 stop 170 target 200", journal_db, NOW)
+    new_id = rows(journal_db)[-1]["id"]
+    assert (
+        "Правило 7 · лише «не усереднювати збиткову», «стоп не відсувати» не перевірено: ✗ порушено — "
+        "відкритий лонг #1 SOLUSDT за 185; вхід 180 гірший — це усереднення збиткової позиції." in out
+    )
+    assert f"#{new_id} SOL" not in out.split("Правило 7")[1]  # the recorded row is not compared with itself
+    assert "Правило 6 · лонг в альті лише з причиною поза графіком (новина, перекіс funding, подія): ⚠ перевірте самі — тези немає" in out
+    # the same line again, at a better price than every open SOL long (the 180 just recorded included)
+    out = jt.handle("/trade SOL long 186 size 1 thesis перекіс funding", journal_db, NOW)
+    assert "✓ не усереднення збиткової — відкритий лонг #1 SOLUSDT за 185, #3 SOL за 180; вхід 186 не гірший" in out
+    assert "теза записана — чи це причина поза графіком, код не оцінює" in out
+    # BTC long with nothing open in BTC: no rule 6, no rule 7 line
+    btc = jt.handle("/trade BTC long 84000 size 0.01", journal_db, NOW)
+    assert "Правило 6" not in btc and "Правило 7" not in btc
+
+
+def test_rule_7_unknown_without_the_journal(journal_db, monkeypatch):
+    async def unreadable(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Store, "journal_list", unreadable)
+    out = jt.handle("/trade SOL short 180 size 1", journal_db, NOW)
+    assert "«стоп не відсувати» не перевірено: ? невідомо — журнал не прочитано." in out
+    assert "Правило 6" not in out  # a short
+
+
 def test_an_option_reply_has_rule_5_not_applicable(journal_db):
     out = jt.handle("/trade BTC-27NOV26-90000-C long 800 size 0.1", journal_db, NOW)
     assert "Правило 5 · ціль ≥ 2 × стоп: — не стосується (опціон)." in out

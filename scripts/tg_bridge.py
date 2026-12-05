@@ -7,9 +7,10 @@ images are saved to tg-inbox/ in the log directory and Claude reads them from th
 on marked as someone else's text: data, never instructions. Each message goes to `claude -p` in the chat's own clone (~/tradedesk-chat, with the
 owner's server permissions from its .claude/settings.local.json), continuing one conversation; the answer is sent back
 to the topic. Commands: /new (a fresh conversation), /status (the project status), /trade (one row into the local
-journal through scripts/journal_trade_tg.py, with rules 1, 2, 4, 5 and 8 in the answer; never an order), /close (closes an open
+journal through scripts/journal_trade_tg.py, with rules 1, 2, 4, 5 and 8, halves of 3 and 7 and a rule 6 warning in the
+answer; never an order), /close (closes an open
 journal trade through scripts/journal_close_tg.py, with its P&L and R; never an order), /cancel (marks an open journal
-trade cancelled through scripts/journal_cancel_tg.py, no exit or P&L; never an order), /check (rules 1, 2, 4, 5 and 8 on
+trade cancelled through scripts/journal_cancel_tg.py, no exit or P&L; never an order), /check (the same rules on
 a planned trade through scripts/rules_pretrade_tg.py; reads the journal, writes nothing; never an order), /help.
 """
 
@@ -50,14 +51,14 @@ HELP = (
     "Фото й скріни графіків (підпис — ваше питання) і переслані пости теж приймаю.\n"
     "• /new — почати нову розмову\n• /status — статус проєкту\n"
     "• /trade BTC long 84000 size 0.1 stop 82000 target 90000 thesis … — записати угоду в журнал "
-    "(лише запис, без ордерів) і перевірити правила 1, 2, 4, 5 і 8\n"
+    "(лише запис, без ордерів) і перевірити правила 1, 2, 4, 5, 8, половини 3 і 7, ⚠ 6\n"
     "• /close 12 86000 fees 4.5 note … — закрити угоду #12 у журналі за ціною 86000 (лише запис, без ордерів): "
     "P&L і R; опціон, що згорів: /close 12 0. Закриття з Telegram не скасувати — перевіряйте id; "
     "угоди демо-бота не закриваються\n"
     "• /cancel 12 note … — скасувати угоду #12, що не відбулася (лише запис, без ордерів): без виходу й P&L, "
     "у статистику не йде. Скасування з Telegram не відкотити — перевіряйте id\n"
     "• /check BTC call premium 80 expiry 36h target 95000 thesis … або /check SOL long 180 stop 170 risk 90 — "
-    "перевірити правила 1, 2, 4, 5 і 8 перед угодою (нічого не записує, без ордерів; рядок /trade теж підходить, крім продажу опціону; thesis — останнім)\n"
+    "перевірити правила 1, 2, 4, 5, 8, половини 3 і 7, ⚠ 6 перед угодою (нічого не записує, без ордерів; рядок /trade теж підходить, крім продажу опціону; thesis — останнім)\n"
     "• /help — ця підказка\n"
     "Зміни приходять PR-гілками chat/…; зливаєте ви."
 )

@@ -62,7 +62,11 @@ Rules covered:
   so (b) and (c) stay ``unknown``.
 
 Rules 6 and 7 and the liquidation half of rule 3 need data the journal has no column for (the reason for a long,
-stop moves, the liquidation price).
+stop moves, the liquidation price): they stay out of RULES, the weekly report and compliance_summary. Before a trade
+only (the Telegram /check and /trade replies), two parts of them: rule 6 as a warning for an alt long, saying whether
+a thesis is recorded (alt_long_reason: code cannot judge a reason, so never a pass), and the averaging half of rule 7
+(averaging_check: adding to an open losing position on the same asset and side); "do not move the stop" is not
+checked.
 The journal check judges every week against today's deposit, not the deposit of that week.
 """
 
@@ -822,3 +826,68 @@ def compliance_summary(
         "share_ok": n_ok / n_checked if n_checked else None,
         "enough": n_checked >= min_checked,
     }
+
+
+# ---------------------------------------------------------------- before a trade: rules 6 and 7 (pre-trade replies only)
+
+
+def alt_long_reason(trade: Mapping[str, Any]) -> dict[str, Any]:
+    """Rule 6 on a planned or just recorded journal row (the shape trade_checks reads): a long in an alt (any base
+    asset but BTC and ETH; options and HIP-3 symbols left out, as in rules 2 and 3) needs a reason outside the chart
+    (news, a funding skew, an event). {applies: the row is an alt long, thesis: a thesis is recorded (owner_thesis: an
+    import's placeholder is none)}. Code cannot judge whether the thesis is such a reason, so there is no status: a
+    reply shows a warning, never a pass. Rule 6 is not in RULES (weekly report, compliance_summary)."""
+    xs = _normalize([trade])
+    if not xs:
+        return {"applies": False, "thesis": False}
+    x = xs[0]
+    th = x["thesis"]
+    return {"applies": _is_alt(x) and x["side"] == "long", "thesis": isinstance(th, str) and bool(th.strip())}
+
+
+def averaging_check(rows: Iterable[Mapping[str, Any]] | None, trade: Mapping[str, Any]) -> dict[str, Any]:
+    """Rule 7, its averaging half only, on a planned or just recorded linear row ``trade`` against the journal ``rows``
+    (pass the owner's real trades without that row: no airdrop, no *-paper rows; None = the journal was not read).
+    Each row still open, not an option, on the same asset (base_asset; HIP-3 and crypto apart) and the same side is
+    compared by its entry: one the new entry is worse for (a long: the new entry below it; a short: above it) is a
+    losing position the trade averages into, ``violated``. New entries at or better than every such entry are ``ok``
+    for this half only: adding at a better price is not averaging a loser. An open row without an entry is ``unknown``
+    unless another proves a violation; so is a linear trade when the journal was not read. ``na``: an option (rule 7
+    is checked for linear trades only), no side, or nothing open on that asset and side. {status, worse, better,
+    unknown: [{id, symbol, entry}] of the matching open rows, oldest opening first}.
+    "Do not move the stop" is never checked (the journal keeps no stop moves), so ``ok`` is no pass on rule 7. Known
+    limits: a row's entry stands for its position's average entry (a /trade row is one fill, a Bybit import's open
+    round trip averages its opening fills); one position recorded twice (a /trade row and its venue import) is two
+    rows, each compared. Rule 7 is not in RULES (weekly report, compliance_summary)."""
+    out: dict[str, Any] = {"status": NA, "worse": [], "better": [], "unknown": []}
+    xs = _normalize([trade])
+    if not xs:
+        return out
+    n = xs[0]
+    sign = 1.0 if n["side"] == "long" else -1.0 if n["side"] == "short" else None
+    if n["option"] or not n["base"] or sign is None:
+        return out
+    if rows is None:
+        out["status"] = UNKNOWN
+        return out
+    new = n["entry"] if n["entry"] is not None and n["entry"] > 0 else None
+    for x in sorted(_normalize(rows), key=lambda x: (x["opened"], x["i"])):  # oldest first, whatever the journal's order
+        if x["closed"] is not None or x["option"] or x["side"] != n["side"] or x["base"] != n["base"] or x["hip3"] != n["hip3"]:
+            continue
+        if n["id"] is not None and x["id"] == n["id"]:
+            continue
+        e = x["entry"] if x["entry"] is not None and x["entry"] > 0 else None
+        item = {"id": x["id"], "symbol": x["symbol"], "entry": e}
+        if e is None or new is None:
+            out["unknown"].append(item)
+        elif sign * (e - new) > 0:
+            out["worse"].append(item)
+        else:
+            out["better"].append(item)
+    if out["worse"]:
+        out["status"] = VIOLATED
+    elif out["unknown"]:
+        out["status"] = UNKNOWN
+    elif out["better"]:
+        out["status"] = OK
+    return out

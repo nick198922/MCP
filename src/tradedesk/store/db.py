@@ -2006,6 +2006,26 @@ class Store:
         row = await cur.fetchone()
         return row[0] if row else None
 
+    async def liquidation_stream_window(self, *, since_ts: int, until_ts: int, exchanges: Sequence[str]) -> dict[str, Any]:
+        """The connection journal of ``exchanges`` for a window (analytics.liquidation_feed.link_coverage): ``first`` =
+        exchange -> its oldest hour in 0 .. ``until_ts`` (any row: where its journal starts); ``hours`` = (exchange,
+        hour_ts, connected_s) of the hours that may overlap [``since_ts``, ``until_ts``] with a numeric connected_s."""
+        if not exchanges:
+            return {"first": {}, "hours": []}
+        marks = ",".join("?" * len(exchanges))
+        cur = await self.conn.execute(
+            f"SELECT exchange, MIN(hour_ts) FROM liquidation_stream_hour WHERE hour_ts >= 0 AND hour_ts <= ?"
+            f" AND exchange IN ({marks}) GROUP BY exchange",
+            [until_ts, *exchanges],
+        )
+        first = {r[0]: r[1] for r in await cur.fetchall()}
+        cur = await self.conn.execute(
+            "SELECT exchange, hour_ts, connected_s FROM liquidation_stream_hour WHERE hour_ts > ? AND hour_ts <= ?"
+            f" AND typeof(connected_s) IN ('integer', 'real') AND exchange IN ({marks}) ORDER BY exchange, hour_ts",
+            [since_ts - 3600, until_ts, *exchanges],
+        )
+        return {"first": first, "hours": [tuple(r) for r in await cur.fetchall()]}
+
     # ---------- positions ----------
 
     async def position_insert(

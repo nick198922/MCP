@@ -1306,6 +1306,11 @@ async def test_liquidations_summary_journal_tells_stopped_from_quiet(state, tmp_
         assert part["ok"] is True and part["data"]["count"] == 0
         (w,) = part["warnings"]
         assert w.startswith("The window is not fully covered for venue 'binanceusdm'") and "looks stopped" in w
+        # The stop note already names it, so no second coverage warning; the numbers are still there. The journal starts
+        # in its first hour (09:00, 3,000 s connected) at 09:10; checked to 12:52.
+        (c,) = part["data"]["link_coverage"]
+        assert c["exchange"] == "binance" and c["connected_s"] == 3000 and c["not_connected_s"] == 3 * 3600 + 42 * 60 - 3000
+        assert c["down_run_h"] == 2 and c["down_run_from_ts"] == hour - 3 * 3600
         up = await _call(srv, "liquidations_summary", window_minutes=60, venue="bybit")
         assert up["data"]["last_link_hour_ts"] == hour
         (w,) = up["warnings"]
@@ -1340,6 +1345,126 @@ async def test_liquidations_summary_extra_read_failure_goes_to_missing(state, tm
             assert m["field"] == "last_stored_ts" and env["data"]["last_stored_ts"] is None
         else:
             assert m["field"] == "last_link_hour_ts" and env["data"]["last_stored_ts"] == now_ts - 3600
+    finally:
+        await rt.aclose()
+
+
+async def _journal_day(rt, hour: int, down: dict[str, range] | None = None) -> None:
+    """25 h of journal for every collector exchange up to the current hour (3,550 s each: an hourly restart), the current
+    one (NOW is 13:07) written up to 13:04; hours in ``down`` (exchange -> hour starts) have no row."""
+    down = down or {}
+    for ex in ("binance", "bybit", "okx"):
+        hours = {h: {"connected_s": 3550.0, "frames": 10} for h in range(hour - 25 * 3600, hour, 3600) if h not in down.get(ex, ())}
+        hours[hour] = {"connected_s": 4 * 60.0, "frames": 1}
+        await rt.store.add_liquidation_stream_hours(ex, hours)
+
+
+async def test_liquidations_summary_empty_window_reports_link_coverage_per_exchange(state, tmp_path):
+    # Item 565: Bybit's stream was down for 6 h inside a 24 h window and has come back. A symbol filter keeps the window
+    # empty while the venues have recent rows, so the staleness note is silent; only the journal's coverage can tell that
+    # Bybit's hours were not collected. Binance and OKX were up: one live exchange must not hide the dead one.
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    hour = now_ts // 3600 * 3600
+    await rt.store.insert_liquidations([_liq_row(now_ts - 600, "binanceusdm"), _liq_row(now_ts - 900, "bybit")])
+    await _journal_day(rt, hour, down={"bybit": range(hour - 9 * 3600, hour - 3 * 3600, 3600)})
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=1440, symbol="NOSUCHUSDT")
+        assert env["ok"] is True and env["data"]["count"] == 0 and env["missing"] == []
+        cov = {c["exchange"]: c for c in env["data"]["link_coverage"]}
+        assert set(cov) == {"binance", "bybit", "okx"}
+        assert cov["bybit"]["checked_s"] == 86_400 - 900 and cov["bybit"]["pending_s"] == 900 and cov["bybit"]["unknown_s"] == 0
+        assert cov["bybit"]["not_connected_s"] >= 6 * 3600 and cov["binance"]["connected_fraction"] > 0.98
+        (w,) = env["warnings"]
+        assert "no open link for a material part of the window (bybit 6." in w and "binance" not in w and "okx" not in w
+        # Per venue: Bybit warns, Binance does not, and only the venue's own exchange is reported.
+        by = await _call(srv, "liquidations_summary", window_minutes=1440, venue="bybit", symbol="NOSUCHUSDT")
+        assert [c["exchange"] for c in by["data"]["link_coverage"]] == ["bybit"] and len(by["warnings"]) == 1
+        bn = await _call(srv, "liquidations_summary", window_minutes=1440, venue="binanceusdm", symbol="NOSUCHUSDT")
+        assert [c["exchange"] for c in bn["data"]["link_coverage"]] == ["binance"] and bn["warnings"] == []
+    finally:
+        await rt.aclose()
+
+
+async def test_liquidations_summary_names_one_exchange_down_4h_inside_a_day(state, tmp_path):
+    # Review C of item 565, finding 1: OKX down 05:00-09:00 inside a 24 h window and back, the others up, no venue
+    # filter. 4.2 h of 23.8 h is under the 20 % share, so only the run of whole hours under 30 min names it.
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    hour = now_ts // 3600 * 3600
+    await rt.store.insert_liquidations([_liq_row(now_ts - 600, "binanceusdm"), _liq_row(now_ts - 900, "okx")])
+    await _journal_day(rt, hour, down={"okx": range(hour - 8 * 3600, hour - 4 * 3600, 3600)})
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=1440, symbol="NOSUCHUSDT")
+        okx = {c["exchange"]: c for c in env["data"]["link_coverage"]}["okx"]
+        assert okx["not_connected_s"] == 15_300 and okx["not_connected_s"] < 0.2 * okx["checked_s"]
+        (w,) = env["warnings"]
+        assert "(okx 4.2 h of 23.8 h checked, 4 whole UTC hours in a row from 2026-10-10 05:00 UTC each under 30 min" in w
+    finally:
+        await rt.aclose()
+
+
+async def test_liquidations_summary_all_exchanges_stopped_without_filter_warns_once(state, tmp_path):
+    # Review C of item 565, finding 5: with no venue filter and every exchange down for 4 h, the stop note names it (the
+    # newest connected hour of all exchanges is old) and the coverage warning is not repeated; its numbers stay.
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    hour = now_ts // 3600 * 3600
+    await rt.store.insert_liquidations([_liq_row(now_ts - 5 * 3600, v) for v in ("binanceusdm", "bybit", "okx")])
+    for ex in ("binance", "bybit", "okx"):
+        hours = {h: {"connected_s": 3550.0, "frames": 10} for h in range(hour - 25 * 3600, hour - 4 * 3600, 3600)}
+        await rt.store.add_liquidation_stream_hours(ex, hours)
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=1440, symbol="NOSUCHUSDT")
+        assert env["ok"] is True and env["data"]["count"] == 0 and env["data"]["last_link_hour_ts"] == hour - 5 * 3600
+        (w,) = env["warnings"]
+        assert w.startswith("The window is not fully covered for any venue") and "looks stopped" in w
+        assert "material part" not in w
+        cov = env["data"]["link_coverage"]
+        assert [c["exchange"] for c in cov] == ["binance", "bybit", "okx"]
+        assert all(c["down_run_h"] == 3 and c["not_connected_s"] > 4 * 3600 for c in cov)
+    finally:
+        await rt.aclose()
+
+
+async def test_liquidations_summary_healthy_journal_gives_no_coverage_warning(state, tmp_path):
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    await rt.store.insert_liquidations([_liq_row(now_ts - 600, "okx")])
+    await _journal_day(rt, now_ts // 3600 * 3600)
+    srv, _ = build_server(rt)
+    try:
+        for minutes in (10, 60, 360, 1440):
+            env = await _call(srv, "liquidations_summary", window_minutes=minutes, symbol="NOSUCHUSDT")
+            assert env["ok"] is True and env["warnings"] == [] and env["missing"] == []
+            assert all(c["not_connected_s"] < 3600 for c in env["data"]["link_coverage"])
+    finally:
+        await rt.aclose()
+
+
+async def test_liquidations_summary_coverage_read_failure_goes_to_missing(state, tmp_path, monkeypatch):
+    rt = await _rt(state, tmp_path)
+    now_ts = int(NOW.timestamp())
+    await rt.store.insert_liquidations([_liq_row(now_ts - 3600, "bybit")])
+    await _journal_day(rt, now_ts // 3600 * 3600)
+
+    async def boom(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(rt.store, "liquidation_stream_window", boom)
+    srv, _ = build_server(rt)
+    try:
+        env = await _call(srv, "liquidations_summary", window_minutes=1440, venue="bybit", symbol="NOSUCHUSDT")
+        assert env["ok"] is True and env["data"]["count"] == 0
+        assert env["data"]["link_coverage"] is None and env["data"]["last_stored_ts"] == now_ts - 3600
+        assert env["data"]["last_link_hour_ts"] == now_ts // 3600 * 3600
+        (m,) = env["missing"]
+        assert m["field"] == "link_coverage" and m["reason"] == "backend_error" and "database is locked" in m["detail"]
+        (w,) = env["warnings"]
+        assert "could not be read" in w and "unknown" in w
     finally:
         await rt.aclose()
 

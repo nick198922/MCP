@@ -45,7 +45,9 @@ from tradedesk.analytics import rules_check as rc  # noqa: E402
 CAVEAT = (
     "Не порада: звіт лише читає журнал і нічого не торгує; правила 1 і 5 потребують стопу (в імпорті з бірж його немає), "
     "з правила 3 перевірено лише номінал альтів (ліквідацію — ні), "
-    "з правила 7 — лише усереднення (імпорт з бірж — «невідомо»), правило 6 — лише попередження, "
+    "з правила 7 — лише усереднення (відкрита — не закрита в журналі /close, тож забутий рядок дає хибне «порушено», "
+    "а пізнє /close минулих не знімає; "
+    "імпорт з бірж — «невідомо»), правило 6 — лише попередження (опціони й HIP-3 не враховано), "
     "депозит — сьогоднішні $10 000 для всіх тижнів, повна таблиця — на панелі."
 )
 RULE_NAMES = dict(db.RULES_WEEK_HEAD)  # {1: "1 · ризик ≤ 1 %", ...}: the panel's column names
@@ -99,14 +101,14 @@ def _pause_part(w: dict) -> str:
 
 
 def _r67_part(w: dict) -> str:
-    """Rules 6 and 7, apart from «точно порушили»: averaging into a losing position (rule 7, shown only when proven)
-    and alt longs without a recorded thesis (rule 6, a warning: code cannot judge a reason, so never «виконано»)."""
+    """Rules 6 and 7, apart from «точно порушили»: averaging into a losing position (rule 7, shown only when proven;
+    its P&L is the add-on rows' only) and alt longs without a recorded thesis (rule 6, a warning: code cannot judge a reason, so never «виконано»)."""
     out = []
     v7, pnl7 = w["r7_averaging"]["violated"], w["pnl_averaging"]
     if v7:
         out.append(
             f"Правило 7, усереднення збиткової (окремо від «точно порушили»): {v7}"
-            + (f", P&L {db._usd(pnl7, True)}" if pnl7 is not None else "")
+            + (f", P&L доливок {db._usd(pnl7, True)}" if pnl7 is not None else "")
             + "."
         )
     n, no, imp = w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]

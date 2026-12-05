@@ -4149,12 +4149,59 @@ def test_journal_weekly_block_shows_rules_6_and_7_apart():
     # rule 6: alt longs SOL 1-4, DOGE 7-8, XRP 9-11 and PEPE; only PEPE has a thesis; DOGE 7 and XRP 9 are imports
     assert "<td class='num'>9 з 10<br><span class='mut'>з них імпорт 2</span></td>" in row
     # rule 7: SOL 2 and AVAX 6 averaged (−$20, −$3), SOL 3 added above the open entries; 7 unknown
-    assert "<span class='bad'>2 з 3</span> <span class='mut'>· невідомо 7</span><br><span class='mut'>P&amp;L −$23</span>" in row
+    # the P&L is the add-on rows' only; the journal ids of the rows averaged into are shown in opening order (AVAX 6
+    # into 5 at 01:00, SOL 2 into 1 at 02:00)
+    assert (
+        "<span class='bad'>2 з 3</span> <span class='mut'>· невідомо 7</span><br><span class='mut'>P&amp;L доливок −$23</span>"
+        "<br><span class='mut'>#6 у #5; #2 у #1</span>"
+    ) in row
     # «Порушили» keeps its meaning: neither averaging trade broke one of rules 1-5, 8
     assert f"<td class='num'>{w['n_violating']}</td>" in row or f"<td class='num'>{w['n_violating']}<br>" in row
     assert "Окремо (не в «Порушили»): правило 7, усереднення — порушили 2 з 3 перевірених, невідомо 7; правило 6 — " in block
     assert "лонгів в альтах без записаної тези 9 з 10 (попередження, не порушення)." in block
     assert "6 і 7 — окремими колонками" in block and "Доливки всередині однієї імпортованої угоди не видно" in block
+    # what rules 6 and 7 rest on (review 05.12, remarks 1-3), in the note and in the help
+    for text in (
+        "опціони й символи HIP-3 не враховано, тож число не повне",
+        "Відкритою вважається угода, не закрита в журналі (/close)",
+        "дає хибне «порушено», тож у клітинці видно id рядків журналу",
+        "«P&amp;L доливок» — закритий P&amp;L лише рядків-доливок, а не позиції, в яку доливали.",
+    ):
+        assert text in block, text
+    help7 = db.HELP["rules_week"][2]
+    assert "опціони й HIP-3 не враховано" in help7 and "Відкрита для правила 7 — не закрита в журналі (/close)" in help7
+    assert "«P&L доливок» — P&L лише рядків-доливок" in help7
+    # a late /close does not clear a past «порушено» (review 05.12 of item 566, remark 1): the note and the help say so
+    # and name the only way to set the real close time; neither suggests that closing the row fixes the past
+    for text in (block, help7):
+        assert "Пізнє /close" in text and "минулих «порушено» не знімає" in text, text
+        assert "часом закриття стає мить команди" in text
+        assert "journal_close з closed_ts, поки рядок ще відкритий" in text
+        assert "/cancel" not in text
+    assert "лише перші 5 пар тижня і до 3 рядків у парі, решта — «ще N» і «+N»" in block and "(до 5 пар)" in help7
+    # a /trade row left open in the journal (the position long closed on the venue): a later cheaper add-on is
+    # «порушено», and the cell names both journal rows
+    stale = [
+        trc._t(41, "SOLUSDT", "long", trc.D - 30 * 86400, None, None, trc.TG, entry=200.0, status="open"),
+        trc._t(42, "SOL", "long", trc.D, trc.D + H, -4.0, trc.TG, entry=150.0),
+    ]
+    assert "P&amp;L доливок −$4</span><br><span class='mut'>#42 у #41</span>" in _between(
+        db.block_rules_week(stale, now), "2025-W41", "</tr>"
+    )
+    # closing the forgotten row late (as /close does: closed_ts = the command's time, after the add-on) keeps it
+    late = [{**stale[0], "status": "closed", "closed_ts": int(trc.D + 10 * 86400), "exit": 160.0, "pnl": -40.0}, stale[1]]
+    assert "P&amp;L доливок −$4</span><br><span class='mut'>#42 у #41</span>" in _between(
+        db.block_rules_week(late, now + 10 * 86400), "2025-W41", "</tr>"
+    )
+    odd = db.block_rules_week([{**stale[0], "id": "<b>41"}, stale[1]], now)  # ids are journal integers; escaped anyway
+    assert "#42 у #&lt;b&gt;41" in odd and "<b>41" not in odd
+    many = [trc._t(50, "SOL", "long", trc.D - H, None, None, trc.TG, entry=200.0, status="open")] + [
+        trc._t(50 + i, "SOL", "long", trc.D + i * H, None, None, trc.TG, entry=200.0 - i, status="open") for i in range(1, 8)
+    ]
+    cell = _between(db.block_rules_week(many, now), "2025-W41", "</tr>")
+    assert "#51 у #50; #52 у #50, #51;" in cell and "; ще 2</span>" in cell and "#56 у" not in cell
+    # within a pair at most 3 rows, oldest first (the forgotten one stays visible), the rest as «+N»
+    assert "#53 у #50, #51, #52; #54 у #50, #51, #52 +1; #55 у #50, #51, #52 +2; ще 2</span>" in cell
     quiet = db.block_rules_week([trc._t(1, "BTCUSDT", "short", trc.D, trc.D + H, 1.0, trc.TG, entry=90000.0)], now)
     assert "<td class='num'><span class='mut'>—</span></td><td class='num'><span class='mut'>—</span></td>" in quiet
 

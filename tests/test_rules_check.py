@@ -979,6 +979,20 @@ def test_rule_7_on_the_journal_judged_at_each_opening():
     assert _by_id(rc.trade_checks([*_averaging_rows()[4:5], late], now_ts=D + 29 * H))[17]["averaging"] == rc.NA
 
 
+def test_rule_7_a_late_close_keeps_a_past_averaging_violated():
+    # a /trade row forgotten open (the position long closed on the venue) and a cheaper add-on a month later
+    forgotten = _t(41, "SOLUSDT", "long", D - 30 * 24 * H, None, None, TG, entry=200.0, status="open")
+    add = _t(42, "SOL", "long", D, D + H, -4.0, TG, entry=150.0)
+    assert _by_id(rc.trade_checks([forgotten, add], now_ts=D + 2 * H))[42]["averaging"] == rc.VIOLATED
+    # /close stamps closed_ts with the command's time, after the add-on: the row was still open then, so it stays
+    late = {**forgotten, "status": "closed", "closed_ts": int(D + 10 * 24 * H), "exit": 160.0, "pnl": -40.0}
+    c = _by_id(rc.trade_checks([late, add], now_ts=D + 10 * 24 * H))[42]
+    assert c["averaging"] == rc.VIOLATED and c["averaging_into"] == [41]
+    # only the real close time (journal_close with closed_ts, before the add-on) takes the past violation away
+    real = {**late, "closed_ts": int(D - 20 * 24 * H)}
+    assert _by_id(rc.trade_checks([real, add], now_ts=D + 10 * 24 * H))[42]["averaging"] == rc.NA
+
+
 def test_rules_6_and_7_in_the_weekly_report_apart_from_the_violation_counts():
     rows = _averaging_rows() + [
         {**_t(20, "PEPE", "long", D + 4 * H, D + 5 * H, 3.0, TG), "thesis": "листинг на Upbit"},

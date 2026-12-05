@@ -1,0 +1,140 @@
+{
+ "_source": "Live capture from the Contabo server 2026-12-05 of wss://fstream.binance.com/market/ws/!forceOrder@arr (the USD-M market stream, providers/liquidations.py BINANCE_WS_URL) over 245 s, through providers.liquidations._ws_consume. `coinm`: every message of a COIN-M symbol (*USD_PERP / *USD_YYMMDD) in the capture, unedited; `linear`: the first two USD-M messages of the same capture, unedited. COIN-M `q` / `l` / `z` are contracts (contractSize USD each: BTC 100, others 10, binance_coinm_exchange_info_2026-12-05.json); the undocumented field `st` was 2 on each of the 5 COIN-M messages and 1 on each of the 5 USD-M messages kept from the capture (only the first 5 USD-M messages were kept).",
+ "coinm": [
+  {
+   "e": "forceOrder",
+   "E": 1796450019188,
+   "o": {
+    "s": "ETHUSD_PERP",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "18",
+    "p": "1390.82",
+    "ap": "1397.11",
+    "X": "FILLED",
+    "l": "18",
+    "z": "18",
+    "T": 1796450018184,
+    "ps": "ETHUSD",
+    "st": 2
+   }
+  },
+  {
+   "e": "forceOrder",
+   "E": 1796450052109,
+   "o": {
+    "s": "BTCUSD_PERP",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "1",
+    "p": "44014.7",
+    "ap": "44127.5",
+    "X": "FILLED",
+    "l": "1",
+    "z": "1",
+    "T": 1796450051103,
+    "ps": "BTCUSD",
+    "st": 2
+   }
+  },
+  {
+   "e": "forceOrder",
+   "E": 1796450054128,
+   "o": {
+    "s": "BTCUSD_PERP",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "1878",
+    "p": "43960.9",
+    "ap": "44102.6",
+    "X": "FILLED",
+    "l": "355",
+    "z": "1878",
+    "T": 1796450053126,
+    "ps": "BTCUSD",
+    "st": 2
+   }
+  },
+  {
+   "e": "forceOrder",
+   "E": 1796450062127,
+   "o": {
+    "s": "TRXUSD_PERP",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "17",
+    "p": "0.24823",
+    "ap": "0.25416",
+    "X": "FILLED",
+    "l": "13",
+    "z": "17",
+    "T": 1796450061119,
+    "ps": "TRXUSD",
+    "st": 2
+   }
+  },
+  {
+   "e": "forceOrder",
+   "E": 1796450068162,
+   "o": {
+    "s": "TRXUSD_PERP",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "5",
+    "p": "0.24819",
+    "ap": "0.25399",
+    "X": "FILLED",
+    "l": "1",
+    "z": "5",
+    "T": 1796450067157,
+    "ps": "TRXUSD",
+    "st": 2
+   }
+  }
+ ],
+ "linear": [
+  {
+   "e": "forceOrder",
+   "E": 1796450017062,
+   "o": {
+    "s": "ETHUSDT",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "6.130",
+    "p": "1395.25",
+    "ap": "1399.95",
+    "X": "FILLED",
+    "l": "0.746",
+    "z": "6.130",
+    "T": 1796450016056,
+    "ps": "ETHUSDT",
+    "st": 1
+   }
+  },
+  {
+   "e": "forceOrder",
+   "E": 1796450017067,
+   "o": {
+    "s": "BTCUSDT",
+    "S": "SELL",
+    "o": "LIMIT",
+    "f": "IOC",
+    "q": "0.148",
+    "p": "44180.10",
+    "ap": "44320.80",
+    "X": "FILLED",
+    "l": "0.148",
+    "z": "0.148",
+    "T": 1796450016193,
+    "ps": "BTCUSDT",
+    "st": 1
+   }
+  }
+ ]
+}

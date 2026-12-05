@@ -7,7 +7,13 @@ from typing import Annotated, Any
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
-from ..analytics.liquidation_rows import BINANCE_VENUE, binance_understated, binance_understated_note
+from ..analytics.liquidation_rows import (
+    BINANCE_VENUE,
+    binance_coinm_note,
+    binance_understated,
+    binance_understated_note,
+    correct_binance_coinm,
+)
 from ..core.envelope import Builder
 from ..runtime import Runtime
 from ._util import READ_ONLY, STORE_ERRORS, first_nonfinite, r, store_failed, store_num, store_ready
@@ -29,11 +35,14 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "Binance rows written by the old parser (before its 2026-11-28 fix was deployed) hold only the last fill "
             "(`l`): qty and USD "
             "understated several times, USD imbalance biased toward shorts; a warning says when the window has such "
-            "rows (they cannot be corrected). Bybit covers only the configured symbols (default "
+            "rows (they cannot be corrected). The Binance stream also carries COIN-M inverse contracts (symbols "
+            "*USD_PERP / *USD_YYMMDD, stored under venue 'binanceusdm'): their size is in contracts of 100 USD (BTC) or "
+            "10 USD (others), converted to coins and USD; COIN-M rows stored before the 2026-12-05 fix (USD = contracts "
+            "x price) are corrected at read time with a warning. Bybit covers only the configured symbols (default "
             "BTC/ETH/SOL USDT perps); OKX says its channel is not the total of its liquidations. Prices: Binance "
             "average fill, Bybit bankruptcy price, OKX liquidation mark price. "
             "Units: notionals in USD (each liquidation at its own price); imbalance a fraction from -1 to 1; ts in "
-            "Unix seconds (UTC); qty in base-asset coins (OKX contracts converted). "
+            "Unix seconds (UTC); qty in base-asset coins (OKX and Binance COIN-M contracts converted). "
             "When to pick it: the last minutes up to 24 hours (window_minutes <= 1440) with each liquidation's own USD; "
             "for days to months of daily / hourly history (Coinalyze, Binance / Bybit, USD approximated from the close) "
             "use liquidations_history."
@@ -75,6 +84,19 @@ def register(server: MCPServer, rt: Runtime) -> None:
             )
             if not rows:
                 b.miss("liquidations", "store", "data_unavailable", f"all {stored} stored rows in the window are malformed")
+                return b.build(None, ok=False)
+        # Binance COIN-M rows stored in contracts before the 2026-12-05 parser fix: converted to coins / USD here.
+        fix = correct_binance_coinm(rows)
+        rows = fix.rows
+        if fix.corrected or fix.dropped:
+            b.warn(binance_coinm_note(fix.corrected, fix.dropped))
+            if not rows:
+                b.miss(
+                    "liquidations",
+                    "store",
+                    "data_unavailable",
+                    f"all {fix.dropped} rows in the window are COIN-M rows with an unknown contract size",
+                )
                 return b.build(None, ok=False)
         if not rows:
             return b.build(

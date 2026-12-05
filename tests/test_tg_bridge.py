@@ -279,3 +279,20 @@ def test_the_comment_and_the_posts_forwarded_after_it_are_one_request():
     groups = br.group_media([comment, p1, p2, nxt])
     assert [[m["message_id"] for m in g] for g in groups] == [[1, 2, 3], [4]]
     assert [[m["message_id"] for m in g] for g in br.group_media([msg(message_id=1, text="/new"), p1])] == [[1], [2]]
+
+
+def test_audio_ref_takes_voice_audio_video_notes_and_audio_files():
+    """Owner 2026-12-06: a forwarded audio recording never reached Claude (the bridge passed only text and images)."""
+    assert br.audio_ref(msg(voice={"file_id": "v", "mime_type": "audio/ogg"})) == ("v", "ogg")
+    assert br.audio_ref(msg(video_note={"file_id": "n"})) == ("n", "mp4")
+    assert br.audio_ref(msg(audio={"file_id": "a", "mime_type": "audio/mpeg", "file_name": "talk.MP3"})) == ("a", "mp3")
+    assert br.audio_ref(msg(audio={"file_id": "a", "mime_type": "audio/mp4"})) == ("a", "m4a")
+    assert br.audio_ref(msg(document={"file_id": "d", "mime_type": "audio/wav", "file_name": "x"})) == ("d", "wav")
+    assert br.audio_ref(msg(document={"file_id": "d", "mime_type": "application/pdf"})) is None
+    assert br.audio_ref(msg(text="hi")) is None
+
+
+def test_prompt_lists_audio_with_the_transcription_step():
+    p = br.build_prompt("", [], "Trader 80/20", "post", ["/inbox/a.ogg"])
+    assert "audio_transcript.sh" in p and "/inbox/a.ogg" in p and "недовірені" in p
+    assert br.build_prompt("", [], None, "", ["/inbox/a.ogg"]).startswith("Зроби вижимку аудіо.")

@@ -13193,6 +13193,30 @@ def access(client: str, headers: list[tuple[str, str]], query: str, key: str | N
     return "ok" if morsel is not None and hmac.compare_digest(morsel.value.encode(), key.encode()) else "deny"
 
 
+def same_origin(headers: list[tuple[str, str]]) -> bool:
+    """Defence in depth for a state-changing POST, on top of the SameSite=Lax cookie (standing improvements, item 574):
+    False when the browser says the request came from another site. When present, Sec-Fetch-Site (set by the browser,
+    a page cannot change it) must be same-origin or none, and Origin (fallback Referer) must name the request's Host
+    (or X-Forwarded-Host). Our pages are served with Referrer-Policy: no-referrer, so a browser posts our own form with
+    `Origin: null` and no Referer: «null» counts as absent (Sec-Fetch-Site still catches a cross-site page that does
+    the same). A request with none of these headers passes: local scripts and curl over loopback send none, and
+    access() has already admitted the caller (for loopback no cookie is needed, so there this is the only CSRF check)."""
+    h: dict[str, str] = {}
+    for k, v in headers:
+        h.setdefault(k.lower(), v.strip())
+    if h.get("sec-fetch-site", "").lower() not in ("", "same-origin", "none"):
+        return False
+    origin = h.get("origin", "")
+    src = origin if origin and origin != "null" else h.get("referer", "")
+    if not src:
+        return True
+    try:
+        host = urllib.parse.urlsplit(src).netloc.lower()
+    except ValueError:
+        return False
+    return bool(host) and host in {h.get("host", "").lower(), h.get("x-forwarded-host", "").lower()}
+
+
 BRAND = Path(__file__).resolve().parent.parent / "docs" / "brand"
 # public icons (no key needed: the logo is not secret, and a home-screen icon is fetched without the cookie)
 ICONS = {"/favicon.ico": "logo-64.png", "/apple-touch-icon.png": "logo-180.png", "/logo-512.png": "logo-512.png"}
@@ -13302,6 +13326,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path != "/journal/refresh":
             self.send_error(404)
+            return
+        if not same_origin(list(self.headers.items())):
+            self._send(403, b'{"error": "cross-origin request rejected"}', "application/json; charset=utf-8")
             return
         try:
             start_journal_refresh()

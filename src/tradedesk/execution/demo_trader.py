@@ -303,6 +303,9 @@ async def _progress_entry(ctx: Ctx, t: dict[str, Any]) -> None:
     if t.get("rest_until"):
         await _progress_rest(ctx, t, live, cum)
         return
+    if HALT_FILE.exists():  # ADR 0007 p. 10: no new exposure, so no re-quote and no market rest (review 2026-12-05, 2)
+        await _halt_entry(ctx, t, live, cum)
+        return
     bid, ask = await ctx.client.quote(sym)
     step = entry_step(
         side=t["side"],
@@ -390,6 +393,28 @@ async def _progress_rest(ctx: Ctx, t: dict[str, Any], live: bool, cum: float) ->
     )
 
 
+async def _halt_entry(ctx: Ctx, t: dict[str, Any], live: bool, cum: float) -> None:
+    """The kill-switch is on while a maker entry works: cancel it; a part already filled stays as a trade with its stop
+    and target, nothing else is sent."""
+    sym, lid = t["symbol"], t["link_id"]
+    if live and not await ctx.client.cancel(sym, lid):
+        return  # filled meanwhile: the next minute completes it
+    if cum > 0:
+        await ctx.store.demo_trade_update(lid, note="kill-switch: the rest of the entry is cancelled")
+        await _complete_entry(ctx, t, "maker")
+        return
+    why = "kill-switch: the entry limit is cancelled"
+    await ctx.store.demo_trade_update(lid, status="missed", note=why, closed_ts=ctx.now)
+    await ctx.audit("missed", link_id=lid, symbol=sym, setup=t["setup"], payload={"why": why})
+    ctx.bump("missed")
+    await ctx.safe(
+        "notify",
+        lambda: ctx.notify(
+            f"⏹ Демо: лімітний вхід {t['setup']} {_side_ua(t['side'])} {sym.split(':')[0]} знято — увімкнено зупинку нових входів"
+        ),
+    )
+
+
 def _why_ua(reason: str) -> str:
     if reason.startswith("price ran"):
         return "ціна пішла до цілі без нас, наздоганяти дорожче за план"
@@ -405,10 +430,7 @@ async def _complete_entry(ctx: Ctx, t: dict[str, Any], kind: str) -> None:
     sym, lid = t["symbol"], t["link_id"]
     pos = (await ctx.client.positions()).get(sym)
     if not pos:
-        await ctx.store.demo_trade_update(
-            lid, status="missed", note=(t.get("note") or "") + "; no position after the fill", closed_ts=ctx.now
-        )
-        await ctx.audit("missed", link_id=lid, symbol=sym, setup=t["setup"], payload={"why": "no position"})
+        await _filled_and_gone(ctx, t, kind)
         return
     qty, fill = float(pos["contracts"]), float(pos.get("entryPrice") or t["entry_px"] or t["entry"])
     await ctx.store.demo_trade_update(
@@ -430,6 +452,39 @@ async def _complete_entry(ctx: Ctx, t: dict[str, Any], kind: str) -> None:
             f"Ціль {_fmt(t['target'])} — {'лімітка' if target_kind == 'limit' else 'по ринку'}, стоп {_fmt(t['stop'])} — по ринку"
         ),
     )
+
+
+async def _filled_and_gone(ctx: Ctx, t: dict[str, Any], kind: str) -> None:
+    """The entry filled, but the venue shows no position: it was closed before this step saw it (a stop hit within
+    minutes of the fill: S12 HYPE 22.11, review 2026-12-05 finding 1), or the venue shows it late. Either way a trade
+    happened, so it is not 'missed': book it 'open' from the order's fill and settle it at once from closed-pnl like any
+    other close (``_sync_trade``). No close yet → ``gone_ts`` and the hourly cycle looks again; a position that shows up
+    later clears it; neither for a day → 'orphaned'. ``opened_ts`` stays the order's time, so the close is matched from
+    there (one trade per symbol at a time)."""
+    sym, lid = t["symbol"], t["link_id"]
+    m = await ctx.client.market(sym)
+    o = await ctx.client.order_by_link(m.market_id, t["entry_order"] or lid) or {}
+    qty = float(o.get("cumExecQty") or 0) or float(t["qty"])
+    fill = float(o.get("avgPrice") or 0) or float(t["entry_px"] or t["entry"])
+    await ctx.store.demo_trade_update(
+        lid, status="open", qty=qty, fill=fill, entry_kind=kind, risk_usd=_risk(qty, fill, t["stop"]),
+        note=(t.get("note") or "") + "; filled, no position at the next step",
+    )  # fmt: skip
+    await ctx.audit(
+        "filled", link_id=lid, symbol=sym, setup=t["setup"], payload={"fill": fill, "qty": qty, "kind": kind, "position": "gone"}
+    )
+    ctx.bump("filled")
+    fresh = await _open_row(ctx, lid)
+    if not fresh["journal_id"]:
+        jid = await ctx.safe("journal", lambda: _journal_open(ctx, fresh, fill), link_id=lid)
+        if jid:
+            await ctx.safe("journal_link", lambda: ctx.store.demo_trade_update(lid, journal_id=jid), link_id=lid)
+            fresh = await _open_row(ctx, lid)
+    await _sync_trade(ctx, fresh, {})
+
+
+async def _open_row(ctx: Ctx, lid: str) -> dict[str, Any]:
+    return next(r for r in await ctx.store.demo_trade_list(("open",)) if r["link_id"] == lid)
 
 
 async def _place_target(ctx: Ctx, t: dict[str, Any], qty: float) -> str:
@@ -520,6 +575,8 @@ async def _sync_trade(ctx: Ctx, t: dict[str, Any], positions: dict[str, Any]) ->
             await ctx.store.demo_trade_update(lid, gone_ts=None)  # it was a gap in the venue's reads, not a ghost
         if pos.get("entryPrice") and float(pos["entryPrice"]) != t["fill"]:
             await ctx.store.demo_trade_update(lid, fill=float(pos["entryPrice"]))  # the venue's average is the truth
+        if not t["exit_ts"]:
+            await _restore_brackets(ctx, t, pos)
         if ctx.now - (t["opened_ts"] or ctx.now) > hold_ms(t["setup"], t["timeframe"]) and not t["exit_ts"]:
             await _progress_exit(ctx, t, pos)
         return
@@ -540,6 +597,8 @@ async def _sync_trade(ctx: Ctx, t: dict[str, Any], positions: dict[str, Any]) ->
     fee_rows = [r for r in rows if r.get("openFee") is not None or r.get("closeFee") is not None]
     fees = sum(float(r.get("openFee") or 0) + float(r.get("closeFee") or 0) for r in fee_rows) if fee_rows else None
     exit_px = float(rows[0].get("avgExitPrice") or 0) or None
+    # The venue's time of the close, not this cycle's (up to an hour later; review 2026-12-05, finding 6).
+    closed_at = max((int(r.get("updatedTime") or 0) for r in rows), default=0) or ctx.now
     reason = _exit_reason(t, exit_px)
     kind = t["exit_kind"] or ("maker" if (reason == "target" and t["tp_link"]) or (reason == "time") else "taker")
     r_mult = pnl / t["risk_usd"] if t["risk_usd"] else 0.0
@@ -547,7 +606,7 @@ async def _sync_trade(ctx: Ctx, t: dict[str, Any], positions: dict[str, Any]) ->
         lid,
         status="closed",
         exit=exit_px,
-        closed_ts=ctx.now,
+        closed_ts=closed_at,
         pnl_usd=pnl,
         r_multiple=r_mult,
         exit_reason=reason,
@@ -567,7 +626,7 @@ async def _sync_trade(ctx: Ctx, t: dict[str, Any], positions: dict[str, Any]) ->
             "journal_close",
             lambda: ctx.store.journal_update_close(
                 t["journal_id"],
-                closed_ts=ctx.now // 1000,
+                closed_ts=closed_at // 1000,
                 status="closed",
                 exit_=exit_px,
                 outcome=outcome,
@@ -588,6 +647,30 @@ async def _sync_trade(ctx: Ctx, t: dict[str, Any], positions: dict[str, Any]) ->
             + ")"
         ),
     )
+
+
+async def _restore_brackets(ctx: Ctx, t: dict[str, Any], pos: dict[str, Any]) -> None:
+    """An open trade must have its stop and its target on the venue (review 2026-12-05, finding 3): the target could be
+    lost when both the limit and the market take-profit were refused or the process died between 'open' and the target;
+    the stop when the venue dropped the attached one. The hourly cycle puts back what is missing, once per cycle."""
+    sym, lid = t["symbol"], t["link_id"]
+    put: list[str] = []
+    if not float(pos.get("stopLossPrice") or 0):
+        stop = t["be_stop"] or t["stop"]
+        if await ctx.safe("restore_stop", lambda: ctx.client.set_stop(sym, stop), link_id=lid, symbol=sym) is not None:
+            put.append(f"стоп {_fmt(stop)}")
+    if not t["tp_link"] and not float(pos.get("takeProfitPrice") or 0):
+        kind = await ctx.safe("restore_target", lambda: _place_target(ctx, t, float(pos["contracts"])), link_id=lid, symbol=sym)
+        if kind:
+            put.append(f"ціль {_fmt(t['target'])} ({'лімітка' if kind == 'limit' else 'по ринку'})")
+    if put:
+        await ctx.audit("restored", link_id=lid, symbol=sym, setup=t["setup"], payload={"put": put})
+        await ctx.safe(
+            "notify",
+            lambda: ctx.notify(
+                f"🛠 Демо: {t['setup']} {_side_ua(t['side'])} {sym.split(':')[0]} — на біржі бракувало, поставлено: {', '.join(put)}"
+            ),
+        )
 
 
 async def _closed_rows(ctx: Ctx, market_id: str, start_ms: int) -> list[dict[str, Any]]:
@@ -639,6 +722,8 @@ async def _orphan(ctx: Ctx, t: dict[str, Any]) -> None:
 async def manage(ctx: Ctx, positions: dict[str, Any]) -> None:
     """Resting entries and time exits one step each; then the owner's rule: half the way to the target moves the stop to
     the entry plus both taker fees (once per trade)."""
+    for t in await ctx.store.demo_trade_list(("unknown",)):  # a lost order answer: each minute, not hourly (review 2026-12-05, 4)
+        await ctx.safe("unknown", lambda t=t: _resolve_unknown(ctx, t), link_id=t["link_id"], symbol=t["symbol"])
     for t in await ctx.store.demo_trade_list(("pending",)):
         await ctx.safe("entry", lambda t=t: _progress_entry(ctx, t), link_id=t["link_id"], symbol=t["symbol"])
     for t in await ctx.store.demo_trade_list(("open",)):
@@ -1597,6 +1682,30 @@ async def _leg_finish(ctx: Ctx, leg: dict[str, Any]) -> None:
     )
 
 
+async def _untracked(ctx: Ctx, positions: dict[str, Any]) -> None:
+    """A position on the venue that no 'open' row of the book explains, or one on the other side (review 2026-12-05,
+    finding 5): it has a stop at most, no target, break-even or time exit, and it only blocks its coin. Audit it and tell
+    the owner once a day per symbol; the trader does not touch it."""
+    book = {t["symbol"]: t for t in await ctx.store.demo_trade_list(("open", "pending", "unknown"))}
+    seen = {r["symbol"] for r in await ctx.store.exec_audit_list(since_ts=ctx.now - 86_400_000, kinds=("untracked",))}
+    for sym, pos in positions.items():
+        t, side = book.get(sym), str(pos.get("side") or "")
+        if t and (not side or side == t["side"]):
+            continue
+        if sym in seen:
+            continue
+        why = "no row in the book" if not t else f"the venue's side {side}, the book's {t['side']}"
+        await ctx.audit("untracked", symbol=sym, link_id=t["link_id"] if t else None, payload={"why": why, "qty": pos.get("contracts")})
+        await ctx.safe(
+            "notify",
+            lambda sym=sym, t=t, side=side, pos=pos: ctx.notify(
+                f"⚠️ Демо: на біржі позиція {sym.split(':')[0]} {_side_ua(side) if side else ''} {pos.get('contracts')} шт., "
+                + ("якої немає в книзі трейдера" if not t else f"а в книзі {_side_ua(t['side'])}")
+                + " — трейдер її не веде (ні цілі, ні беззбитку, ні виходу за часом); перевірте вручну"
+            ),
+        )
+
+
 async def cycle(
     store: Store, client: BybitDemo, now: int, notify: Notify, cfg: GuardConfig = DEFAULT, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -1610,6 +1719,7 @@ async def cycle(
             await ctx.safe("sync", lambda t=t: _sync_trade(ctx, t, positions), link_id=t["link_id"], symbol=t["symbol"])
         positions = await ctx.safe("positions", client.positions) or positions
         await manage(ctx, positions)
+        await ctx.safe("untracked", lambda: _untracked(ctx, positions))
     equity = await ctx.safe("equity", client.equity_usd)
     turnovers = await ctx.safe("universe", client.turnovers)
     mode = await ctx.safe("margin_mode", lambda: client.ensure_cross(change=not dry_run))

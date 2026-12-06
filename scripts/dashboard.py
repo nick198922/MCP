@@ -12109,6 +12109,7 @@ _DEMO_REASONS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         (r"^reward/risk at the market .* < ([\d.]+)$", "R:R за ринком нижче {0}"),
         (r"^the venue has no such order$", "біржа не знає ордера"),
         (r"no position after the fill$", "після заповнення позиції немає"),
+        (r"filled, no position at the next step$", "заповнено, позицію закрито до наступної перевірки"),
     )
 )
 

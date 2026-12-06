@@ -44,6 +44,7 @@ The classes you missed most (retrospective 05.12: of later-found bugs whose chan
 2. **Time and restarts:** a loop period plus its own run time drifting past a slot, buffers or tallies lost on kill / cancel / restart, `finally` redoing committed work, UTC and expiry boundaries.
 3. **Old state meeting new logic:** rows written by earlier code, caches without a format version, unknown stored as 0, statuses that the new code no longer expects.
 A real defect in these classes is BLOCKING: if you can name it, it blocks, however unlikely it looks (seven bugs in the retrospective were named as "non-blocking" and shipped). That includes two writes that must stay consistent but sit in separate transactions, and a step that a cancel or restart can leave half done. Mark a finding in these classes non-blocking only when you show it cannot happen (a test or a probe), not because it is rare.
+Tests weakened to pass: list every assertion the diff removes or loosens in `tests/` (`git diff <base> -- tests/ | grep -E "^-.*(assert|pytest.raises|approx)"`, then read each). A removed or loosened check without a stated reason is BLOCKING (Anthropic's Rust migration: 98 % of tests passed with 100+ weakened assertions; the critic bench case «ослаблений тест»).
 
 ## Mode D: sieve spec review (harvester batches)
 

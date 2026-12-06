@@ -189,7 +189,7 @@ class _Routes(dict):
 def providers(rt: Runtime) -> dict[str, Any]:
     """Runtime attributes that are providers: they hold an Http client, or are the ccxt wrapper."""
     return {
-        name: obj
+        name.lstrip("_"): obj
         for name, obj in vars(rt).items()
         if isinstance(obj, Exchanges) or any(isinstance(v, Http) for v in getattr(obj, "__dict__", {}).values())
     }
@@ -214,6 +214,7 @@ async def test_every_provider_survives_runtime_aclose():
     # The GoPlus limit (0.2 req/s, burst 2) made the third session wait 5 s; the test checks clients, not pacing.
     with patch("tradedesk.core.http.TokenBucket", lambda rate, burst: TokenBucket(1_000.0, 1_000)):
         rt = Runtime(settings, transports=_Routes(hits), exchange_factory=lambda ex_id: ClosableEx(ex_id, made))
+        _ = rt.bybit_history  # built lazily (see Runtime.bybit_history); inside the patch so it gets the fast bucket
     rt.now = lambda: NOW
     provs = providers(rt)
     assert set(provs) == set(CALLS), "every provider in Runtime needs a lifecycle call in CALLS (and nothing else)"

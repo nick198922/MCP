@@ -163,11 +163,14 @@ def replay_book(
     and counts ``messages``, ``snapshots``, ``u_gaps``, ``ts_backwards``, ``unknown_rows``, ``crossed_rows`` (known
     rows with best bid >= best ask, emitted as they are), ``first_ts`` / ``last_ts`` (None if empty).
     Memory is n x levels x 32 bytes: a day at 1 s with 50 levels is ~140 MB; n x levels above ``MAX_CELLS`` raises
-    ``ValueError``; a non-int ``every_ms`` / ``levels`` (float, bool, None) raises ``TypeError``."""
+    ``ValueError``, and so does ``every_ms`` longer than ``end_ms - start_ms``; a non-int ``every_ms`` / ``levels``
+    (float, bool, None) raises ``TypeError``."""
     if type(every_ms) is not int or type(levels) is not int:
         raise TypeError("every_ms and levels must be int")
     if every_ms <= 0 or levels <= 0 or end_ms <= start_ms:
         raise ValueError("every_ms and levels must be positive and end_ms > start_ms")
+    if every_ms > end_ms - start_ms:  # also keeps every_ms * arange within int64 (no raw OverflowError)
+        raise ValueError("every_ms must not exceed end_ms - start_ms")
     n = -(-(end_ms - start_ms) // every_ms)
     if n * levels > MAX_CELLS:
         raise ValueError(f"grid of {n} rows x {levels} levels exceeds {MAX_CELLS} cells")
@@ -255,8 +258,8 @@ class BybitHistory:
         ``every_ms`` with the top ``levels`` per side (``replay_book`` layout plus ``category``, ``symbol``, ``day``,
         ``depth``, ``every_ms``, ``levels``). ``depth`` defaults to ``file_depth``. 404 -> ``data_unavailable`` (no
         file for that day or depth). Downloads the whole file (0.1-0.5 GB for majors) and replays it in a thread.
-        A grid above ``MAX_CELLS`` (day rows x ``levels``) or a non-int ``every_ms`` / ``levels`` / ``depth`` is refused
-        before the download (``config``)."""
+        A grid above ``MAX_CELLS`` (day rows x ``levels``), ``every_ms`` outside 100 ms .. one day, or a non-int
+        ``every_ms`` / ``levels`` / ``depth`` is refused before the download (``config``)."""
         if type(every_ms) is not int or type(levels) is not int or (depth is not None and type(depth) is not int):
             raise ProviderError(self.name, "config", "every_ms, levels and depth must be int")
         if category not in CATEGORIES:
@@ -270,8 +273,8 @@ class BybitHistory:
         except ValueError:
             raise ProviderError(self.name, "config", f"bad day {day!r}") from None
         depth = depth if depth is not None else file_depth(category, day)
-        if depth not in (50, 200, 500, 1000) or not 0 < levels <= depth or every_ms < 100:
-            raise ProviderError(self.name, "config", "depth in (50, 200, 500, 1000), 0 < levels <= depth, every_ms >= 100")
+        if depth not in (50, 200, 500, 1000) or not 0 < levels <= depth or not 100 <= every_ms <= DAY_MS:
+            raise ProviderError(self.name, "config", f"depth in (50, 200, 500, 1000), 0 < levels <= depth, 100 <= every_ms <= {DAY_MS}")
         if -(-DAY_MS // every_ms) * levels > MAX_CELLS:
             raise ProviderError(self.name, "config", f"grid of a day every {every_ms} ms x {levels} levels exceeds {MAX_CELLS} cells")
         f = await self.http.get_bytes(file_path(category, symbol, day, depth), tool="orderbook_day")

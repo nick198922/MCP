@@ -191,6 +191,15 @@ def test_grid_cap():
             bh.replay_book(iter(()), start_ms=START, end_ms=START + 1000, **{"every_ms": 1000, "levels": 5, **kw})
 
 
+def test_step_longer_than_span_is_value_error():
+    # every_ms >= 2**63 raised a raw OverflowError in `every_ms * np.arange(n, dtype=np.int64)`
+    for every_ms in (1001, 2**63, 10**30):
+        with pytest.raises(ValueError, match="every_ms"):
+            bh.replay_book(iter(()), start_ms=START, end_ms=START + 1000, every_ms=every_ms, levels=5)
+    r = bh.replay_book(iter(()), start_ms=START, end_ms=START + 1000, every_ms=1000, levels=5)  # step == span: one row
+    assert r["ts"].tolist() == [START] and r["unknown_rows"] == 1
+
+
 def test_file_depth_switch():
     assert bh.file_depth("linear", "2025-08-20") == 500
     assert bh.file_depth("linear", "2025-08-21") == 200
@@ -247,6 +256,12 @@ async def test_provider_fetches_and_parses_day():
         (("linear", "BTCUSDT", DAY), {"levels": True}),
         (("linear", "BTCUSDT", DAY), {"depth": 200.0}),  # was fetched as ..._ob200.0.data.zip -> 404 data_unavailable
         (("linear", "BTCUSDT", DAY), {"depth": True}),
+        # step out of [100 ms, 1 day]: 10**30 and 2**63 passed the grid cap (one cell), downloaded the file and then
+        # raised a raw OverflowError in replay_book
+        (("linear", "BTCUSDT", DAY), {"every_ms": 10**30}),
+        (("linear", "BTCUSDT", DAY), {"every_ms": 2**63}),
+        (("linear", "BTCUSDT", DAY), {"every_ms": 99}),
+        (("linear", "BTCUSDT", DAY), {"every_ms": bh.DAY_MS + 1}),
     ):
         with pytest.raises(ProviderError) as e:
             await p.orderbook_day(*args, **kw)

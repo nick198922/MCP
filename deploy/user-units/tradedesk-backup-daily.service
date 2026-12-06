@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: restic backup (daily)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: weekly report of the forward paper carry books A and B (DB snapshot, no network, Telegram)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

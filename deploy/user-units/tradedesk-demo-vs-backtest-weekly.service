@@ -3,6 +3,7 @@ Description=tradedesk: weekly demo vs backtest summary to Telegram (scripts/demo
 # Off until this file exists: scripts/server/29-demo-vs-backtest-weekly-timer.sh creates it ("off" removes it). The
 # directory belongs to tradedesk, so any tradedesk process can flip it; not an owner-only switch (as for the brief, Q-20261021-1).
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/demo-vs-backtest-telegram.on
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

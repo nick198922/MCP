@@ -2,6 +2,7 @@
 Description=tradedesk: paper copy of two HL vaults at Bybit prices (scripts/copy_vaults.py run)
 # Off until this file exists (the owner's choice «А» of 2026-10-24 created it; removing it stops the copy).
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/copy-vaults.on
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

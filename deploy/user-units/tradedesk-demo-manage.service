@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: demo trader break-even rule (+30 % ROE -> stop to the entry), Bybit Demo Trading (ADR 0007)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

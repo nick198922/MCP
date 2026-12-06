@@ -193,15 +193,19 @@ def fix_checkout(ref: str, sha: str) -> Path:
     return FIX_DIR
 
 
+def tool_env() -> dict[str, str]:
+    """The environment for `claude` and `uv`: both live in ~/.local/bin, which a systemd user unit's PATH lacks."""
+    return {**os.environ, "PATH": f"{Path.home()}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
+
+
 def ask_claude(
     text: str, cwd: Path, allowed: list[str] = ALLOWED, denied: list[str] = DENIED, seconds: int = MAX_SECONDS
 ) -> tuple[str, bool]:
     """(answer, ok) of one `claude -p` run; read-only unless other tool lists are given."""
     cmd = [CLAUDE, "-p", text, "--output-format", "json", "--permission-mode", "dontAsk", "--model", MODEL]
     cmd += ["--allowedTools", *allowed, "--disallowedTools", *denied]
-    env = {**os.environ, "PATH": f"{Path.home()}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
     try:
-        run = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=seconds, env=env)
+        run = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=seconds, env=tool_env())
     except subprocess.TimeoutExpired:
         return f"timeout after {seconds // 60} min", False
     try:
@@ -330,7 +334,7 @@ def commit_and_push(cwd: Path, ref: str, message: str, push_url: str | None = No
         if cmd[0] == "git":
             cmd = ("git", *SAFE_GIT, *cmd[1:])
         try:
-            return subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, check=check, timeout=SH_SECONDS)
+            return subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, check=check, timeout=SH_SECONDS, env=tool_env())
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(list(cmd), 124, "", f"timeout after {SH_SECONDS} s")
 
@@ -380,11 +384,22 @@ def fix(
     save: Callable[[], None] = lambda: None,
 ) -> list[str]:
     """At most one automatic fix round (one Claude run per tick) for a PR whose reviewed head got `changes` and has
-    rounds left; the round is counted and ``save``d before the fixer starts, so a killed run is never repeated."""
+    rounds left; the round is counted and ``save``d before the fixer starts. Ticks never overlap (a oneshot unit), so a
+    'running' found here is a run that died: it is tried again, within the same MAX_FIXES rounds, then told once."""
     lines: list[str] = []
-    todo = [(k, v) for k, v in state.items() if k.isdigit() and v.get("verdict") == "changes" and v.get("review") and not v.get("fix")]
+    todo = [
+        (k, v)
+        for k, v in state.items()
+        if k.isdigit() and v.get("verdict") == "changes" and v.get("review") and v.get("fix") in (None, "", "running")
+    ]
     for key, seen in todo:
         if fixes_done(state, key) >= MAX_FIXES:
+            if seen.get("fix") == "running":
+                seen["fix"] = "failed: died"
+                notify(
+                    f"⚠️ <b>Автовиправлення #{key} обірвалося</b>, раундів більше немає ({MAX_FIXES}), потрібен Claude з чату.",
+                    f"https://github.com/{repo}/pull/{key}",
+                )
             continue
         blocked = usage_blocked()
         if blocked:
@@ -400,7 +415,7 @@ def fix(
         save()
         cwd = fix_checkout(ref, seen["sha"])
         try:
-            subprocess.run(["uv", "sync", "-q", "--extra", "dev"], cwd=cwd, capture_output=True, timeout=SYNC_SECONDS)
+            subprocess.run(["uv", "sync", "-q", "--extra", "dev"], cwd=cwd, capture_output=True, timeout=SYNC_SECONDS, env=tool_env())
         except subprocess.TimeoutExpired:
             pass  # the fixer's own `uv run` syncs what is missing
         answer, ok = ask(fix_prompt(pr, seen.get("review", "")), cwd)

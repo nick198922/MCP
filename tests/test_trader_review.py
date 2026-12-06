@@ -220,6 +220,35 @@ def test_the_round_is_saved_before_the_fixer_starts_and_one_claude_run_per_tick(
     assert lines == ["PR #1: fix failed"] and "fix" not in state["2"]
 
 
+def test_uv_is_found_with_the_bare_path_of_a_systemd_unit(monkeypatch, tmp_path):
+    """06.12: `uv sync` raised FileNotFoundError in the unit, so no automatic fix ever started (#1788, #1870)."""
+    uv = tmp_path / "home" / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True)
+    uv.write_text(f'#!/bin/sh\necho "$@" >> {tmp_path}/uv-calls\n')
+    uv.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(tr, "USAGE_FILE", tmp_path / "usage.json")
+    work = tmp_path / "work"
+    tr.subprocess.run(["git", "init", "-q", str(work)], check=True)
+    monkeypatch.setattr(tr, "fix_checkout", lambda ref, sha: work)
+    state = {"1": {"sha": "abc", "verdict": "changes", "review": "x"}}
+    assert run_fix([pr()], state)[0] == ["PR #1: fix pushed def4567"]
+    (work / "a.py").write_text("x = 1\n")
+    tr.commit_and_push(work, "agent/x", "m", push_url=str(tmp_path / "nowhere"))
+    calls = (tmp_path / "uv-calls").read_text()
+    assert "sync -q --extra dev" in calls and "run ruff check ." in calls
+
+
+def test_a_fix_run_that_died_is_tried_again_within_the_rounds_then_told_once(no_sync):
+    state = {"1": {"sha": "abc", "verdict": "changes", "review": "x", "fix": "running"}, "fixes": {"1": 1}}
+    assert run_fix([pr()], state)[0] == ["PR #1: fix pushed def4567"] and tr.fixes_done(state, 1) == 2
+    state = {"1": {"sha": "abc", "verdict": "changes", "review": "x", "fix": "running"}, "fixes": {"1": tr.MAX_FIXES}}
+    _, _, notes, asked, _ = run_fix([pr()], state)
+    assert asked == [] and len(notes) == 1 and "обірвалося" in notes[0]
+    assert run_fix([pr()], state)[2] == []
+
+
 def test_changed_paths_reads_porcelain_z():
     z = " M src/a b.py\0?? tests/тест.py\0R  .github/new.yml\0old.yml\0"
     assert tr.changed_paths(z) == ["src/a b.py", "tests/тест.py", ".github/new.yml", "old.yml"]

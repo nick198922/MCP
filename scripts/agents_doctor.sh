@@ -63,7 +63,7 @@ ALLOWED=(
   "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git branch:*)"
   "Bash(git fetch:*)" "Bash(git rev-parse:*)" "Bash(git ls-tree:*)" "Bash(git add:*)"
   "Bash(ls:*)" "Bash(date:*)" "Bash(head:*)" "Bash(tail:*)" "Bash(wc:*)" "Bash(grep:*)" "Bash(df:*)" "Bash(du:*)"
-  "Bash(systemctl is-active:*)" "Bash(systemctl status:*)" "Bash(systemctl list-timers:*)" "Bash(journalctl -u tradedesk:*)" "Bash(journalctl --user -u tradedesk:*)" "Bash(mkdir -p .agent:*)"
+  "Bash(systemctl is-active:*)" "Bash(systemctl status:*)" "Bash(systemctl list-timers:*)" "Bash(journalctl -u tradedesk-*)" "Bash(journalctl --user -u tradedesk-*)" "Bash(mkdir -p .agent:*)"
 )
 DENIED=(
   "Bash(git push:*)" "Bash(git commit:*)" "Bash(git reset --hard:*)" "Bash(git config:*)" "Bash(rm -rf:*)" "Bash(sudo:*)"

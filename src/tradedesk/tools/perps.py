@@ -198,6 +198,7 @@ def _row_from_stats(stats: dict[str, Any]) -> dict[str, Any]:
     return {
         "count": stats.get("count"),
         "interval_hours": stats.get("interval_hours"),
+        "intervals_hours": stats.get("intervals_hours"),
         "latest_rate": stats.get("latest_rate"),
         "latest_annualized": r(stats.get("latest_annualized"), 6),
         "mean_rate": r(stats.get("mean_rate"), 8),
@@ -213,6 +214,20 @@ def _row_from_stats(stats: dict[str, Any]) -> dict[str, Any]:
         "first_ts_ms": stats.get("first_ts_ms"),
         "last_ts_ms": stats.get("last_ts_ms"),
     }
+
+
+def _warn_mixed_intervals(b: Builder, label: str, stats: dict[str, Any]) -> None:
+    """Warn when the venue changed the symbol's funding interval inside the window (``intervals_hours`` has two values):
+    the rate stats then mix rates paid over different periods."""
+    seq = stats.get("intervals_hours") or []
+    if len(set(seq)) > 1:
+        b.warn(
+            f"{label}: funding interval changed inside the window ({' -> '.join(f'{h:g}h' for h in seq)}); interval_hours "
+            "is the latest payment's own interval. mean/stdev/min/max, mean_7d/mean_30d, z_score_latest and percentile_latest are over rates "
+            "per interval as paid, so they mix rates over different periods and are not comparable across the switch; "
+            "carry_annualized (sum of actual payments over real time) and latest_annualized (latest payment's own "
+            "interval) are not affected"
+        )
 
 
 async def current_funding(rt: Runtime, b: Builder, venue: str, markets: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
@@ -493,7 +508,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "Hyperliquid), up to 180 days back. "
             "For each venue returns: count, interval (auto-detected from the median timestamp spacing), latest rate per interval and annualised, "
             "mean/stdev/min/max of the rate, 7d and 30d means, carry APR (= sum of actual payments over the covered span, annualised; robust to interval changes), z-score and percentile of the latest "
-            "value vs the whole window, polarity flips. Plus a cross-venue summary (highest/lowest carry, biggest absolute z). "
+            "value vs the whole window, polarity flips. `intervals_hours` = the intervals the series ran at in order (e.g. "
+            "[4, 1] = the venue switched 4h -> 1h; each held for 3+ consecutive gaps, Hyperliquid fixed at 1h); with more than one, `interval_hours` is the "
+            "latest payment's own interval (the gap before it) and a warning says the rate stats (mean/stdev/min/max, 7d/30d means, z-score, percentile) mix rates over "
+            "different periods; carry APR and the latest APR stay right. "
+            "Plus a cross-venue summary (highest/lowest carry, biggest absolute z). "
             "Rates are decimals per funding interval (0.0001 = 0.01 %); annualised values and carry APR are simple decimals "
             "(0.10 = 10 %/year). "
             "Set `include_series=true` to also receive each venue's raw [ts_ms, rate] rows. "
@@ -580,6 +599,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
                 return None
             _warn_short_coverage(b, ex, entries, since_ms)
             stats = summarise_funding_history(entries, now_ms=now_ms)
+            _warn_mixed_intervals(b, f"{ex} {symbol}", stats)
             return {"venue": ex, **_row_from_stats(stats), **({"series": entries} if include_series else {})}
 
         async def hl_row() -> dict[str, Any] | None:

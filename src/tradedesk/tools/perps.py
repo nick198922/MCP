@@ -210,6 +210,8 @@ def _row_from_stats(stats: dict[str, Any]) -> dict[str, Any]:
         "carry_annualized": r(stats.get("carry_annualized"), 6),
         "z_score_latest": r(stats.get("z_score_latest"), 4),
         "percentile_latest": r(stats.get("percentile_latest"), 4),
+        "z_score_latest_per_hour": r(stats.get("z_score_latest_per_hour"), 4),
+        "percentile_latest_per_hour": r(stats.get("percentile_latest_per_hour"), 4),
         "polarity_flips": stats.get("polarity_flips"),
         "first_ts_ms": stats.get("first_ts_ms"),
         "last_ts_ms": stats.get("last_ts_ms"),
@@ -226,7 +228,8 @@ def _warn_mixed_intervals(b: Builder, label: str, stats: dict[str, Any]) -> None
             "is the latest payment's own interval. mean/stdev/min/max, mean_7d/mean_30d, z_score_latest and percentile_latest are over rates "
             "per interval as paid, so they mix rates over different periods and are not comparable across the switch; "
             "carry_annualized (sum of actual payments over real time) and latest_annualized (latest payment's own "
-            "interval) are not affected"
+            "interval) are not affected; for a z-score and percentile comparable across the switch use "
+            "z_score_latest_per_hour and percentile_latest_per_hour (each rate divided by the interval it was paid at)"
         )
 
 
@@ -511,7 +514,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "value vs the whole window, polarity flips. `intervals_hours` = the intervals the series ran at in order (e.g. "
             "[4, 1] = the venue switched 4h -> 1h; each held for 3+ consecutive gaps, Hyperliquid fixed at 1h); with more than one, `interval_hours` is the "
             "latest payment's own interval (the gap before it) and a warning says the rate stats (mean/stdev/min/max, 7d/30d means, z-score, percentile) mix rates over "
-            "different periods; carry APR and the latest APR stay right. "
+            "different periods; carry APR and the latest APR stay right. `z_score_latest_per_hour` / "
+            "`percentile_latest_per_hour`: the same z-score and percentile over rates divided by the interval each payment "
+            "was paid at (decimal per hour; an odd gap such as a missing payment or the one-off gap at a switch keeps the "
+            "previous interval), comparable across a switch; on a single interval they equal z_score_latest / "
+            "percentile_latest. "
             "Plus a cross-venue summary (highest/lowest carry, biggest absolute z). "
             "Rates are decimals per funding interval (0.0001 = 0.01 %); annualised values and carry APR are simple decimals "
             "(0.10 = 10 %/year). "

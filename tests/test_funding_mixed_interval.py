@@ -8,13 +8,19 @@ Real sample: Binance BIGTIME/USDT:USDT, 31 days fetched 2026-12-06 (tests/fixtur
 from __future__ import annotations
 
 import json
+import statistics
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from conftest import FakeEx, make_transports
-from tradedesk.analytics.derivatives import detect_interval_hours, funding_cadences, summarise_funding_history
+from tradedesk.analytics.derivatives import (
+    detect_interval_hours,
+    funding_cadences,
+    payment_intervals,
+    summarise_funding_history,
+)
 from tradedesk.config import Settings
 from tradedesk.runtime import Runtime
 
@@ -98,6 +104,69 @@ def test_summary_on_the_real_bigtime_sample():
     assert s["latest_annualized"] == pytest.approx(entries[-1]["rate"] * 8760 / last_gap_h, rel=1e-12)
 
 
+# ---------- per-hour z-score and percentile (BACKLOG item 575) ----------
+def test_payment_intervals_holes_and_switch_gap_keep_the_previous_interval():
+    four = _steps(T0, 4.0, 10, 0.0)
+    one = _steps(four[-1]["ts_ms"], 1.0, 10, 0.0)
+    holed = one[:5] + one[6:]  # a missing hourly payment: one 2 h gap
+    back = _steps(holed[-1]["ts_ms"] - H, 4.0, 6, 0.0)  # a 3 h gap at the switch back, then 4 h
+    rows = four + holed + back
+    got = payment_intervals(rows, funding_cadences([x["ts_ms"] for x in rows]), 4.0)
+    assert got == [4.0] * 10 + [1.0] * 9 + [1.0] + [4.0] * 5
+    assert payment_intervals(rows, [4.0, 1.0, 4.0], 2.5)[-1] == 2.5  # the last payment takes the latest interval
+
+
+def test_mixed_series_per_hour_zscore_and_percentile():
+    """4 h payments of r, then 1 h payments of r / 4 (the same r / 4 per hour), the latest 1 h payment doubles to r / 2.
+    Per interval the latest (r / 2) sits below the 4 h payments of r: negative z, middle rank. Per hour it is the one
+    value above all others: the largest z and the top rank. Old code had no per-hour fields."""
+    r = 0.0001
+    four = _steps(T0, 4.0, 40, r)
+    one = _steps(four[-1]["ts_ms"], 1.0, 50, r / 4)
+    one[-1]["rate"] = r / 2
+    s = summarise_funding_history(four + one)
+    assert s["z_score_latest"] < 0
+    assert s["percentile_latest"] == pytest.approx(49.5 / 90, rel=1e-12)
+    per_hour = [r / 4] * 89 + [r / 2]
+    z = (r / 2 - statistics.fmean(per_hour)) / statistics.stdev(per_hour)
+    assert s["z_score_latest_per_hour"] == pytest.approx(z, rel=1e-9)
+    assert s["z_score_latest_per_hour"] > 9
+    assert s["percentile_latest_per_hour"] == pytest.approx(89.5 / 90, rel=1e-12)
+
+
+def test_regular_and_given_interval_series_per_hour_fields_equal_the_old_ones():
+    rates = [0.0001, 0.00012, -0.00005, 0.0, 0.0003, -0.0002, 0.00008, 0.0001, -0.00001, 0.00015]
+    rows = [{"ts_ms": T0 + i * 8 * H, "rate": x} for i, x in enumerate(rates)]
+    s = summarise_funding_history(rows)
+    z = (rates[-1] - statistics.fmean(rates)) / statistics.stdev(rates)
+    assert s["z_score_latest"] == pytest.approx(z, rel=1e-9)
+    assert s["percentile_latest"] == pytest.approx(8.5 / 10, rel=1e-12)
+    assert s["z_score_latest_per_hour"] == s["z_score_latest"]
+    assert s["percentile_latest_per_hour"] == s["percentile_latest"]
+    # a given interval (Hyperliquid passes 1.0) is not a mixed series even when the gaps switch: copies too
+    four = _steps(T0, 4.0, 10, 0.0001)
+    one = _steps(four[-1]["ts_ms"], 1.0, 10, 0.00002)
+    g = summarise_funding_history(four + one, interval_hours=1.0)
+    assert g["z_score_latest_per_hour"] == g["z_score_latest"]
+    assert g["percentile_latest_per_hour"] == g["percentile_latest"]
+
+
+def test_bigtime_per_hour_zscore_uses_each_payment_interval():
+    entries = [{"ts_ms": x["timestamp"], "rate": x["fundingRate"]} for x in ROWS]
+    s = summarise_funding_history(entries)
+    # by index from the fixture gaps: 0..121 at 4 h, 122..227 at 1 h, 228 after the lone 2 h gap keeps 1 h,
+    # 229..255 at 4 h, 256..298 at 1 h
+    hours = [4.0] * 122 + [1.0] * 107 + [4.0] * 27 + [1.0] * 43
+    assert len(hours) == len(entries)
+    per_hour = [e["rate"] / h for e, h in zip(entries, hours, strict=True)]
+    z = (per_hour[-1] - statistics.fmean(per_hour)) / statistics.stdev(per_hour)
+    assert s["z_score_latest_per_hour"] == pytest.approx(z, rel=1e-9)
+    below = sum(1 for x in per_hour if x < per_hour[-1]) + 0.5 * sum(1 for x in per_hour if x == per_hour[-1])
+    assert s["percentile_latest_per_hour"] == pytest.approx(below / len(per_hour), rel=1e-12)
+    # the per-interval z differs: the -2 % 4 h payments stretch the per-interval spread
+    assert abs(s["z_score_latest_per_hour"] - s["z_score_latest"]) > 0.05
+
+
 # ---------- the tool ----------
 class _Bigtime(FakeEx):
     """Binance serves the real BIGTIME rows (first `limit` rows from `since`, like the venue); other venues as FakeEx."""
@@ -137,6 +206,8 @@ async def test_tool_regular_interval_has_no_switch_warning(state):
     assert env["ok"]
     row = env["data"]["venues"][0]
     assert row["interval_hours"] == 8.0 and row["intervals_hours"] == [8.0]
+    assert row["z_score_latest_per_hour"] == row["z_score_latest"]
+    assert row["percentile_latest_per_hour"] == row["percentile_latest"]
     assert not any("funding interval changed" in w for w in env["warnings"])
 
 
@@ -152,3 +223,8 @@ async def test_tool_mixed_interval_warns_and_reports_latest_interval(state):
     assert len(warn) == 1
     assert "binanceusdm BIGTIME/USDT:USDT" in warn[0] and "4h -> 1h -> 4h -> 1h" in warn[0]
     assert "z_score_latest" in warn[0] and "carry_annualized" in warn[0]
+    assert "z_score_latest_per_hour" in warn[0]
+    s = summarise_funding_history([{"ts_ms": x["timestamp"], "rate": x["fundingRate"]} for x in ROWS])
+    assert row["z_score_latest_per_hour"] == pytest.approx(s["z_score_latest_per_hour"], abs=1e-4)
+    assert row["percentile_latest_per_hour"] == pytest.approx(s["percentile_latest_per_hour"], abs=1e-4)
+    assert row["z_score_latest_per_hour"] != row["z_score_latest"]

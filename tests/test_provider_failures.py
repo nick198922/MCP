@@ -108,6 +108,7 @@ async def test_market_ohlcv_venue_down_returns_envelope(server):
     ("tool", "args"),
     [
         ("market_orderbook", {"exchange": "binanceusdm", "symbol": "BTC/USDT:USDT", "depth": 50, "notional_usd": 100_000}),
+        ("market_liquidity_map", {"exchange": "binanceusdm", "symbol": "BTC/USDT:USDT", "notional_usd": 100_000}),
         ("market_markets", {"exchange": "binanceusdm", "market_type": "swap"}),
     ],
 )

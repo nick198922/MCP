@@ -13179,18 +13179,43 @@ def dashboard_key(path: Path | None = None, create: bool = False) -> str | None:
 LOOPBACK_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?")
 
 
-def access(client: str, headers: list[tuple[str, str]], query: str, key: str | None) -> str:
+def loopback_peer_uid(client_port: int, server_port: int, tables: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")) -> int | None:
+    """The uid owning the client end of a loopback TCP connection (local port ``client_port``, remote port
+    ``server_port``), read from /proc/net/tcp*; None when not found or unreadable (Linux only)."""
+    want_local, want_remote = f"{client_port:04X}", f"{server_port:04X}"
+    for table in tables:
+        try:
+            lines = Path(table).read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) > 7 and f[1].rsplit(":", 1)[-1] == want_local and f[2].rsplit(":", 1)[-1] == want_remote:
+                try:
+                    return int(f[7])
+                except ValueError:
+                    return None
+    return None
+
+
+def access(client: str, headers: list[tuple[str, str]], query: str, key: str | None, same_user: bool = True) -> str:
     """'ok', 'set' (the right key in the link: set the cookie and redirect without it) or 'deny'.
 
     A direct loopback request (no proxy headers) passes without the key only when every Host header names the
     loopback (LOOPBACK_HOST) or there is no Host at all (HTTP/1.0 local scripts; no browser omits it). Any other Host
     is DNS rebinding (a foreign page whose name resolves to 127.0.0.1, standing improvements, item 575) and goes the
-    key/cookie path like a proxied request."""
+    key/cookie path like a proxied request. ``same_user`` False (the connection belongs to another OS user, e.g. the
+    agents' ``tdagent``; break-in test 06.12) also takes away the keyless loopback pass."""
     h: dict[str, str] = {}
     for k, v in headers:
         h.setdefault(k.lower(), v)
     hosts = [v.strip().lower() for k, v in headers if k.lower() == "host"]
-    if client in ("127.0.0.1", "::1") and not any(x in h for x in PROXY_HEADERS) and all(LOOPBACK_HOST.fullmatch(v) for v in hosts):
+    if (
+        same_user
+        and client in ("127.0.0.1", "::1")
+        and not any(x in h for x in PROXY_HEADERS)
+        and all(LOOPBACK_HOST.fullmatch(v) for v in hosts)
+    ):
         return "ok"
     if not key:
         return "deny"
@@ -13279,6 +13304,12 @@ def _refresh_loop() -> None:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    server_version, sys_version = "tradedesk", ""  # no Python/BaseHTTP version in the Server header (break-in test 06.12)
+
+    def _same_user(self) -> bool:
+        """The connection's client end belongs to this process's OS user (fails closed when it cannot be read)."""
+        return loopback_peer_uid(self.client_address[1], self.server.server_address[1]) == os.getuid()
+
     def do_GET(self) -> None:  # noqa: N802
         with _State.lock:
             snap, page = _State.snap, _State.page
@@ -13289,14 +13320,14 @@ class _Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(404)
             return
-        verdict = access(self.client_address[0], list(self.headers.items()), query, _State.key)
+        verdict = access(self.client_address[0], list(self.headers.items()), query, _State.key, self._same_user())
         if verdict == "deny":
             self._send(401, DENIED_PAGE.encode(), "text/html; charset=utf-8")
             return
         if verdict == "set":
             rest = urllib.parse.urlencode([(k, v) for k, v in urllib.parse.parse_qsl(query) if k != "k"])
             self.send_response(302)
-            self.send_header("Location", path + (f"?{rest}" if rest else ""))
+            self.send_header("Location", "/" + path.lstrip("/\\") + (f"?{rest}" if rest else ""))  # never //host
             self.send_header("Set-Cookie", f"{KEY_COOKIE}={_State.key}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", "0")
@@ -13331,7 +13362,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path, _, _query = self.path.partition("?")
         # the cookie (SameSite=Lax) or loopback with a loopback Host only: a key in the link is not accepted for a POST
-        if access(self.client_address[0], list(self.headers.items()), "", _State.key) != "ok":
+        if access(self.client_address[0], list(self.headers.items()), "", _State.key, self._same_user()) != "ok":
             self._send(401, DENIED_PAGE.encode(), "text/html; charset=utf-8")
             return
         if path != "/journal/refresh":
@@ -13354,6 +13385,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

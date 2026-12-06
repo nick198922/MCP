@@ -26,15 +26,24 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 ytdlp() { uvx --quiet --with deno --from 'yt-dlp[default]' yt-dlp --no-playlist --no-warnings "$@"; }
 ok=0
+# One language per request and a pause between videos: every extra language is a separate (auto-translated) request,
+# and YouTube answers a burst of them with 429. Success = a .vtt on disk; yt-dlp exits non-zero even after writing one.
 for v in "${list[@]}"; do
   [[ "$v" == http* ]] && url="$v" || url="https://www.youtube.com/watch?v=$v"
-  if id="$(ytdlp --print id "$url")" && ytdlp --print title "$url" >"$id.title" \
-    && ytdlp --skip-download --write-subs --write-auto-subs --sub-langs 'en,ru,uk,en-orig,ru-orig,uk-orig' \
-      --sub-format vtt -o "$id.%(ext)s" "$url" >/dev/null; then
-    ok=$((ok + 1)); echo "  $ok/${#list[@]} $id $(cat "$id.title")"
+  id="$(ytdlp --print id "$url" 2>/dev/null || true)"
+  [[ -n "$id" ]] || { echo "  failed: $v"; continue; }
+  ytdlp --print title "$url" >"$id.title" 2>/dev/null || true
+  for lang in en ru uk; do
+    ytdlp --skip-download --write-subs --write-auto-subs --sub-langs "$lang" --sub-format vtt --sleep-subtitles 3 \
+      -o "$id.%(ext)s" "$url" >/dev/null 2>&1 || true
+    ls "$id".*.vtt >/dev/null 2>&1 && break
+  done
+  if ls "$id".*.vtt >/dev/null 2>&1; then
+    ok=$((ok + 1)); echo "  ok $id $(cat "$id.title")"
   else
-    echo "  failed: $v"
+    echo "  no subtitles: $id (YouTube limit? run again in a few minutes)"
   fi
+  sleep 5
 done
 ssh -n "tradedesk@$SERVER" 'mkdir -p ~/private/yt-inbox'
 scp -q ./* "tradedesk@$SERVER:private/yt-inbox/" </dev/null

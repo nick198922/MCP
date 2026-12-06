@@ -338,6 +338,7 @@ async def _progress_entry(ctx: Ctx, t: dict[str, Any]) -> None:
     if step.action == "market":
         em, kind = _link(lid, "em-"), "taker" if cum == 0 else "mixed"
         await ctx.store.demo_trade_update(lid, entry_order=em, entry_kind=kind, note=step.reason)  # before the order
+        await ctx.audit("chasing", link_id=lid, symbol=sym, setup=t["setup"], payload={"order": em, "qty": step.qty})
         await ctx.client.place_bracket(sym, t["side"], step.qty, t["stop"], None, em)
         await ctx.audit("chased", link_id=lid, symbol=sym, setup=t["setup"], payload={"qty": step.qty, "filled": cum, "why": step.reason})
         await _complete_entry(ctx, t, kind)
@@ -455,17 +456,26 @@ async def _complete_entry(ctx: Ctx, t: dict[str, Any], kind: str) -> None:
 
 
 async def _filled_and_gone(ctx: Ctx, t: dict[str, Any], kind: str) -> None:
-    """The entry filled, but the venue shows no position: it was closed before this step saw it (a stop hit within
-    minutes of the fill: S12 HYPE 22.11, review 2026-12-05 finding 1), or the venue shows it late. Either way a trade
-    happened, so it is not 'missed': book it 'open' from the order's fill and settle it at once from closed-pnl like any
-    other close (``_sync_trade``). No close yet → ``gone_ts`` and the hourly cycle looks again; a position that shows up
-    later clears it; neither for a day → 'orphaned'. ``opened_ts`` stays the order's time, so the close is matched from
-    there (one trade per symbol at a time)."""
+    """The venue shows no position at the step that completes the entry. Only the venue's fills decide what happened
+    (trader review of PR #1870: the planned size is never booked):
+    - something filled (the maker limit ``link_id`` plus the market rest ``em-``, summed, price weighted by size): the
+      position was closed before this step saw it (a stop hit within minutes of the fill: S12 HYPE 22.11, review
+      2026-12-05 finding 1) or the venue shows it late. Book it 'open' and settle it at once from closed-pnl like any
+      other close (``_sync_trade``); no close yet → ``gone_ts`` and the hourly cycle looks again, neither for a day →
+      'orphaned'. ``opened_ts`` stays the order's time, so the close is matched from there;
+    - nothing filled: ``_nothing_filled``."""
     sym, lid = t["symbol"], t["link_id"]
     m = await ctx.client.market(sym)
-    o = await ctx.client.order_by_link(m.market_id, t["entry_order"] or lid) or {}
-    qty = float(o.get("cumExecQty") or 0) or float(t["qty"])
-    fill = float(o.get("avgPrice") or 0) or float(t["entry_px"] or t["entry"])
+    em = t["entry_order"] if (t["entry_order"] or lid) != lid else None
+    maker = await ctx.client.order_by_link(m.market_id, lid)
+    taker = await ctx.client.order_by_link(m.market_id, em) if em else None
+    legs = [(float(o.get("cumExecQty") or 0), float(o.get("avgPrice") or 0)) for o in (maker, taker) if o]
+    qty = sum(q for q, _ in legs)
+    if qty <= 0:
+        await _nothing_filled(ctx, t, em, taker)
+        return
+    priced = [(q, p) for q, p in legs if q > 0 and p > 0]
+    fill = sum(q * p for q, p in priced) / sum(q for q, _ in priced) if priced else float(t["entry_px"] or t["entry"])
     await ctx.store.demo_trade_update(
         lid, status="open", qty=qty, fill=fill, entry_kind=kind, risk_usd=_risk(qty, fill, t["stop"]),
         note=(t.get("note") or "") + "; filled, no position at the next step",
@@ -481,6 +491,44 @@ async def _filled_and_gone(ctx: Ctx, t: dict[str, Any], kind: str) -> None:
             await ctx.safe("journal_link", lambda: ctx.store.demo_trade_update(lid, journal_id=jid), link_id=lid)
             fresh = await _open_row(ctx, lid)
     await _sync_trade(ctx, fresh, {})
+
+
+async def _nothing_filled(ctx: Ctx, t: dict[str, Any], em: str | None, taker: dict[str, Any] | None) -> None:
+    """No fill on the venue and no position. The entry stays 'pending' while it can still fill: the market rest is
+    working, or the venue does not show it yet and ``UNKNOWN_GRACE_MS`` since it was sent has not passed. Otherwise
+    nothing was bought: 'missed' with the real reason (the venue refused the market rest: BILL, BEAT, HUMA 10001
+    ``max_qty``, review 2026-12-05), no 'filled', no journal row; the coin and the day's slot are free at once."""
+    sym, lid = t["symbol"], t["link_id"]
+    if em is None:
+        return  # the maker limit reported a fill the venue does not show yet: the next minute looks again
+    if taker is not None:
+        st = str(taker.get("orderStatus") or "")
+        if st in LIVE or not st:
+            return
+        why = f"the market rest was not filled: {st}"
+    else:
+        sent = await _chase_ts(ctx, t)
+        if ctx.now - sent <= UNKNOWN_GRACE_MS:
+            return
+        why = "the venue refused the market rest (no such order)"
+    await ctx.store.demo_trade_update(lid, status="missed", note=why, closed_ts=ctx.now)
+    await ctx.audit("missed", link_id=lid, symbol=sym, setup=t["setup"], payload={"why": why, "order": em})
+    ctx.bump("missed")
+    await ctx.safe(
+        "notify",
+        lambda: ctx.notify(
+            f"⏭ Демо: вхід {t['setup']} {_side_ua(t['side'])} {sym.split(':')[0]} не виконано — біржа не виконала "
+            "ринковий добір, нічого не куплено"
+        ),
+    )
+
+
+async def _chase_ts(ctx: Ctx, t: dict[str, Any]) -> int:
+    """When the market rest of this entry was sent (the 'chasing' audit row, written before the order); rows booked
+    before that row existed fall back to the entry's own time."""
+    opened = int(t["opened_ts"] or ctx.now)
+    rows = await ctx.store.exec_audit_list(since_ts=opened, kinds=("chasing",), limit=500)
+    return max((int(r["ts"]) for r in rows if r.get("link_id") == t["link_id"]), default=opened)
 
 
 async def _open_row(ctx: Ctx, lid: str) -> dict[str, Any]:
@@ -575,7 +623,7 @@ async def _sync_trade(ctx: Ctx, t: dict[str, Any], positions: dict[str, Any]) ->
             await ctx.store.demo_trade_update(lid, gone_ts=None)  # it was a gap in the venue's reads, not a ghost
         if pos.get("entryPrice") and float(pos["entryPrice"]) != t["fill"]:
             await ctx.store.demo_trade_update(lid, fill=float(pos["entryPrice"]))  # the venue's average is the truth
-        if not t["exit_ts"]:
+        if not t["exit_ts"] and str(pos.get("side") or t["side"]) == t["side"]:  # the other side: ``_untracked`` says so
             await _restore_brackets(ctx, t, pos)
         if ctx.now - (t["opened_ts"] or ctx.now) > hold_ms(t["setup"], t["timeframe"]) and not t["exit_ts"]:
             await _progress_exit(ctx, t, pos)

@@ -1359,3 +1359,68 @@ async def test_position_without_a_row_is_reported_once_a_day(world):
     assert len(rows) == 1 and rows[0]["symbol"] == ETH
     assert sum("трейдер її не веде" in m for m in w.msgs) == 1
     assert not w.venue.kinds("close", "reduce")  # it is reported, never touched
+
+
+async def _chase_to_market(w, maker_qty=0.0, fail=None, lands=False):
+    """Re-quote once, optionally fill part of the limit, then let the window run out: the rest goes to the market."""
+    await w.run()
+    t = (await w.store.demo_trade_list())[0]
+    w.venue.book[BTC] = (100_190.0, 100_210.0)
+    await w.manage(w.now + 60_000)
+    if maker_qty:
+        w.venue.fill_limit(t["link_id"], qty=maker_qty)
+    w.venue.fail, w.venue.place_lands = fail, lands
+    await w.manage(w.now + orders.ENTRY_WAIT_MS + 60_000)
+    w.venue.fail, w.venue.place_lands = None, False
+    assert w.venue.kinds("bracket"), "the rest should have gone to the market"
+    return t["link_id"], orders.ENTRY_WAIT_MS + 60_000
+
+
+async def test_refused_market_rest_with_nothing_filled_is_missed_not_a_phantom_trade(world):
+    """Trader review of PR #1870: a market rest the venue refused (10001, BILL / BEAT / HUMA) was booked 'open' with the
+    planned size. Now nothing filled → 'pending' within the grace, then 'missed', no journal, the coin is free."""
+    w = world
+    lid, at = await _chase_to_market(w, fail=ccxt.InvalidOrder("10001 max_qty"))
+    await w.manage(w.now + at + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "pending" and not t["journal_id"]  # the venue may still show it within the grace
+    await w.manage(w.now + at + demo_trader.UNKNOWN_GRACE_MS + 120_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "missed" and "refused the market rest" in t["note"] and not t["journal_id"]
+    assert not await w.store.exec_audit_list(kinds=("filled",))
+    assert any("ринковий добір" in m and "нічого не куплено" in m for m in w.msgs)
+
+
+async def test_refused_market_rest_after_a_maker_part_books_only_the_part(world):
+    w = world
+    lid, at = await _chase_to_market(w, maker_qty=0.004, fail=ccxt.InvalidOrder("10001 max_qty"))
+    w.venue.pos.pop(BTC)  # the stop took the part before the next step
+    await w.manage(w.now + at + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "open" and t["qty"] == pytest.approx(0.004) and t["fill"] == pytest.approx(100_190.0)
+
+
+async def test_filled_market_rest_after_a_maker_part_books_the_sum(world):
+    w = world
+    # the rest filled, its answer was lost
+    lid, at = await _chase_to_market(w, maker_qty=0.004, fail=ccxt.RequestTimeout("timeout"), lands=True)
+    em = next(o for o in w.venue.kinds("bracket"))[6]
+    rest = float(w.venue.by_link[em]["cumExecQty"])
+    w.venue.pos.pop(BTC)
+    await w.manage(w.now + at + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert rest > 0 and t["status"] == "open" and t["qty"] == pytest.approx(0.004 + rest)
+    px_m = float(w.venue.by_link[em]["avgPrice"])
+    assert t["fill"] == pytest.approx((0.004 * 100_190.0 + rest * px_m) / (0.004 + rest))
+
+
+async def test_brackets_are_not_restored_on_a_position_of_the_other_side(world):
+    """Trader review of PR #1870 (non-blocking): a position on the other side is not the trade's; ``_untracked`` reports it."""
+    w = world
+    await w.enter()
+    t = (await w.store.demo_trade_list(("open",)))[0]
+    other = {"buy": "sell", "sell": "buy", "Buy": "Sell", "Sell": "Buy", "long": "short", "short": "long"}[t["side"]]
+    w.venue.pos[BTC].update(side=other, stopLossPrice=None)
+    w.venue.stops.clear()
+    await w.run(w.now + 3_600_000)
+    assert not w.venue.stops

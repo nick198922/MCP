@@ -4345,6 +4345,64 @@ def test_access_by_key_link_then_cookie(tmp_path):
     assert db.access("127.0.0.1", proxied, "k=", None) == "deny"  # no key file: proxied requests never pass
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1:8090", "127.0.0.1", "localhost:8090", "LocalHost", "[::1]:8090", "[::1]"])
+def test_access_loopback_host_allowed(host):
+    # standing improvements, item 575: the SSH tunnel and local scripts name the loopback in Host
+    assert db.access("127.0.0.1", [("Host", host)], "", None) == "ok"
+    assert db.access("::1", [("Host", f" {host} ")], "", None) == "ok"
+
+
+def test_access_loopback_without_host_passes():
+    assert db.access("127.0.0.1", [], "", None) == "ok"  # HTTP/1.0 local scripts send no Host
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "evil.example:8090",
+        "evil.example",
+        "127.0.0.1.evil.example",
+        "localhost.evil.example:8090",
+        "evil@127.0.0.1:8090",
+        "127.0.0.1:80x",
+        "::1",  # unbracketed IPv6 is not a valid Host
+        "[::1]evil",
+        "",
+    ],
+)
+def test_access_loopback_foreign_host_denied(tmp_path, host):
+    # DNS rebinding: a foreign name resolved to 127.0.0.1 is no longer trusted as loopback
+    key = db.dashboard_key(tmp_path / "d.env", create=True)
+    assert db.access("127.0.0.1", [("Host", host)], "", key) == "deny"
+    assert db.access("127.0.0.1", [("Host", host)], "", None) == "deny"
+    # the key path is unchanged: the right cookie (or the link) still admits it
+    assert db.access("127.0.0.1", [("Host", host), ("Cookie", f"td_key={key}")], "", key) == "ok"
+    assert db.access("127.0.0.1", [("Host", host)], f"k={key}", key) == "set"
+
+
+def test_access_every_host_header_must_be_loopback():
+    assert db.access("127.0.0.1", [("Host", "127.0.0.1:8090"), ("Host", "evil.example")], "", None) == "deny"
+
+
+def test_handler_get_foreign_host_denied():
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), db._Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        conn.request("GET", "/status.json", headers={"Host": "evil.example:8090"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def _post_refresh(monkeypatch, headers: dict[str, str]) -> tuple[int, str, list]:
     """POST /journal/refresh to a real _Handler on loopback; returns (status, content type, refresh starts)."""
     import http.client
@@ -4394,6 +4452,15 @@ def test_journal_refresh_post_same_origin_still_works(monkeypatch):
     ):
         code, _, started = _post_refresh(monkeypatch, {"Host": host, **hdr})
         assert (code, started) == (303, [1]), hdr
+
+
+def test_journal_refresh_post_foreign_host(monkeypatch):
+    # standing improvements, item 575: DNS rebinding over loopback -> 401, no refresh; the key cookie still works
+    code, _, started = _post_refresh(monkeypatch, {"Host": "evil.example:8090"})
+    assert (code, started) == (401, [])
+    monkeypatch.setattr(db._State, "key", "k" * 32)
+    code, _, started = _post_refresh(monkeypatch, {"Host": "evil.example:8090", "Cookie": f"td_key={'k' * 32}"})
+    assert (code, started) == (303, [1])
 
 
 def test_same_origin_behind_proxy():

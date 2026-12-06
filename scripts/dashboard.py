@@ -13150,7 +13150,7 @@ def demo_page(now: float | None = None) -> str:
 
 # The link with a key (owner 22.10: a permanent link instead of the Tailscale app): requests that came through a proxy
 # (tailscale serve / funnel add X-Forwarded-For) need the key once in the link (?k=…), which becomes a year-long cookie;
-# direct loopback requests (the server's own scripts, the Mac's SSH tunnel) pass as before.
+# direct loopback requests (the server's own scripts, the Mac's SSH tunnel) pass as before, if their Host is the loopback.
 KEY_FILE = Path.home() / ".config" / "tradedesk" / "dashboard.env"  # DASHBOARD_KEY=…, 0600, made on the first start
 KEY_COOKIE = "td_key"
 PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "tailscale-funnel-request", "tailscale-user-login")
@@ -13175,12 +13175,22 @@ def dashboard_key(path: Path | None = None, create: bool = False) -> str | None:
     return key
 
 
+# The Host names a direct loopback request may carry (any port, case-insensitive): 127.0.0.1, localhost, [::1].
+LOOPBACK_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?")
+
+
 def access(client: str, headers: list[tuple[str, str]], query: str, key: str | None) -> str:
-    """'ok', 'set' (the right key in the link: set the cookie and redirect without it) or 'deny'."""
+    """'ok', 'set' (the right key in the link: set the cookie and redirect without it) or 'deny'.
+
+    A direct loopback request (no proxy headers) passes without the key only when every Host header names the
+    loopback (LOOPBACK_HOST) or there is no Host at all (HTTP/1.0 local scripts; no browser omits it). Any other Host
+    is DNS rebinding (a foreign page whose name resolves to 127.0.0.1, standing improvements, item 575) and goes the
+    key/cookie path like a proxied request."""
     h: dict[str, str] = {}
     for k, v in headers:
         h.setdefault(k.lower(), v)
-    if client in ("127.0.0.1", "::1") and not any(x in h for x in PROXY_HEADERS):
+    hosts = [v.strip().lower() for k, v in headers if k.lower() == "host"]
+    if client in ("127.0.0.1", "::1") and not any(x in h for x in PROXY_HEADERS) and all(LOOPBACK_HOST.fullmatch(v) for v in hosts):
         return "ok"
     if not key:
         return "deny"
@@ -13320,7 +13330,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path, _, _query = self.path.partition("?")
-        # the cookie (SameSite=Lax) or loopback only: a key in the link is not accepted for a POST
+        # the cookie (SameSite=Lax) or loopback with a loopback Host only: a key in the link is not accepted for a POST
         if access(self.client_address[0], list(self.headers.items()), "", _State.key) != "ok":
             self._send(401, DENIED_PAGE.encode(), "text/html; charset=utf-8")
             return

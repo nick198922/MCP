@@ -13,7 +13,9 @@ import json
 import math
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1331,12 +1333,105 @@ def _vfile(charts):
     return zlib.compress(json.dumps(charts).encode())
 
 
+_RUN_TREE = f.run_tree  # the real one: cold `python -I -B` per command
+# item 577: a cold run of the step-0 script costs about 1 s (interpreter, numpy, pydantic, the tree compiled with no
+# bytecode), and the vw tests run over a hundred commands. The fork server imports the step-0 script of the tree once, as
+# VBOOT does (`-I -B`, the tree first in sys.path, the same environment), and runs each command in a fork of that
+# clean state: its own process with VBOOT's sys.argv, the cwd and environment of the call, stdin /dev/null, stdout and
+# stderr to files, the exit code as Python's (SystemExit, a traceback = 1, a signal = -N). Equivalence with the cold
+# run: test_vrows_check_reruns_the_registered_commands compares the outputs of both.
+_FORK_SERVER = r"""
+import json, os, sys, traceback, warnings
+t = sys.argv[1]; sys.path[:0] = [t + '/src', t + '/scripts']; import verify_pm_cpi_step0 as v
+for req in sys.stdin:
+    q = json.loads(req)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)  # fork with the threads of numpy's BLAS
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.chdir(q['cwd']); os.environ.clear(); os.environ.update(q['env'])
+            for fd, path, flags in ((0, os.devnull, os.O_RDONLY), (1, q['stdout'], os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
+                                    (2, q['stderr'], os.O_WRONLY | os.O_CREAT | os.O_TRUNC)):
+                os.dup2(os.open(path, flags, 0o600), fd)
+            sys.argv = ['verify_pm_cpi_step0.py', *q['args']]
+            try:
+                v.main()
+                code = 0
+            except SystemExit as e:
+                code = 0 if e.code is None else e.code if isinstance(e.code, int) else (print(e.code, file=sys.stderr), 1)[1]
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            sys.stdout.flush(); sys.stderr.flush()
+            os._exit(code & 0xFF)
+    print(json.dumps(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])), flush=True)
+"""
+
+
+class _Forks:
+    """``run_tree`` by the fork server of ``tree``, started with the environment of its first call; any other call
+    (another boot, tree or environment) runs cold."""
+
+    def __init__(self, tree, log):
+        self.tree, self.log, self.p, self.env = tree, log, None, None
+
+    @staticmethod
+    def _base(env):
+        """The environment but pytest's PYTEST_CURRENT_TEST, which changes with every test and phase."""
+        return {k: x for k, x in env.items() if k != "PYTEST_CURRENT_TEST"}
+
+    def run(self, tree, args, repo, env=None, boot=f.BOOT, timeout=None):
+        cmd = [sys.executable, "-I", "-B", "-c", boot, str(tree), *args]
+        e = dict(os.environ if env is None else env)
+        if boot != f.VBOOT or tree != self.tree or (self.p is not None and self._base(e) != self._base(self.env)):
+            return _RUN_TREE(tree, args, repo, env, boot, timeout)
+        if self.p is None:
+            self.env = e
+            with self.log.open("a") as err:
+                self.p = subprocess.Popen([sys.executable, "-I", "-B", "-c", _FORK_SERVER, str(tree)], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=err, text=True, env=e, start_new_session=True)  # fmt: skip
+        with tempfile.TemporaryDirectory() as d:
+            out, err = Path(d) / "stdout", Path(d) / "stderr"
+            q = {"args": list(args), "cwd": str(repo), "env": e, "stdout": str(out), "stderr": str(err)}
+            self.p.stdin.write(json.dumps(q) + "\n")
+            self.p.stdin.flush()
+            if not select.select([self.p.stdout], [], [], timeout)[0]:
+                self.close()  # the server and the command still running in its session
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            line = self.p.stdout.readline()
+            assert line, f"the fork server ended: {self.log.read_text()[-2000:]}"
+            return subprocess.CompletedProcess(cmd, json.loads(line), out.read_text(), err.read_text())
+
+    def close(self):
+        if self.p is None:
+            return
+        if self.p.poll() is None:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        self.p.wait()
+        self.p.stdin.close()
+        self.p.stdout.close()
+        self.p = None
+
+
+@pytest.fixture(scope="module")
+def vtree(world, tmp_path_factory):
+    """The tree of M0 (read only by the vw tests) and the fork server of its step-0 script."""
+    tmp = tmp_path_factory.mktemp("vtree")
+    tree = f.extract(world.repo, world.m0, f.CODE_PATHS, tmp)
+    forks = _Forks(tree, tmp / "fork_server.log")
+    yield SimpleNamespace(tree=tree, forks=forks)
+    forks.close()
+
+
 @pytest.fixture
-def vw(world, tmp_path, monkeypatch):
+def vw(world, vtree, tmp_path, monkeypatch):
     """item 492: the commands of п. 10 (row export, vcheck, sigma) by the step-0 script of the tree of M0 on synthetic
     copies of the fixture's files: S (registered by its sha256 here) and rows 03.12, 09.12, 11.12 on which V1 (with
     the step of 2026-11) and V2 pass. ``w.fred``: the FRED CSV put into the cache of each run (None: none, so FRED is
-    asked through an unreachable proxy). ``w.check(used, db=...)``: :func:`f.vrows_check`. No network."""
+    asked through an unreachable proxy). ``w.check(used, db=...)``: :func:`f.vrows_check`. The commands run by the fork
+    server of the tree (``w.cold = True``: cold, as the proof runs them; item 577). No network."""
     from tradedesk.analytics.pm_cpi import archive_errors, fred_levels, sigma_archive, yoy_published
 
     sample = json.loads(FIXTURE.read_text())
@@ -1366,7 +1461,15 @@ def vw(world, tmp_path, monkeypatch):
         return str(d)
 
     monkeypatch.setattr(f, "tempfile", SimpleNamespace(mkdtemp=mkdtemp))
-    w.tree = tree = f.extract(world.repo, world.m0, f.CODE_PATHS, tmp_path)
+    w.tree = tree = vtree.tree
+    w.cold, w.ends = False, []
+
+    def run(*a, **kw):
+        res = (_RUN_TREE if w.cold else vtree.forks.run)(*a, **kw)
+        w.ends.append((a[1], res.returncode))  # (the arguments, the exit code) of each command
+        return res
+
+    monkeypatch.setattr(f, "run_tree", run)
     # review C 492, N2: the CSVs of sigma_A lines in a ref of main: the 11.12 one has the level of 2026-11, the 12.12
     # one (a FRED late with it) has not; the vw tests use the first unless a line names another
     w.csvs = {"20261211": CSV_NOV.encode(), "20261212": FRED_TAIL.encode()}
@@ -1399,11 +1502,29 @@ def vw(world, tmp_path, monkeypatch):
 NOT_RE = "not recomputed (V / sigma_A lines: "
 
 
+def _masked(run, text):
+    """``text`` with the run's own directory and the time of each stage line masked."""
+    return re.sub(r"^# stage (\w+) at \S+$", r"# stage \1", text.replace(str(run), "<run>"), flags=re.M)
+
+
 def test_vrows_check_reruns_the_registered_commands(vw, capsys):
     sd, check = vw.sd, vw.check
     used = {"V1": "pass", "V2": "pass", "sigma_A": sd}
+    vw.cold = True  # each command a cold `python -I -B`, as the proof runs it
     assert check(used) == []
-    assert f"V1 pass → pass · V2 pass → pass · sigma_A {sd} → {sd}" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"V1 pass → pass · V2 pass → pass · sigma_A {sd} → {sd}" in out
+    # item 577: the fork server the other vw tests use gives the same commands, exit codes, output files and verdict
+    cold, ends = vw.runs[-1], vw.ends[:]
+    vw.cold = False
+    vw.ends.clear()
+    assert check(used) == []
+    fork = vw.runs[-1]
+    assert _masked(fork, capsys.readouterr().out) == _masked(cold, out)
+    assert [(_masked(fork, " ".join(a)), rc) for a, rc in vw.ends] == [(_masked(cold, " ".join(a)), rc) for a, rc in ends]
+    assert len(ends) == 8 and {rc for _, rc in ends} == {0}, ends
+    outs = lambda run: {p.name: _masked(run, p.read_text()) for p in sorted(run.glob("out_*.txt"))}  # noqa: E731
+    assert outs(fork) == outs(cold) and len(outs(cold)) == 8
     assert check({"sigma_A": sd + 0.001}) == ["mismatch (V / sigma_A lines: sigma_A)"]
     # review C 492, finding 8: sigma_for takes the line as it is, so a line of more than 4 decimals is no 4-place
     # number the command prints, even when it rounds to it

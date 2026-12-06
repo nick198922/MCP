@@ -45,7 +45,9 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 REVIEW_DIR = Path(os.environ.get("TRADEDESK_REVIEW_DIR") or Path.home() / "tradedesk-review")
 # The units run with systemd's short PATH (no ~/.local/bin): uv by its full path (the fixer failed with
 # FileNotFoundError 'uv' on PR #1870, 06.12).
-UV = os.environ.get("TRADEDESK_UV_BIN", str(Path.home() / ".local" / "bin" / "uv"))
+UV = os.environ.get("TRADEDESK_UV_BIN") or next(
+    (str(p) for p in (Path.home() / ".local" / "bin" / "uv",) if p.exists()), shutil.which("uv") or "uv"
+)
 FIX_DIR = Path(os.environ.get("TRADEDESK_REVIEW_FIX_DIR") or Path.home() / "tradedesk-review-fix")
 INSTRUCTIONS = REPO_DIR / ".claude" / "trader-review.md"
 CLAUDE = os.environ.get("TRADEDESK_CLAUDE_BIN", str(REPO_DIR / "scripts" / "claude_run.sh"))  # login or backup token

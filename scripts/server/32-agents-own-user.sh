@@ -101,16 +101,23 @@ set -euo pipefail
 umask 002
 export HOME=/home/tdagent USER=tdagent LOGNAME=tdagent SHELL=/bin/bash
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
-# The CLI writes its session files 0600; make them group-readable so tradedesk's access list applies (the doctor and
-# the dashboard read the running session). Stops shortly after the CLI exits.
+# The CLI makes ~/.claude/projects 0700 and its session files 0600, which zeroes the access-list mask; open them to the
+# group bits again so tradedesk's access list applies (the doctor and the dashboard read the running session). The
+# group tdagent has nobody else in it. Stops shortly after the CLI exits.
 P="$HOME/.claude/projects"
+open_sessions() {
+  find "$P" -type d ! -perm -g=rx -exec chmod g+rx {} + 2>/dev/null || true
+  find "$P" -type f ! -perm -g=r -exec chmod g+r {} + 2>/dev/null || true
+}
 me=$$
 (
+  sleep 3
+  open_sessions
   while kill -0 "$me" 2>/dev/null; do
     sleep 20
-    find "$P" -type f ! -perm -g=r -exec chmod g+r {} + 2>/dev/null || true
+    open_sessions
   done
-  find "$P" -type f ! -perm -g=r -exec chmod g+r {} + 2>/dev/null || true
+  open_sessions
 ) </dev/null >/dev/null 2>&1 &
 exec "$HOME/.local/bin/claude" "$@"
 EOF

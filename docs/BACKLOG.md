@@ -296,5 +296,6 @@
 
 ## Неблокуючі зауваження критика
 Координатор додає сюди кожне неблокуюче зауваження критика, що описує справжній дефект і не виправлене в тому ж кроці (з 06.12; ретроспектива критика 05.12: 7 таких зауважень виявились багами). Беруться як звичайні пункти кроку e.
+- [ ] `scripts/verify_liquidation_flush.py:116`: два процеси `fetch` пишуть через те саме ім'я `.tmp` (гонка); додати PID у ім'я тимчасового файлу (рев'ю `docs/reviews/2026-12-06-oi-depth-fragility.md`, пункт 6).
 
 - [ ] **Розробник (поруч із 6.53):** `Http._once` (`src/tradedesk/core/http.py`) ловить лише `httpx.TimeoutException` / `httpx.HTTPError`; решта винятків httpx (`InvalidURL`, `StreamError`, `CookieConflict`…) проходять повз `ProviderError` у всіх провайдерів і порушують інваріант 1. Мапити `httpx.InvalidURL` → `config`, `httpx.StreamError` → `network`; тест на кожен. Джерело: [`docs/reviews/2026-12-06-bybit-book-history.md`](reviews/2026-12-06-bybit-book-history.md), п. 11.

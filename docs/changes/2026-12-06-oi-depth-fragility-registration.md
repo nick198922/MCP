@@ -1,0 +1,3 @@
+- Картка `oi-depth-fragility`: крок 0 (`count`) і реєстрація гіпотез до прогону; статус `testing`.
+- Додано `analytics/oi_depth_fragility.py`, `scripts/verify_oi_depth_fragility.py` (етапи `count`, `fetch`) і тести.
+- Звіт кроку 0: `docs/verification/2026-12-06-oi-depth-fragility-count.md`.

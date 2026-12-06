@@ -38,14 +38,11 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - Also `trades(...)`, `leaderboard()` and `positions(user)`.
   - Closed `touch` markets can vanish from listings (`docs/knowledge/data-sources.md`).
 - On-chain:
-  - Ethereum and EVM chains: `rt.etherscan.*` (balances, `transactions`, `erc20_view`; needs a key).
-  - Bitcoin: `rt.mempool.*`.
-  - DeFi: `rt.defillama` has `chain_tvl`, `fees_overview`, `dex_overview`, `stablecoin_chart_all` and `yield_chart`.
-  - Supply and market data: `rt.coingecko.coins_markets`.
+  - Ethereum and EVM chains: `rt.etherscan.*` (balances, `transactions`, `erc20_view`; needs a key); Bitcoin: `rt.mempool.*`.
+  - DeFi: `rt.defillama` (`chain_tvl`, `fees_overview`, `dex_overview`, `stablecoin_chart_all`, `yield_chart`); supply and market data: `rt.coingecko.coins_markets`.
   - Polymarket on The Graph: see `docs/knowledge/data-sources.md`, H1 section.
 - Liquidations: live table `liquidations` (collector, since about 2026-10-17). Columns are `ts` in seconds, `venue`, `symbol`, `side` (taker side: buy means a short was liquidated), `qty`, `price` and `notional_usd`.
-  - Bybit and OKX rows from 17-28 Oct are wrong (`docs/knowledge/data-sources.md`).
-  - Cleaning an old window of `liquidations` is not in `_retention_sweep` (`src/tradedesk/collector/scheduler.py`).
+  - Bybit and OKX rows from 17-28 Oct are wrong (`docs/knowledge/data-sources.md`); old windows are not cleaned by `_retention_sweep` (`src/tradedesk/collector/scheduler.py`).
 - Live SQLite `/var/lib/tradedesk-mcp/tradedesk.sqlite`. It is the production DB, so open it with `connect_ro(path)` or `open_ro(path)` from `scripts/common_helpers.py` (`mode=ro`); never write to it.
   - Schema: `src/tradedesk/store/schema.py`. Timestamps are seconds except `ohlcv_hist.ts`, which is ms.
   - `funding_hist`: PK (ts, venue, base), only BTC and ETH on 5 venues, since mid-Oct 2026, kept 365 days. It has `rate_per_interval`, `interval_hours` and `annualized`.
@@ -55,6 +52,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `trader_snapshot`: HL/Polymarket top-trader snapshots.
   - `demo_trade`: demo-account journal. Its `closed_ts` is the sync time, not the stop time.
   - `ohlcv_hist` exists in the schema but had 0 rows on 2026-12-06, so fetch candles from the providers above.
+- Library items made by the channel watcher: provenance is the git author `tradedesk channel watch` (`git log --author=channel.watch --diff-filter=A -- docs/library/`), not the «Джерело» field (some DataHawks items lack the «автоматичне стеження» marker); `docs/calls/calls.csv` starts with `#` comment lines, skip them before `csv.DictReader` (`docs/verification/2026-12-06-channel-watch-yield.md`).
 
 ## 2. Pagination, caching, pacing (reuse, do not rewrite)
 

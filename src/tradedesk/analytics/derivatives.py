@@ -105,6 +105,23 @@ def funding_cadences(ts_ms: list[int], min_run: int = CADENCE_MIN_RUN) -> list[f
     return out
 
 
+def payment_intervals(rows: list[dict[str, Any]], cadences: list[float], latest_interval: float) -> list[float]:
+    """Interval (hours) each payment of a sorted mixed-interval series ran at, for normalising rates to per hour.
+
+    The first payment gets the series' first cadence; a later one the gap before it (snapped to the quarter hour) when
+    that gap is one of ``cadences``; the last payment gets ``latest_interval`` (its own interval, as in
+    `summarise_funding_history`); any other gap (a missing payment, the one-off gap at a switch, a duplicate stamp)
+    keeps the previous payment's interval. ``cadences`` must be non-empty with positive values (as `funding_cadences`
+    returns for a mixed series) and ``latest_interval`` positive, so every value is positive."""
+    known = set(cadences)
+    out = [cadences[0]]
+    for a, b in zip(rows, rows[1:], strict=False):
+        gap = round((b["ts_ms"] - a["ts_ms"]) / 900_000) / 4
+        out.append(gap if gap in known else out[-1])
+    out[-1] = latest_interval if len(out) > 1 else out[-1]
+    return out
+
+
 def summarise_funding_history(
     entries: list[dict[str, Any]],
     *,
@@ -123,6 +140,9 @@ def summarise_funding_history(
     the latest rate annualised at the latest payment's own interval; polarity flips.
     The rate stats are over rates per interval as paid, so across an interval switch they
     mix rates over different periods (the caller warns); carry and the latest APR do not.
+    ``z_score_latest_per_hour`` / ``percentile_latest_per_hour`` are over rates divided by the interval each payment
+    ran at (`payment_intervals`) when the series is mixed, so they are comparable across a switch; on a single
+    interval (or a given `interval_hours`) they equal ``z_score_latest`` / ``percentile_latest``.
     """
     rows = sorted(
         [{"ts_ms": int(e["ts_ms"]), "rate": float(e["rate"])} for e in entries if e.get("rate") is not None],
@@ -168,6 +188,16 @@ def summarise_funding_history(
     if sd is not None and sd > 0:
         z = (latest["rate"] - stats_all["mean"]) / sd  # type: ignore[operator]
 
+    # Per-hour z-score and percentile: on a single interval rate / interval is a constant scale, so they equal the
+    # per-interval ones (copied, not recomputed). On a mixed series each payment is divided by the interval it ran at.
+    z_hour, pct_hour = z, _percentile_rank(rates, latest["rate"])
+    if mixed:
+        per_hour = [x / h for x, h in zip(rates, payment_intervals(rows, cadences, interval_hours), strict=True)]
+        st_hour = _stats(per_hour)
+        sd_hour = st_hour["stdev"]
+        z_hour = (per_hour[-1] - st_hour["mean"]) / sd_hour if sd_hour is not None and sd_hour > 0 else None  # type: ignore[operator]
+        pct_hour = _percentile_rank(per_hour, per_hour[-1])
+
     return {
         "count": len(rows),
         "first_ts_ms": rows[0]["ts_ms"],
@@ -183,6 +213,8 @@ def summarise_funding_history(
         "carry_annualized": carry_annualized,
         "z_score_latest": z,
         "percentile_latest": _percentile_rank(rates, latest["rate"]),
+        "z_score_latest_per_hour": z_hour,
+        "percentile_latest_per_hour": pct_hour,
         "polarity_flips": flips,
         "interval_hours": interval_hours,
         "intervals_hours": cadences,

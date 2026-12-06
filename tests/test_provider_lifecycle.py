@@ -51,6 +51,19 @@ def _kline_zip() -> bytes:
     return buf.getvalue()
 
 
+def _book_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        line = {
+            "topic": "orderbook.200.BTCUSDT",
+            "type": "snapshot",
+            "ts": 1791590400100,
+            "data": {"s": "BTCUSDT", "b": [], "a": [], "u": 1},
+        }
+        zf.writestr("2026-10-10_BTCUSDT_ob200.data", json.dumps(line) + "\n")
+    return buf.getvalue()
+
+
 S3_LISTING = (
     b'<?xml version="1.0" encoding="UTF-8"?>'
     b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>'
@@ -69,6 +82,7 @@ BODIES: dict[str, Any] = {
     "coinbase": [],
     "binance_vision": _kline_zip(),
     "binance_vision:s3": S3_LISTING,
+    "bybit_history": _book_zip(),
     "alternative_me": {"data": []},
     "forexfactory": [],
     "clevelandfed": [{"chart": {"subcaption": "2013-7"}, "categories": [{"category": []}], "dataset": []}],
@@ -106,6 +120,7 @@ CALLS: dict[str, list[Call]] = {
         lambda rt: rt.binance_vision.list_dir("data/futures/um/monthly/klines/"),
         lambda rt: rt.binance_vision.um_klines_daily("BTCUSDT", "1h", "2026-10-10"),
     ],
+    "bybit_history": [lambda rt: rt.bybit_history.orderbook_day("linear", "BTCUSDT", "2026-10-10", every_ms=3_600_000, levels=5)],
     "alternative_me": [lambda rt: rt.alternative_me.fear_greed(1)],
     "forexfactory": [lambda rt: rt.forexfactory.this_week()],
     "clevelandfed": [lambda rt: rt.clevelandfed.nowcast("year")],

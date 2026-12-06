@@ -608,6 +608,8 @@ def make_transports(state: State) -> dict:
         "defillama:stablecoins": httpx.MockTransport(not_mocked),
         # the pm_cpi_snapshot job (tests/test_pm_cpi_snapshot.py serves the real files)
         "clevelandfed": httpx.MockTransport(not_mocked),
+        # order book history files for research scripts (tests/test_bybit_history.py builds its own transports)
+        "bybit_history": httpx.MockTransport(not_mocked),
         "forexfactory": httpx.MockTransport(forexfactory),
         "deribit": httpx.MockTransport(deribit),
         "hyperliquid": httpx.MockTransport(hyperliquid),

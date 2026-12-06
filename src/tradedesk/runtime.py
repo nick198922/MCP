@@ -18,6 +18,7 @@ from .providers import binance_futures as binance_mod
 from .providers import binance_spot as binance_spot_mod
 from .providers import binance_vision as vision_mod
 from .providers import bybit as bybit_mod
+from .providers import bybit_history as bybit_history_mod
 from .providers import clevelandfed as clevelandfed_mod
 from .providers import coinalyze as coinalyze_mod
 from .providers import coinbase as coinbase_mod
@@ -40,6 +41,7 @@ from .providers.binance_futures import BinanceFutures
 from .providers.binance_spot import BinanceSpot
 from .providers.binance_vision import BinanceVision
 from .providers.bybit import Bybit
+from .providers.bybit_history import BybitHistory
 from .providers.clevelandfed import ClevelandFed
 from .providers.coinalyze import Coinalyze
 from .providers.coinbase import Coinbase
@@ -112,6 +114,24 @@ class Runtime:
         self.binance_vision = BinanceVision(
             files=http("binance_vision", vision_mod.FILES_URL, rate=20, burst=40),
             listing=http("binance_vision:s3", vision_mod.LISTING_URL, rate=5, burst=10),
+        )
+        # Bybit order book history files (research scripts, not tools): 0.1-0.5 GB per symbol-day, so a slow bucket and a
+        # generous timeout of its own. httpx applies a scalar timeout to each phase (connect, each read = silence between
+        # chunks, write, pool), not to the whole body: this is 300 s per phase, and a download has no overall cap.
+        self.bybit_history = BybitHistory(
+            Http(
+                "bybit_history",
+                bybit_history_mod.BASE_URL,
+                rate=bybit_history_mod.RATE_PER_SECOND,
+                burst=bybit_history_mod.BURST,
+                timeout=max(s.http_timeout, bybit_history_mod.TIMEOUT_S),
+                retries=s.http_retries,
+                backoff_base=s.http_retry_backoff,
+                cache=self.cache,
+                cache_scale=s.cache_scale,
+                health=self.health,
+                transport=tr.get("bybit_history"),
+            )
         )
         self.alternative_me = AlternativeMe(http("alternative_me", altme_mod.BASE_URL, rate=2, burst=4))
         self.forexfactory = ForexFactory(http("forexfactory", ff_mod.BASE_URL, rate=0.5, burst=2))
@@ -267,6 +287,7 @@ class Runtime:
         await self.binance_spot.http.aclose()
         await self.coinbase.http.aclose()
         await self.binance_vision.aclose()
+        await self.bybit_history.aclose()
         await self.alternative_me.http.aclose()
         await self.forexfactory.http.aclose()
         await self.clevelandfed.http.aclose()

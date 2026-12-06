@@ -1480,9 +1480,9 @@ def test_journal_review_many_rows_is_fast_and_counts_every_week():
     weeks = db.jr_weeks(real)
     n_big = sum(1 for w in weeks if not w["small_sample"])
     assert len(weeks) > db.JR_WEEKS and 0 < n_big < len(weeks) and sum(w["closed_trades"] for w in weeks) == 5003
-    t = time.perf_counter()
+    t = time.process_time()  # CPU time: wall time went over 1 s (0.2 s alone) when xdist loaded every core
     block = db.block_journal_review(rows, float(T0 + 820 * 86400))
-    assert time.perf_counter() - t < 1.0
+    assert time.process_time() - t < 1.0
     assert f"Тижнів із 30 і більше угодами: {n_big} з {len(weeks)}" in block  # the big weeks are past the 12 shown
     assert f"Показано {db.JR_WEEKS} останніх тижнів з {len(weeks)}." in block and "з 5003 закритих" in block
     assert block.count("<tr>") == db.JR_WEEKS + 1

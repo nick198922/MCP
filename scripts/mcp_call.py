@@ -9,6 +9,7 @@ must use our MCP, not only know about it).
 It talks to the running MCP service (TRADEDESK_MCP_URL, default http://127.0.0.1:8000/mcp: the server's live database,
 so iv_rank, skew_percentile and other tools that read the collector's history work); when the service does not answer,
 or with --local, the server is built in this process (``build_server()``, the clone's own store) and a note says so.
+With --no-local (the panel's «Ліквідність» tab) there is no such fallback: a service that does not answer is exit 6.
 Tools that write to the store (WRITE_TOOLS: journal, plans, rules, events, paper books) are refused: the agents only
 read (owner 14.11, Q-20261114-1 «Г1»). For a research result the numbers still come from a script under
 ``scripts/verify_*.py`` (reproducible); this is for live checks: what the market looks like now, whether a condition
@@ -19,7 +20,8 @@ any failure is reported as it is and nothing is called a second time. Exit codes
 2 bad usage, arguments not a JSON object, no such tool, or an argument name the tool does not have (checked against
 its inputSchema before calling: the server would drop it and run with defaults); 3 a write tool, refused; 4 the tool answered with an
 error (e.g. it rejected the arguments), its text is printed; 5 the call failed after connecting (transport or
-protocol error, unreadable response) or the in-process server did not start.
+protocol error, unreadable response) or the in-process server did not start; 6 with --no-local, the service did not
+answer (nothing was called, no server was built here).
 """
 
 from __future__ import annotations
@@ -110,13 +112,17 @@ async def _over(target: Any, tool: str | None, args: dict[str, Any], list_only: 
     return result
 
 
-async def run(tool: str | None, args: dict[str, Any], list_only: bool, local: bool = False, url: str = URL) -> tuple[int, str]:
+async def run(
+    tool: str | None, args: dict[str, Any], list_only: bool, local: bool = False, url: str = URL, no_local: bool = False
+) -> tuple[int, str]:
     if tool in WRITE_TOOLS:
         return 3, f"'{tool}' writes to the store: refused (agents read only, Q-20261114-1)"
     if not local:
         try:
             return await _over(url, tool, args, list_only)
         except _NoAnswer as e:
+            if no_local:
+                return 6, f"the MCP service at {url} did not answer ({e}); not called (--no-local: no in-process server)"
             print(f"[the MCP service at {url} did not answer ({e}); using an in-process server with this clone's store]", file=sys.stderr)
     server, rt = build_server()
     try:
@@ -133,7 +139,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("args", nargs="?", default="{}", help="arguments as a JSON object (default {})")
     ap.add_argument("--list", action="store_true", help="list the tools")
     ap.add_argument("--max-chars", type=int, default=20_000, help="cut the printed JSON (default 20000)")
-    ap.add_argument("--local", action="store_true", help="build the server in this process instead of calling the service")
+    where = ap.add_mutually_exclusive_group()
+    where.add_argument("--local", action="store_true", help="build the server in this process instead of calling the service")
+    where.add_argument("--no-local", action="store_true", help="only the service: if it does not answer, exit 6 (no in-process server)")
     a = ap.parse_args(argv)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # keep stdout/stderr to the tool's answer
     if not a.list and not a.tool:
@@ -145,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"arguments must be a JSON object: {e}", file=sys.stderr)
         return 2
-    code, out = asyncio.run(run(a.tool, args, a.list, a.local))
+    code, out = asyncio.run(run(a.tool, args, a.list, a.local, no_local=a.no_local))
     print(out if len(out) <= a.max_chars else out[: a.max_chars] + f"\n… cut at {a.max_chars} of {len(out)} chars (--max-chars)")
     return code
 

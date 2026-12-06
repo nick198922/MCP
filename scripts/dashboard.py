@@ -54,6 +54,14 @@ the latest trades and the refusals by reason. The «demo vs backtest» replay ne
 The «Polymarket» tab (/polymarket) lists the CURRENT Polymarket <-> Deribit-options gaps of the latest pm_gap_snapshot
 that pass the paper test's registered entry filters (net edge >= 5 pp; a collapsed 3-5 pp table), with R:R and the size
 for a $100 risk: a hint for manual trades. It reads the store read-only and does not feed the paper test.
+
+The «Ліквідність» tab (/liquidity) is a button for the MCP tool market_liquidity_map (card orderbook-research, item 3a):
+the owner picks Binance or Bybit, perp or spot, a coin and a size; «Показати» (GET with go=1) runs scripts/mcp_call.py
+--no-local with the project's uv, which asks only the running MCP service, so the venues are reached through the
+service's core.http / Exchanges._call and the panel builds no server of its own; when the service does not answer
+(a restart, a deploy) the page says so and shows no map. Opening the tab makes no call; one call at a time, a timeout,
+and every failure is an explained state. The page shows slippage for the size, spread, the nearest walls, depth bands
+and voids.
 """
 
 from __future__ import annotations
@@ -67,6 +75,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import statistics
 import subprocess
@@ -532,6 +541,7 @@ NAV_MORE = (
     ("/positions", "positions", "Позиції"),
     ("/radar", "radar", "Радар"),
     ("/flows", "flows", "Потоки"),
+    ("/liquidity", "liquidity", "Ліквідність"),
     ("/demo", "demo", "Демо"),
     ("/polymarket", "polymarket", "Polymarket"),
 )
@@ -564,6 +574,10 @@ def _e(x: object) -> str:
 
 DEMO_ENTRY_WAIT_MS = 10 * 60_000  # execution.orders.ENTRY_WAIT_MS (no execution import here; a test pins it)
 DEMO_MIN_N = 30  # analytics.demo_vs_backtest.MIN_TRADES (owner 23.10: no conclusion before ~30 closed trades)
+# «Ліквідність»: slippage of the size vs the mid, in bps. Up to LIQ_OK_BPS a market order costs less than half the
+# taker fee (Binance USD-M 5, Bybit perp 5.5, spot 10 bps); above LIQ_HIGH_BPS it costs about two fees: split or limit.
+LIQ_OK_BPS, LIQ_HIGH_BPS = 2.0, 10.0
+LIQ_WIDE_SPREAD_BPS = 1.0  # a spread above this (bps of the mid) is worth a limit order inside it
 
 # key -> (title, what it is, how to read it, what it means for a trade)
 HELP: dict[str, tuple[str, str, str, str]] = {
@@ -1041,6 +1055,49 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "Ціна Coinbase BASE-USD до Binance BASE-USDT мінус 1, у базисних пунктах: сира і мінус медіана 30 днів.",
         "Сира містить базис USDT/USD; «до медіани» плюс — у США купують дорожче, ніж звично.",
         "Як сигнал напрямку не підтвердилась (us-demand-flows ✗).",
+    ),
+    # the «Ліквідність» tab (card orderbook-research, item 3a)
+    "liq": (
+        "Карта ліквідності",
+        "Живий стакан Binance або Bybit: скільки коштує маркет-ордер твого розміру і де стоять стіни.",
+        "Проковзування — у базисних пунктах від середини стакана; стіни й порожнечі — у % від ціни.",
+        "Перед великим маркет-ордером: чи не дешевше лімітка або кілька частин.",
+    ),
+    "liq_slip": (
+        "Проковзування під розмір",
+        "Середня ціна маркет-ордера проти середини стакана, у б.п. (1 б.п. = 0.01 %), без комісії.",
+        "Більше число — дорожчий вхід; «не заповнено» — стакан тонший за розмір.",
+        "Порівнюй з комісією тейкера (≈ 5 б.п. на перпах).",
+    ),
+    "liq_spread": (
+        "Спред стакана",
+        "Різниця між найкращим аском і бідом, у б.п. від середини стакана.",
+        "На BTC і ETH зазвичай частки б.п.; широкий — тонкий ринок.",
+        "Широкий спред — заходь лімітом.",
+    ),
+    "liq_wall": (
+        "Найближча стіна",
+        "Найближча до ціни з п'яти найбільших стін цього боку (≥ 10× сусідніх рівнів); відстань — у % від ціни.",
+        "Знизу — можлива підтримка, зверху — можливий опір; що стіни тримають ціну, не перевірено (картка book-walls).",
+        "Стоп — за стіною, ціль — перед нею (не перевірено: стіну можуть зняти).",
+    ),
+    "liq_bands": (
+        "Глибина в смугах",
+        "Скільки $ стоїть у стакані в межах 1, 2 і 5 % від ціни з кожного боку, і дисбаланс між боками.",
+        "Дисбаланс > 0 — бідів більше; «за межею стакана» — REST-книга не сягає смуги.",
+        "Опис книги, не сигнал напрямку.",
+    ),
+    "liq_walls": (
+        "Стіни в стакані",
+        "Рівні щонайменше в 10 разів більші за медіану 10 сусідніх: п'ять найбільших з боку, найближчі першими.",
+        "«До неї» — скільки $ стоїть між ціною і стіною.",
+        "Стоп — за стіною, не перед нею (не перевірено: стіну можуть зняти).",
+    ),
+    "liq_voids": (
+        "Порожнечі в стакані",
+        "Зони біля ціни, де стоїть не більше 25 % звичайної глибини: ціна проходить їх швидко.",
+        "Від–до — межі зони в % від ціни; USD — скільки стоїть усередині.",
+        "Стоп у порожнечі прослизає далі.",
     ),
     "pm": (
         "Розриви Polymarket ↔ опціони",
@@ -1819,6 +1876,49 @@ ACT: dict[str, tuple[str, str, str, str]] = {
         "фільтр працює: нічого не роби.",
         "Пропущені дають більше R",
         f"від {DEMO_MIN_N} планів з R у групі — фільтр відсікає добрі угоди: обговори з Claude.",
+    ),
+    # the «Ліквідність» tab (card orderbook-research, item 3a)
+    "liq": (
+        f"Проковзування до {LIQ_OK_BPS:g} б.п.",
+        "маркет-ордер такого розміру прийнятний.",
+        f"Понад {LIQ_HIGH_BPS:g} б.п. або «не заповнено»",
+        "розбий заявку на частини або став лімітку.",
+    ),
+    "liq_slip": (
+        f"До {LIQ_OK_BPS:g} б.п.",
+        "маркет прийнятний: дешевше за комісію тейкера.",
+        f"Понад {LIQ_HIGH_BPS:g} б.п.",
+        "розбий на частини або став лімітку.",
+    ),
+    "liq_spread": (
+        f"До {LIQ_WIDE_SPREAD_BPS:g} б.п.",
+        "спред не заважає: нічого не роби.",
+        f"Понад {LIQ_WIDE_SPREAD_BPS:g} б.п.",
+        "заходь лімітом усередині спреду.",
+    ),
+    "liq_wall": (
+        "Стіна знизу",
+        "можлива підтримка: стоп став за нею, не перед (не перевірено).",
+        "Стіна зверху",
+        "можливий опір: ціль став перед нею (не перевірено).",
+    ),
+    "liq_bands": (
+        "«За межею стакана»",
+        "REST-книга мілка (перпи BTC): дивись проковзування і стіни.",
+        "Дисбаланс далеко від 0",
+        "один бік товщий: туди ціні йти важче.",
+    ),
+    "liq_walls": (
+        "Стін немає",
+        "книга рівна: стоп і ціль — за рівнями графіка.",
+        "Стіна біля стопу",
+        "стоп став за стіною, не перед нею (не перевірено).",
+    ),
+    "liq_voids": (
+        "Порожнеч немає",
+        "нічого не роби.",
+        "Порожнеча за стопом",
+        "чекай прослизання стопу: зменш розмір.",
     ),
     # the «Polymarket» tab (standing improvements, item 17)
     "pm": (
@@ -11937,6 +12037,466 @@ def polymarket_page(now: float | None = None) -> str:
     return with_help(render_polymarket(data, err, time.time() if now is None else now, PM_DB))
 
 
+# ---------------------------------------------------------------- «Ліквідність» tab: the live liquidity map (a button)
+#
+# Card IDEA-20261206-orderbook-research, item 3a (а). The panel has no venue network code of its own: «Показати» runs
+# scripts/mcp_call.py market_liquidity_map with the project's uv (as «Оновити угоди» runs journal_refresh.py), and with
+# --no-local mcp_call asks only the running MCP service: every exchange request goes through the service's core.http /
+# Exchanges._call with their shared rate limits (CLAUDE.md invariant 2), and when the service does not answer mcp_call
+# exits 6 instead of building a server (and a store) in the panel's process. Opening the tab (no go=1) calls nothing;
+# one call at a time (a second click while one runs gets «зайнято»), the same market and size within LIQ_CACHE_S of
+# the call's end come from memory, failures too (no hammering), and a call is killed after LIQ_TIMEOUT_S. Read-only,
+# so a GET; every failure is an explained state, never an error.
+
+LIQ_VENUES = {"binance": "Binance", "bybit": "Bybit"}
+LIQ_KINDS = {"perp": "перп USDT", "spot": "спот USDT"}
+# (venue, kind) -> the tool's exchange id; the symbol is COIN/USDT:USDT or COIN/USDT (sizes in coins)
+LIQ_EXCHANGE = {("binance", "perp"): "binanceusdm", ("binance", "spot"): "binance", ("bybit", "perp"): "bybit", ("bybit", "spot"): "bybit"}
+LIQ_ASSET = re.compile(r"[A-Z0-9]{2,15}")
+LIQ_DEFAULT_USD = 100_000.0
+LIQ_MAX_USD = 100_000_000.0
+LIQ_TIMEOUT_S = 60
+LIQ_CACHE_S = 15
+LIQ_MAX_CHARS = 400_000  # mcp_call's --max-chars: a cut answer would not parse (a live BTC map is about 5 000)
+LIQ_BUSY = "busy"
+LIQ_NO_SERVICE = 6  # mcp_call --no-local: the MCP service did not answer, nothing was called
+LIQ_EXIT_UA = {  # scripts/mcp_call.py exit codes
+    2: "виклик не прийнято",
+    3: "інструмент заборонено",
+    4: "інструмент відповів помилкою",
+    5: "виклик інструмента зірвався",
+    LIQ_NO_SERVICE: "служба MCP не відповіла (перезапуск або збій), а панель сама до бірж не ходить",
+}
+LIQ_MAX_TS_MS = 253_402_300_800_000  # 10000-01-01 UTC: a book_ts_ms outside (0, this) is not a time, as_of is used
+LIQ_CAVEATS = (
+    "Один знімок видимого стакана: стіни можуть зняти до підходу ціни (спуфінг), айсберги й приховані заявки не видно.",
+    "Проковзування — середня ціна виконання проти середини стакана, без комісії тейкера; USD — валюта котирування (USDT як USD).",
+    "REST-стакан неглибокий: у перпів BTC він сягає ≈ 0.3–0.4 % від ціни на Binance і ≈ 0.5–0.7 % на Bybit, тож смуги "
+    "±1–5 % там порожні; глибша карта — лише з WebSocket-книги.",
+    "Дані — з MCP-інструмента market_liquidity_map на момент натискання; сторінка сама не оновлюється й нічого не торгує. "
+    "Не інвестиційна порада.",
+)
+_liq_lock = threading.Lock()
+_liq_cache: dict[tuple[str, str, float], tuple[float, dict | None, str | None]] = {}
+
+
+def parse_liq_query(query: str) -> dict:
+    """The form's fields with defaults; `notes` says what was rejected and replaced (plain text, escaped on render)."""
+    q = urllib.parse.parse_qs(query)
+
+    def one(k: str) -> str:
+        return (q.get(k) or [""])[0].strip()
+
+    notes = []
+    venue, kind, raw = one("venue").lower(), one("kind").lower(), one("asset")
+    raw = raw.upper() if raw.isascii() else raw  # non-ASCII .upper() changes letters (ß → SS): refused below, not swapped
+    asset = raw if LIQ_ASSET.fullmatch(raw) else "BTC"
+    if raw and asset != raw:
+        notes.append(f"Монету «{_clean(raw, 20)}» не прийнято (латиниця й цифри, 2–15 знаків): показано BTC.")
+    usd_raw = one("usd")
+    try:
+        usd = float(usd_raw) if usd_raw else LIQ_DEFAULT_USD
+    except ValueError:
+        usd = math.nan
+    if not (math.isfinite(usd) and 1 <= usd <= LIQ_MAX_USD):  # the form's own min='1'
+        notes.append(f"Розмір «{_clean(usd_raw, 20)}» поза межами [$1; {_usd(LIQ_MAX_USD)}]: взято {_usd(LIQ_DEFAULT_USD)}.")
+        usd = LIQ_DEFAULT_USD
+    return {
+        "venue": venue if venue in LIQ_VENUES else "binance",
+        "kind": kind if kind in LIQ_KINDS else "perp",
+        "asset": asset,
+        "usd": usd,
+        "go": one("go") == "1",
+        "notes": notes,
+    }
+
+
+def liq_target(p: dict) -> tuple[str, str]:
+    """The tool's (exchange, ccxt unified symbol) for the form's fields."""
+    return LIQ_EXCHANGE[(p["venue"], p["kind"])], f"{p['asset']}/USDT" + (":USDT" if p["kind"] == "perp" else "")
+
+
+def _liq_run(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+    """Run the call in a session of its own; on a timeout kill the whole group (uv and its python) and re-raise."""
+    proc = subprocess.Popen(  # noqa: S603 - a fixed argv, no shell
+        cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise
+    return proc.returncode, out, err
+
+
+def liq_answer(code: int, out: str, err: str) -> tuple[dict | None, str | None]:
+    """(envelope, None) from mcp_call's output, or (None, why in Ukrainian)."""
+    if code == LIQ_NO_SERVICE:  # one clear line: mcp_call's own text only names the URL and the connect error
+        return None, LIQ_EXIT_UA[code]
+    if code != 0:
+        lines = [ln for ln in (out or "").splitlines() if ln.strip()] or [ln for ln in (err or "").splitlines() if ln.strip()]
+        return None, LIQ_EXIT_UA.get(code, f"код виходу {code}") + (f": {_clean(lines[-1], 200)}" if lines else "")
+    try:
+        env = json.loads(out)
+    except (ValueError, RecursionError):
+        return None, "відповідь інструмента не читається (не JSON)"
+    if not isinstance(env, dict) or "ok" not in env:
+        return None, "відповідь інструмента має несподіваний формат"
+    return env, None
+
+
+def fetch_liquidity(
+    exchange: str, symbol: str, usd: float, runner=None, now: float | None = None, clock=time.monotonic
+) -> tuple[dict | None, str | None]:
+    """The tool's envelope or (None, why); (None, LIQ_BUSY) while another call runs. Never raises. `runner(cmd,
+    timeout) -> (exit code, stdout, stderr)` (tests) replaces the subprocess. The cache entry is stamped with the call's
+    end (`now` plus the call's duration by `clock`), so a slow call (up to LIQ_TIMEOUT_S) is still cached LIQ_CACHE_S."""
+    now = time.time() if now is None else now
+    key = (exchange, symbol, usd)
+    hit = _liq_cache.get(key)
+    if hit and 0 <= now - hit[0] < LIQ_CACHE_S:
+        return hit[1], hit[2]
+    if not _liq_lock.acquire(blocking=False):
+        return None, LIQ_BUSY
+    try:
+        args = json.dumps({"exchange": exchange, "symbol": symbol, "notional_usd": usd})
+        cmd = [str(UV), "run", "-q", "python", str(REPO / "scripts" / "mcp_call.py"), "market_liquidity_map", args]
+        cmd += ["--max-chars", str(LIQ_MAX_CHARS), "--no-local"]  # never a server in the panel's process (exit 6)
+        t0 = clock()
+        try:
+            res = liq_answer(*(runner or _liq_run)(cmd, LIQ_TIMEOUT_S))
+        except subprocess.TimeoutExpired:
+            res = (None, f"інструмент не відповів за {LIQ_TIMEOUT_S} с")
+        except Exception as e:  # noqa: BLE001 - the page always renders
+            res = (None, f"інструмент не вдалося запустити ({type(e).__name__})")
+        done = now + max(0.0, clock() - t0)
+        for k in [k for k, v in _liq_cache.items() if done - v[0] >= LIQ_CACHE_S]:
+            del _liq_cache[k]
+        _liq_cache[key] = (done, *res)
+        return res
+    finally:
+        _liq_lock.release()
+
+
+def _liq_px(x: object) -> str:
+    """A price with about 6 significant digits: 45 842.8, 3 012.45, 0.12345."""
+    v = _num(x)
+    return "—" if v is None else _nf(v, max(0, min(8, 6 - len(str(int(abs(v)))))))
+
+
+def _liq_pct(x: object) -> str:
+    v = _num(x)
+    return "—" if v is None else f"{v * 100:.2f} %"
+
+
+def _liq_bp(x: object) -> str:
+    v = _num(x)
+    return "—" if v is None else f"{v:.2f} б.п.".replace("-", "−")
+
+
+def _liq_usd(x: object) -> str:
+    v = _num(x)
+    return "—" if v is None else flow_usd(v, signed=False) if abs(v) >= 1e3 else f"{v:.0f} $"
+
+
+def _liq_where(p: dict) -> str:
+    return f"{LIQ_VENUES[p['venue']]} {LIQ_KINDS[p['kind']]} {p['asset']}"
+
+
+def _liq_band(x: object) -> str:
+    """A band's half-width: ±1 %, ±2 %, ±5 %."""
+    v = _num(x)
+    return "±—" if v is None else f"±{v * 100:g} %"
+
+
+def _liq_data(env: dict | None) -> dict | None:
+    return env["data"] if isinstance(env, dict) and env.get("ok") and isinstance(env.get("data"), dict) else None
+
+
+def liq_lead(p: dict, env: dict | None, err: str | None) -> str:
+    """The page's first lines (docs/design/PANEL.md rule 1): «what now» and «what to do» by the size's slippage."""
+    where = _liq_where(p)
+    if not p["go"]:
+        what = "Обери біржу, ринок, монету й розмір і натисни «Показати»: сторінка запитає живий стакан (до хвилини)."
+        return opt_lead_html("calm", "чекає", what, "перед великим маркет-ордером глянь тут проковзування.", None)
+    if err == LIQ_BUSY:
+        return opt_lead_html(
+            "calm", "зайнято", "Інша карта ліквідності зараз завантажується.", "зачекай кілька секунд і натисни «Показати» ще раз.", None
+        )
+    if env is None:
+        do = "натисни «Показати» ще раз за хвилину; не минає — напиши Claude."
+        return opt_lead_html("risk", "немає даних", f"Карту {where} не отримано: {err or 'причину не названо'}.", do, None)
+    d = _liq_data(env)
+    if d is None:
+        miss = [m for m in _list(env.get("missing")) if isinstance(m, dict)]
+        first = miss[0] if miss else {}
+        why = _clean(first.get("detail") or first.get("reason") or "причину не названо", 200)
+        if first.get("reason") == "config":
+            do = "перевір монету й ринок: такої пари там немає або її не підтримано."
+        else:
+            do = "біржа не відповіла: спробуй за хвилину або іншу біржу."
+        return opt_lead_html("risk", "немає даних", f"Інструмент не дав карти {where}: {why}.", do, None)
+    imp = d.get("impact") if isinstance(d.get("impact"), dict) else {}
+    buy, sell = (imp.get(k) if isinstance(imp.get(k), dict) else {} for k in ("buy", "sell"))
+    sb, ss = _num(buy.get("slippage_bps_vs_mid")), _num(sell.get("slippage_bps_vs_mid"))
+    size = _usd(p["usd"])
+    what = (
+        f"{where}: маркет-купівля на {size} — проковзування {_liq_bp(sb)} від середини, продаж — {_liq_bp(ss)} "
+        f"(спред {_liq_bp(d.get('spread_bps'))})."
+    )
+    short = [s for s, x in (("купівлі", buy), ("продажу", sell)) if (_num(x.get("unfilled_usd")) or 0) > 0]
+    worst = max((x for x in (sb, ss) if x is not None), default=None)
+    if short:
+        chip, label, do = "risk", "стакан тонкий", "розбий заявку на частини або став лімітку."
+        what += f" Завантажений стакан не вміщує {size} для {' і '.join(short)}: справжня ціна гірша."
+    elif worst is None:
+        chip, label, do = "ev", "невідомо", "проковзування не пораховано: дивись глибину і стіни нижче."
+    elif worst > LIQ_HIGH_BPS:
+        chip, label, do = "risk", "дорого", "розбий заявку на частини або став лімітку."
+    elif worst > LIQ_OK_BPS:
+        chip, label, do = "ev", "помірно", "лімітка дешевша; маркет — лише якщо поспішаєш."
+    else:
+        chip, label, do = "opp", "дешево", "маркет-ордер такого розміру прийнятний: проковзування менше за комісію тейкера."
+    return opt_lead_html(chip, label, what, do, None)
+
+
+def liq_form(p: dict) -> str:
+    def sel(name: str, label: str, opts: dict[str, str], cur: str) -> str:
+        o = "".join(f"<option value='{k}'{' selected' if k == cur else ''}>{_e(v)}</option>" for k, v in opts.items())
+        return f"<label for='liq-{name}'>{label}<select id='liq-{name}' name='{name}'>{o}</select></label>"
+
+    return (
+        "<form id='liq-form' method='get' action='/liquidity'><input type='hidden' name='go' value='1'><div class='ctl'>"
+        + sel("venue", "Біржа", LIQ_VENUES, p["venue"])
+        + sel("kind", "Ринок", LIQ_KINDS, p["kind"])
+        + f"<label for='liq-asset'>Монета<input type='text' id='liq-asset' name='asset' maxlength='15' size='8' value='{_e(p['asset'])}'></label>"
+        + f"<label for='liq-usd'>Розмір, $<input type='number' id='liq-usd' name='usd' min='1' max='{LIQ_MAX_USD:.0f}' step='any' "
+        + f"value='{p['usd']:.10g}'></label><button class='go' type='submit'>Показати</button></div></form>"
+    )
+
+
+def _liq_slip_tile(label: str, x: dict, usd: float) -> str:
+    s, un = _num(x.get("slippage_bps_vs_mid")), _num(x.get("unfilled_usd")) or 0.0
+    sub = f"сер. ціна {_liq_px(x.get('avg_price'))} · рівнів {_nf(x.get('levels_used'))}"
+    if un > 0:
+        sub += f" · <span class='bad'>не заповнено {_usd(un)}</span>"
+    if un > 0 or (s is not None and s > LIQ_HIGH_BPS):
+        tone, act = "bad", "розбий заявку або став лімітку"
+    elif s is not None and s > LIQ_OK_BPS:
+        tone, act = "warn", "краще лімітка або частинами"
+    elif s is not None:
+        tone, act = "good", "маркет прийнятний: дешевше за комісію"
+    else:
+        tone, act = "", "числа немає: дивись глибину нижче"
+    return _tile(_e(f"{label} {_usd(usd)}"), _e(_liq_bp(s)), sub, help="liq_slip", tone=tone, act=act)
+
+
+def _liq_wall_tile(side: str, walls: object) -> str:
+    w = walls.get(side) if isinstance(walls, dict) else None
+    first = w[0] if isinstance(w, list) and w and isinstance(w[0], dict) else None
+    k = _e("Стіна знизу (біди)" if side == "bid" else "Стіна зверху (аски)")
+    if first is None:
+        return _tile(k, "—", "великих рівнів не видно", help="liq_wall", act="орієнтуйся на рівні графіка")
+    sub = f"{_liq_pct(first.get('distance'))} від ціни · {_liq_usd(first.get('usd'))} · до неї {_liq_usd(first.get('usd_before'))}"
+    act = "можлива підтримка: стоп — за нею (не перевірено)" if side == "bid" else "можливий опір: ціль — перед нею (не перевірено)"
+    return _tile(k, _e(_liq_px(first.get("price"))), _e(sub), help="liq_wall", act=act)
+
+
+def block_liq_tiles(d: dict, usd: float) -> str:
+    imp = d.get("impact") if isinstance(d.get("impact"), dict) else {}
+    buy, sell = (imp.get(k) if isinstance(imp.get(k), dict) else {} for k in ("buy", "sell"))
+    spr = _num(d.get("spread_bps"))
+    s_act = "числа немає" if spr is None else "спред не заважає" if spr <= LIQ_WIDE_SPREAD_BPS else "заходь лімітом усередині спреду"
+    tiles = [
+        _liq_slip_tile("Купівля", buy, usd),
+        _liq_slip_tile("Продаж", sell, usd),
+        _tile(
+            "Спред",
+            _e(_liq_bp(spr)),
+            _e(f"бід {_liq_px(d.get('best_bid'))} · аск {_liq_px(d.get('best_ask'))}"),
+            help="liq_spread",
+            act=s_act,
+        ),
+        _liq_wall_tile("bid", d.get("walls")),
+        _liq_wall_tile("ask", d.get("walls")),
+    ]
+    return f"<div class='tiles'>{''.join(tiles)}</div>"
+
+
+def _liq_side(side: str) -> str:
+    return "біди" if side == "bid" else "аски"
+
+
+def _liq_imb(x: object) -> str:
+    v = _num(x)
+    return "—" if v is None else f"{v:+.2f}".replace("-", "−")
+
+
+def liq_bands_line(d: dict) -> str:
+    bands = [b for b in _list(d.get("bands")) if isinstance(b, dict)]
+    b0 = bands[0] if bands else {}
+    if b0.get("bid_usd") is not None and b0.get("ask_usd") is not None:
+        return (
+            f"{_liq_band(b0.get('band'))}: біди {_liq_usd(b0.get('bid_usd'))} · аски {_liq_usd(b0.get('ask_usd'))} · "
+            f"дисбаланс {_liq_imb(b0.get('imbalance'))}"
+        )
+    reach = d.get("reach") if isinstance(d.get("reach"), dict) else {}
+    return f"смуги за межею стакана: REST-книга сягає {_liq_pct(reach.get('bid'))} / {_liq_pct(reach.get('ask'))} (біди / аски)"
+
+
+def block_liq_bands(d: dict) -> str:
+    rows = [
+        "<div class='scroll'><table><tr><th>Смуга від ціни</th><th class='r'>Біди</th><th class='r'>Аски</th><th class='r'>Дисбаланс</th></tr>"
+    ]
+    for b in (x for x in _list(d.get("bands")) if isinstance(x, dict)):
+        cells = [_liq_usd(b.get(f"{s}_usd")) if b.get(f"{s}_usd") is not None else "за межею стакана" for s in ("bid", "ask")]
+        rows.append(
+            f"<tr><td>{_e(_liq_band(b.get('band')))}</td><td class='r num'>{_e(cells[0])}</td><td class='r num'>{_e(cells[1])}</td>"
+            f"<td class='r num'>{_e(_liq_imb(b.get('imbalance')))}</td></tr>"
+        )
+    rows.append("</table></div>")
+    loaded = d.get("loaded") if isinstance(d.get("loaded"), dict) else {}
+    reach = d.get("reach") if isinstance(d.get("reach"), dict) else {}
+    parts = []
+    for s in ("bid", "ask"):
+        lv = loaded.get(s) if isinstance(loaded.get(s), dict) else {}
+        parts.append(f"{_liq_side(s)} — {_nf(lv.get('levels'))} рівнів, {_liq_usd(lv.get('usd'))}, до {_liq_pct(reach.get(s))} від ціни")
+    rows.append(f"<p class='note'>{_e('Завантажено: ' + '; '.join(parts) + '.')}</p>")
+    return "".join(rows)
+
+
+def liq_walls_line(d: dict) -> str:
+    walls = d.get("walls") if isinstance(d.get("walls"), dict) else {}
+    side = {s: [w for w in _list(walls.get(s)) if isinstance(w, dict)] for s in ("bid", "ask")}
+    near = sorted((x, s) for s, ws in side.items() if ws and (x := _num(ws[0].get("distance"))) is not None)
+    tail = f" · найближча {_liq_pct(near[0][0])} ({_liq_side(near[0][1])})" if near else ""
+    return f"знизу {len(side['bid'])}, зверху {len(side['ask'])}{tail}"
+
+
+def block_liq_walls(d: dict) -> str:
+    walls = d.get("walls") if isinstance(d.get("walls"), dict) else {}
+    rows = []
+    for s in ("bid", "ask"):
+        for w in (x for x in _list(walls.get(s)) if isinstance(x, dict)):
+            rows.append(
+                f"<tr><td>{_e(_liq_side(s))}</td><td class='r num'>{_e(_liq_px(w.get('price')))}</td><td class='r num'>{_e(_liq_pct(w.get('distance')))}</td>"
+                f"<td class='r num'>{_e(_liq_usd(w.get('usd')))}</td><td class='r num'>×{_e(_nf(w.get('multiple')))}</td>"
+                f"<td class='r num'>{_e(_liq_usd(w.get('usd_before')))}</td></tr>"
+            )
+    if not rows:
+        return _empty("Стін немає: жоден рівень не більший за сусідні в 10 разів.")
+    head = (
+        "<div class='scroll'><table><tr><th>Бік</th><th class='r'>Ціна</th><th class='r'>Від ціни</th><th class='r'>USD</th>"
+        "<th class='r'>× медіани</th><th class='r'>До неї, USD</th></tr>"
+    )
+    return head + "".join(rows) + "</table></div>"
+
+
+def liq_voids_line(d: dict) -> str:
+    voids = d.get("voids") if isinstance(d.get("voids"), dict) else {}
+    n = {s: str(len(voids[s])) if isinstance(voids.get(s), list) else "невідомо" for s in ("bid", "ask")}
+    return f"знизу {n['bid']} · зверху {n['ask']} · кошик {_liq_bp(d.get('void_bucket_bps'))}"
+
+
+def block_liq_voids(d: dict) -> str:
+    voids = d.get("voids") if isinstance(d.get("voids"), dict) else {}
+    rows, notes = [], []
+    for s in ("bid", "ask"):
+        v = voids.get(s)
+        if not isinstance(v, list):
+            notes.append(f"{_liq_side(s).capitalize()}: не пораховано — крок ціни грубший за кошик, більшість кошиків порожні.")
+            continue
+        for z in (x for x in v if isinstance(x, dict)):
+            rows.append(
+                f"<tr><td>{_e(_liq_side(s))}</td><td class='r num'>{_e(_liq_pct(z.get('from_distance')))} – {_e(_liq_pct(z.get('to_distance')))}</td>"
+                f"<td class='r num'>{_e(_liq_px(z.get('from_price')))} – {_e(_liq_px(z.get('to_price')))}</td>"
+                f"<td class='r num'>{_e(_liq_usd(z.get('usd')))}</td></tr>"
+            )
+    out = (
+        "<div class='scroll'><table><tr><th>Бік</th><th class='r'>Від ціни</th><th class='r'>Ціни</th><th class='r'>USD усередині</th></tr>"
+        + "".join(rows)
+        + "</table></div>"
+        if rows
+        else _empty("Порожнеч біля ціни немає.")
+    )
+    return out + "".join(f"<p class='note'>{_e(n)}</p>" for n in notes)
+
+
+def _liq_stamp(env: dict | None, d: dict | None, now: float) -> str:
+    if d is None:
+        return "<span class='mut'>Живий стакан Binance і Bybit — за кнопкою «Показати».</span>"
+    ts = d.get("book_ts_ms")  # the venue's number, passed on unchecked by the tool: bounded, else the envelope's as_of
+    if isinstance(ts, int) and not isinstance(ts, bool) and 0 < ts < LIQ_MAX_TS_MS:
+        dt = datetime.fromtimestamp(ts / 1000, timezone.utc)  # noqa: UP017 - runs on the system python3
+    else:
+        try:
+            dt = datetime.fromisoformat(str((env or {}).get("as_of")))
+        except ValueError:
+            dt = None
+    try:  # an as_of at the calendar's edges (year 1 or 9999) cannot move to Kyiv time: no time then, not a blank page
+        when = f" на {kyiv(dt)} за Києвом · {fmt_age(now - dt.timestamp())}" if dt else ""
+    except (OverflowError, OSError, ValueError):
+        when = ""
+    return f"<span class='mut'>Стакан {_e(_clean(d.get('exchange'), 20))} {_e(_clean(d.get('symbol'), 40))}{_e(when)}</span>"
+
+
+def render_liquidity(p: dict, env: dict | None, err: str | None, now: float) -> str:
+    """The «Ліквідність» tab by docs/design/PANEL.md: the lead and the form first, the cost tiles open, depth bands,
+    walls and voids folded with a one-line summary, the caveats (and the tool's own notes) once at the bottom. No
+    auto-refresh: a refresh would call the venues again. Never raises."""
+    head = (
+        "<!doctype html><html lang='uk'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>tradedesk — ліквідність</title><style>{CSS}{BRIEF_CSS}{RADAR_CSS}{OPT_CSS}</style></head><body>"
+    )
+    title = "<h1>Ліквідність</h1>"
+    items = "".join(f"<li>{_e(c)}</li>" for c in LIQ_CAVEATS)
+    try:
+        d = _liq_data(env)
+        out = [head, f"<header>{title}{_liq_stamp(env, d, now)}</header>{_nav('liquidity')}<main class='brief'>"]
+        notes = "".join(f"<p class='note warn'>{_e(n)}</p>" for n in p["notes"])
+        out.append(f"<section class='wide'>{liq_lead(p, env, err)}{_h2('Ринок і розмір', 'liq')}{liq_form(p)}{notes}</section>")
+        if d is not None:
+            out.append(f"<section class='wide'>{_h2('Вхід маркетом', 'liq')}{_guard(lambda x: block_liq_tiles(x, p['usd']), d)}</section>")
+            for t, key, sid, line, fn in (
+                ("Глибина ±1 / 2 / 5 %", "liq_bands", "liq-bands", liq_bands_line, block_liq_bands),
+                ("Стіни", "liq_walls", "liq-walls", liq_walls_line, block_liq_walls),
+                ("Порожнечі", "liq_voids", "liq-voids", liq_voids_line, block_liq_voids),
+            ):
+                try:
+                    summ = line(d)
+                except Exception:  # noqa: BLE001 - a summary line must not take the page down
+                    summ = "невідомо"
+                out.append(_fold(t, key, _e(summ), _guard(fn, d), sid=sid))
+        out.append("</main>")
+        warns = [_clean(w, 400) for w in _list((env or {}).get("warnings")) if isinstance(w, str)]
+        if warns:
+            items += (
+                f"<li><details id='liq-notes'><summary>Примітки інструмента market_liquidity_map (англ.): {len(warns)}</summary><ul>"
+                + "".join(f"<li>{_e(w)}</li>" for w in warns)
+                + "</ul></details></li>"
+            )
+        out.append(f"<div class='caveat'><b>Застереження</b><ul>{items}</ul></div></body></html>")
+        return "".join(out)
+    except Exception as e:  # noqa: BLE001 - the page always renders
+        return (
+            head
+            + f"<header>{title}<span class='bad'>Карту не вдалося показати ({_e(type(e).__name__)}).</span></header>{_nav('liquidity')}"
+            + f"<div class='caveat'><b>Застереження</b><ul>{''.join(f'<li>{_e(c)}</li>' for c in LIQ_CAVEATS)}</ul></div></body></html>"
+        )
+
+
+def liquidity_page(query: str = "", now: float | None = None, runner=None) -> str:
+    """GET /liquidity: the form; with go=1 also a live call of market_liquidity_map (blocks this request's thread up
+    to LIQ_TIMEOUT_S)."""
+    p = parse_liq_query(query)
+    env, err = fetch_liquidity(*liq_target(p), p["usd"], runner=runner) if p["go"] else (None, None)
+    return with_help(render_liquidity(p, env, err, time.time() if now is None else now))
+
+
 # ---------------------------------------------------------------- «Демо» tab: the demo trader's book (read-only)
 #
 # BACKLOG 0.5 (a) «блок на панелі» and Phase 4.4 «Вкладка «Демо»»: the demo trader's own trades (demo_trade, schema
@@ -13347,6 +13907,8 @@ class _Handler(BaseHTTPRequestHandler):
             body, ctype = brand(radar_page(query)).encode(), "text/html; charset=utf-8"
         elif path == "/flows":
             body, ctype = brand(flows_page(query)).encode(), "text/html; charset=utf-8"
+        elif path == "/liquidity":  # with go=1 a live call of market_liquidity_map (up to LIQ_TIMEOUT_S)
+            body, ctype = brand(liquidity_page(query)).encode(), "text/html; charset=utf-8"
         elif path == "/journal":
             body, ctype = brand(journal_page(query)).encode(), "text/html; charset=utf-8"
         elif path == "/demo":

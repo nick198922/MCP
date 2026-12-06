@@ -8,8 +8,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
 ## 1. Data sources (what to call)
 
 - Binance USDT-M candles, deep history, including delisted symbols: `rt.binance_vision.um_klines_monthly(sym, interval, y, m)` and `um_klines_daily(sym, interval, "YYYY-MM-DD")` in `src/tradedesk/providers/binance_vision.py`. Use the monthly files for old history and the daily files for the current month.
-  - Spot has `spot_klines_monthly` and `spot_klines_daily`.
-  - Taker-buy volume has `um_klines_taker_monthly` and `spot_klines_taker_monthly`.
+  - Spot has `spot_klines_monthly` and `spot_klines_daily`; taker-buy volume has `um_klines_taker_monthly` and `spot_klines_taker_monthly`.
   - Symbol lists come from `um_symbols()` and `spot_symbols()`.
 - Binance premium-index and mark-price klines: `um_premium_index_monthly`, `um_premium_index_daily` and `um_mark_price_monthly` in `binance_vision.py`.
 - Binance 5-minute OI and long/short archive (`metrics`): `um_metrics_daily(sym, day)`, `um_metrics_ratios_daily` and `parse_metrics_zip`. It is documented in `docs/knowledge/data-sources.md`, including a `create_time` semantics change around 2024-03-04 and empty top-trader columns in most files from 2022.
@@ -22,8 +21,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `funding_rate_history` is the single-page version, `funding_intervals(ex)` gives the venue's interval list, and `open_interest(ex, sym)` is a snapshot only.
   - `public_get(ex, endpoint, params)` reaches raw `*PublicGet*` endpoints (`docs/ARCHITECTURE.md`).
 - Hyperliquid: `rt.hyperliquid.funding_history_range(coin, start_ms, end_ms)` is hourly, 500 rows per call, and returns `{"rows", "complete"}`. Also `candles(coin, interval, start_ms, end_ms)`, `asset_contexts()`, `leaderboard()` and `clearinghouse_state(user)`.
-- Coinalyze (needs a key): `rt.coinalyze.liquidation_history`, `open_interest_history`, `funding_rate_history` and `long_short_ratio_history` (`symbol, interval, start, end`). Symbols look like `BTCUSDT_PERP.A` (Binance) and `.6` (Bybit).
-  - Funding comes in percent, so divide by 100.
+- Coinalyze (needs a key): `rt.coinalyze.liquidation_history`, `open_interest_history`, `funding_rate_history` and `long_short_ratio_history` (`symbol, interval, start, end`). Symbols look like `BTCUSDT_PERP.A` (Binance) and `.6` (Bybit). Funding comes in percent, so divide by 100.
   - The live DB table `coinalyze_history` already holds daily BTC/ETH `oi_usd`, `funding` and `long_short`. Bar semantics are in `docs/knowledge/data-sources.md`: `long_short` is a snapshot at the START of the bar's day, so use row D+1 for "end of day D".
 - Deribit options and DVOL:
   - `rt.deribit.volatility_index_data(cur, start_ms, end_ms, resolution)`. Resolution must be 60, 3600, 43200 or 86400 seconds.
@@ -84,6 +82,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `analytics.condor_dvol.cluster_bootstrap_diff`, `analytics.option_condor.block_bootstrap_mean` and `analytics.stop_management.cochran_q`
   - `analytics.course_s14_ema` for `Bars`, `resample`, `atr` and `HOUR_MS`
   - `analytics.funding_spread.normalize_asset` and `analytics.listing_drift.symbol_eligible` for ticker and universe cleaning
+- Demo vs placebo of the same candle (protocol v2): `scripts/verify_demo_vs_placebo.py` (`collect`, `deltas`, `line_v2`) and `analytics/demo_placebo.py` (`verdict_v2`). `scripts/verify_demo_vs_placebo_all.py` groups by (setup, side, timeframe), checks a sample manifest, and has a `fetch` stage that warms the candle cache without printing R: run it twice (2026-12-06: 282 trades ≈ 52 min uncached at pause 0.25 s, 18 Bybit failures on pass 1, 0 on pass 2), then `run` reads only the cache. The placebo horizon (signal + bar + 7 d on 4h) caps the window, so the last week of trades is descriptive only. BTC 1d EMA50 regime: `analytics/btc_ema_regime.py`.
 - Reusable step-1 loaders: `scripts/verify_course_s14_ema.py` has `eligible_syms`, `load_1h(cache, data_dir, s)` and `stage_universe`. The 1h data of the top-30 and top-N universe is already cached there, so reuse it.
 
 ## 3. Traps the critic caught repeatedly (one example each)
@@ -144,4 +143,5 @@ The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
 - VRP hedged-straddle model on real marks: ✗ `2026-10-18-vrp*`; the DVOL IV−RV gap itself is ✓ `2026-10-13-vrp.md`.
 - Funding carry (spot-perp, perp-perp, alts): ≈ small and fading, the "+76 %" is not reproducible: `2026-10-12-funding-carry*.md`, `2026-10-13-funding-carry-perp-perp.md`.
 - Demo exit grid (A–F, 9 setups, 43 cells, Holm): rejected under the kill criterion (`docs/knowledge/README.md`, row "Сітка виходів").
+- Demo shorts vs placebo (S38, S39, S12, S14 to 29.11): all ◯ on power (MDE₈₀ 0.34–0.84R); pooled R demo +0.273 vs random short +0.223, Δ +0.050R [−0.131; +0.238], so the short profit is mostly beta; 91 % of shorts in one BTC regime, so a regime split on demo data is not testable: `2026-12-06-demo-vs-placebo-all.md`. Rerun S38 at ≈ 35 signal days, others from Feb 2027.
 - Inconclusive on power (do not repeat without a bigger sample): event-day straddle `2026-10-15-event-day-straddle.md`, Polymarket threshold `2026-10-15-polymarket-threshold-vs-vol-model.md`, Polymarket touch ladder `2026-10-16-polymarket-touch-ladder.md`, new-perp listing drift `2026-10-15-new-perp-listing-drift.md`, dated basis `2026-10-14-dated-basis.md`.

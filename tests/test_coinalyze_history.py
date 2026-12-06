@@ -195,6 +195,10 @@ async def test_funding_history_happy_decimal_units():
         desc = next(t.description or "" for t in (await c.list_tools()).tools if t.name == "perps_funding_history")
     assert "open, high and low may carry the previous day's last rate" in desc and "high (= largest settlement)" not in desc
     assert "Hourly bars (BTC and ETH, Binance 8 h funding, checked 2026-12-04" in desc and "unverified" not in desc
+    # 2026-12-06 check (docs/verification/2026-12-06-coinalyze-hourly-funding-4h-1h.md): 4 h and 1 h measured too
+    assert "switched from 4 h to 1 h, checked 2026-12-06" in desc and "1 h -> 4 h switches not measured" in desc
+    assert "switched between 4 h and 1 h" not in desc and "across a 4 h <-> 1 h switch the closes mix units" in desc
+    assert "symbols with 4 h / 1 h funding not checked" not in desc
     assert not any("Hourly bars repeat the last settled rate" in w for w in env["warnings"])
 
 
@@ -208,7 +212,13 @@ async def test_funding_history_hourly_states_measured_forward_fill():
     assert len(hourly) == 1
     w = hourly[0]
     assert "90/90" in w and "630/630" in w and "time-weighted repeats" in w and "count hours" in w
-    assert "not a carry basis" in w and "Other symbols (4 h / 1 h funding) not checked" in w
+    assert "not a carry basis" in w and "Other symbols (4 h / 1 h funding) not checked" not in w
+    # 2026-12-06 (docs/verification/2026-12-06-coinalyze-hourly-funding-4h-1h.md): 4 h and 1 h symbols measured
+    assert "1038/1038" in w and "171/171" in w and "3096/3096" in w and "At 1 h every bar is a payment" in w
+    assert "a 4 h rate 4, a 1 h rate once" in w and "not comparable across the switch" in w
+    assert "switched from 4 h to 1 h; 1 h covers only the last 1.6-3.6 days" in w
+    assert "only 4 h -> 1 h switches were measured" in w and "switched between 4 h and 1 h" not in w
+    assert "Other symbols and other windows not checked" in w
     assert not any("not verified" in x for x in env["warnings"])
 
 

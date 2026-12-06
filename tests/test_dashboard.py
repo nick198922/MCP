@@ -4345,6 +4345,66 @@ def test_access_by_key_link_then_cookie(tmp_path):
     assert db.access("127.0.0.1", proxied, "k=", None) == "deny"  # no key file: proxied requests never pass
 
 
+def _post_refresh(monkeypatch, headers: dict[str, str]) -> tuple[int, str, list]:
+    """POST /journal/refresh to a real _Handler on loopback; returns (status, content type, refresh starts)."""
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    started: list = []
+    monkeypatch.setattr(db, "start_journal_refresh", lambda *a, **k: started.append(1) or "started")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), db._Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        conn.request("POST", "/journal/refresh", body=b"", headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status, resp.getheader("Content-Type") or "", started
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize(
+    "hdr",
+    [
+        {"Origin": "https://evil.example"},
+        {"Referer": "https://evil.example/page"},
+        {"Origin": "null", "Referer": "https://evil.example/"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Origin": "null", "Sec-Fetch-Site": "same-site"},
+    ],
+)
+def test_journal_refresh_post_rejects_cross_origin(monkeypatch, hdr):
+    # standing improvements, item 574: Origin/Referer of another host -> 403 JSON and no refresh starts
+    code, ctype, started = _post_refresh(monkeypatch, hdr)
+    assert (code, started) == (403, []) and ctype.startswith("application/json")
+
+
+def test_journal_refresh_post_same_origin_still_works(monkeypatch):
+    host = "127.0.0.1:8090"  # the SSH tunnel
+    for hdr in (
+        {},  # local scripts / curl over loopback send no Origin
+        {"Origin": f"http://{host}"},
+        {"Referer": f"http://{host}/journal"},
+        {"Origin": "null", "Sec-Fetch-Site": "same-origin"},  # our pages: Referrer-Policy no-referrer
+    ):
+        code, _, started = _post_refresh(monkeypatch, {"Host": host, **hdr})
+        assert (code, started) == (303, [1]), hdr
+
+
+def test_same_origin_behind_proxy():
+    proxied = [("Host", "127.0.0.1:8090"), ("X-Forwarded-Host", "tradedesk.x.ts.net")]
+    assert db.same_origin([*proxied, ("Origin", "https://tradedesk.x.ts.net")])
+    assert db.same_origin([("Host", "tradedesk.x.ts.net"), ("Origin", "https://TradeDesk.x.ts.net")])
+    assert not db.same_origin([*proxied, ("Origin", "https://evil.example")])
+    assert not db.same_origin([("Host", "127.0.0.1:8090"), ("Referer", "http://[::1")])  # unparsable -> reject
+    assert not db.same_origin([("Origin", "https://tradedesk.x.ts.net")])  # no Host to compare with
+
+
 def test_brand_adds_tab_icon_and_header_mark():
     page = "<!doctype html><html><head><meta charset='utf-8'></head><body><header><h1>Бриф</h1></header><header><h1>x</h1></header></body></html>"
     out = db.brand(page)

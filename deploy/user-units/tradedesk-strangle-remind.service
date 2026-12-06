@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: one-off reminder to the owner, his 13NOV26 BTC strangle (journal #419, #420): P&L and the 04.11 exit plan
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

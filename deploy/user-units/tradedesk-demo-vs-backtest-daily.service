@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: daily demo vs backtest snapshot for the dashboard «Демо» tab (scripts/demo_vs_backtest.py --json)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

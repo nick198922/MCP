@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: demo trader, course setups on the Bybit Demo Trading account (ADR 0007, play money)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

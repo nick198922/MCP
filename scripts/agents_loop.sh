@@ -324,6 +324,16 @@ daily_check() {
   doctor "daily health check"
 }
 
+# Services that failed (scripts/unit_failed.sh, OnFailure= of the tradedesk units) wait in a queue; the doctor looks at
+# them here, under the same caps as other failures (one look per unit set a day, DOCTOR_MAX a day, not near the limit).
+unit_failures() {
+  local q="$LOG_DIR/unit-failures/queue.tsv" units
+  [[ -s "$q" ]] || return 0
+  units="$(cut -f2 "$q" | sort -u | tr '\n' ' ')"
+  mv "$q" "$q.taken"
+  doctor "A tradedesk service failed: ${units% }. Its journal: \`journalctl --user -u <unit> -n 50\` for timers, \`journalctl -u <unit> -n 50\` for system services (both readable as this user). Find the cause, fix it in the repo if it is ours; a failure outside our control (an exchange or API outage, a network blip) needs no change, say so. Failures queued: $LOG_DIR/unit-failures/queue.tsv.taken" "unit-failed ${units% }"
+}
+
 # The weekly audit (scripts/agents_audit.sh) gets the fresh weekly limit first: no new steps while it runs, nor in
 # the minutes before its timer (Tuesday 19:45-20:03 Kyiv), so a step does not slip in just before it starts.
 audit_running() {
@@ -378,6 +388,7 @@ while true; do
     continue
   fi
   daily_check
+  unit_failures
   if ! git -C "$REPO" fetch -q --prune --no-write-fetch-head origin; then
     log "fetch failed"
     if ! github_up; then

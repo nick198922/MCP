@@ -3,6 +3,7 @@ Description=tradedesk: owner's open Bybit option positions for the brief (script
 # No key on this machine -> nothing runs. The key file is root:tradedesk 0640 (scripts/server/bybit-key.sh); the script
 # checks that the key is read-only and calls only GET endpoints.
 ConditionPathExists=/etc/tradedesk-bybit.env
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

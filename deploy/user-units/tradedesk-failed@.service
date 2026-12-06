@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: alert and queue for the doctor that %i failed
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+ExecStart=/bin/bash /home/tradedesk/tradedesk-mcp/scripts/unit_failed.sh %i
+TimeoutStartSec=2min
+NoNewPrivileges=true

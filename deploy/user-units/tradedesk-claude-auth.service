@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: the server's Claude login and backup token, Telegram warning before they end (scripts/claude_auth.py check)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

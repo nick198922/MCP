@@ -44,7 +44,7 @@ def runs(project: Path, agent: str) -> list[tuple[dt.datetime, int, str]]:
         transcript = meta_path.with_name(meta_path.name.replace(".meta.json", ".jsonl"))
         if not transcript.exists():
             continue
-        when = dt.datetime.fromtimestamp(transcript.stat().st_mtime)
+        when = dt.datetime.fromtimestamp(transcript.stat().st_mtime, dt.UTC)
         out.append((when, tool_calls(transcript), str(meta.get("description", ""))))
     return sorted(out)
 

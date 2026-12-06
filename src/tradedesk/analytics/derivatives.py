@@ -83,6 +83,28 @@ def detect_interval_hours(entries: list[dict[str, Any]], fallback: float = 8.0) 
     return hours if hours >= 0.25 else fallback
 
 
+CADENCE_MIN_RUN = 3  # consecutive equal gaps that make a funding interval (a lone odd gap is a hole or a switch)
+
+
+def funding_cadences(ts_ms: list[int], min_run: int = CADENCE_MIN_RUN) -> list[float]:
+    """Funding intervals (hours) a sorted payment series ran at, in order of appearance, repeats of the same interval
+    merged: ``[4.0, 1.0]`` = 4 h then 1 h. Gaps are snapped to the quarter hour (venue timestamps jitter by a few ms);
+    an interval counts only when held for ``min_run`` consecutive gaps, so one missing payment (a double gap) or the
+    odd gap at a switch (Binance 1 h -> 4 h left one 2 h gap) is not an interval. More than one distinct value = the
+    venue changed the symbol's interval inside the window."""
+    gaps = [round((b - a) / 900_000) / 4 for a, b in zip(ts_ms, ts_ms[1:], strict=False) if b > a]
+    out: list[float] = []
+    i = 0
+    while i < len(gaps):
+        j = i
+        while j < len(gaps) and gaps[j] == gaps[i]:
+            j += 1
+        if j - i >= min_run and gaps[i] > 0 and (not out or out[-1] != gaps[i]):
+            out.append(gaps[i])
+        i = j
+    return out
+
+
 def summarise_funding_history(
     entries: list[dict[str, Any]],
     *,
@@ -93,10 +115,14 @@ def summarise_funding_history(
 
     `entries` are dicts with at least ``rate`` (per-interval, decimal) and ``ts_ms``.
     If `interval_hours` is None it is detected from the median timestamp spacing
-    (fallback 8h). Returns mean/stdev/min/max over all, 7d and 30d windows; latest
+    (fallback 8h), or, when the series ran at more than one interval (``intervals_hours``,
+    see `funding_cadences`), it is the latest payment's own interval (the gap before it, to
+    the quarter hour): the median of a 4h/1h mix can be a gap no payment ran at. Returns mean/stdev/min/max over all, 7d and 30d windows; latest
     value with its z-score (vs the full window) and percentile rank; annualised
     carry (sum of payments over the covered span, robust to interval changes);
     the latest rate annualised at the latest payment's own interval; polarity flips.
+    The rate stats are over rates per interval as paid, so across an interval switch they
+    mix rates over different periods (the caller warns); carry and the latest APR do not.
     """
     rows = sorted(
         [{"ts_ms": int(e["ts_ms"]), "rate": float(e["rate"])} for e in entries if e.get("rate") is not None],
@@ -105,8 +131,18 @@ def summarise_funding_history(
     if not rows:
         return {"count": 0}
 
+    cadences = funding_cadences([r["ts_ms"] for r in rows])
+    mixed = interval_hours is None and len(set(cadences)) > 1
     if interval_hours is None:
-        interval_hours = detect_interval_hours(rows)
+        interval_hours = cadences[-1] if mixed else detect_interval_hours(rows)
+    first_interval = cadences[0] if mixed else interval_hours
+    latest_interval = (rows[-1]["ts_ms"] - rows[-2]["ts_ms"]) / 3_600_000 if len(rows) >= 2 else interval_hours
+    if latest_interval < 0.25:
+        latest_interval = interval_hours
+    elif mixed:
+        # the latest payment's own interval, so it matches latest_annualized: right after a switch (OKX BIGTIME
+        # 2026-12-06: ten 1 h gaps, then one 4 h payment) the new interval has no 3-gap run yet
+        interval_hours = round(latest_interval * 4) / 4
 
     rates = [r["rate"] for r in rows]
     stats_all = _stats(rates)
@@ -122,12 +158,10 @@ def summarise_funding_history(
     flips = sum(1 for a, b in zip(signs, signs[1:], strict=False) if a != b)
     mean_rate = stats_all["mean"]
     # Carry = actual payments over the covered span (one interval before the first payment to the last), so a
-    # venue switching 8h -> 1h mid-window does not scale hourly rates by the 8h count or vice versa.
-    span_ms = rows[-1]["ts_ms"] - rows[0]["ts_ms"] + interval_hours * 3_600_000
+    # venue switching 8h -> 1h mid-window does not scale hourly rates by the 8h count or vice versa. The interval
+    # before the first payment is the one the series started at.
+    span_ms = rows[-1]["ts_ms"] - rows[0]["ts_ms"] + first_interval * 3_600_000
     carry_annualized = sum(rates) * 365 * 86_400_000 / span_ms if span_ms > 0 else None
-    latest_interval = (rows[-1]["ts_ms"] - rows[-2]["ts_ms"]) / 3_600_000 if len(rows) >= 2 else interval_hours
-    if latest_interval < 0.25:
-        latest_interval = interval_hours
 
     z = None
     sd = stats_all["stdev"]
@@ -151,4 +185,5 @@ def summarise_funding_history(
         "percentile_latest": _percentile_rank(rates, latest["rate"]),
         "polarity_flips": flips,
         "interval_hours": interval_hours,
+        "intervals_hours": cadences,
     }

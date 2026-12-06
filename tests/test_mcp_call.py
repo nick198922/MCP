@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mcp_call.py"
 _spec = importlib.util.spec_from_file_location("mcp_call", _SCRIPT)
 mc = importlib.util.module_from_spec(_spec)
@@ -62,6 +64,33 @@ def test_unreachable_service_falls_back_to_local(capsys):
     assert code == 0 and json.loads(out)["ok"] is True
     err = capsys.readouterr().err
     assert "in-process server" in err and "ConnectError" in err
+
+
+def test_no_local_never_builds_a_server_when_the_service_is_down(monkeypatch, capsys):
+    """The panel's «Ліквідність» tab (review 07.12, blocker 2): no store or venue calls in the panel's own process."""
+
+    def no_fallback():
+        raise AssertionError("built an in-process server despite --no-local")
+
+    monkeypatch.setattr(mc, "build_server", no_fallback)
+    code, out = __import__("asyncio").run(mc.run("odds_devig", {"odds": [2.0, 2.0]}, False, url="http://127.0.0.1:9/mcp", no_local=True))
+    assert code == 6 and "did not answer" in out and "ConnectError" in out and "--no-local" in out
+    assert "in-process server with" not in capsys.readouterr().err
+
+
+def test_no_local_flag_reaches_run_and_excludes_local(monkeypatch, capsys):
+    seen = []
+
+    async def fake_run(tool, args, list_only, local=False, url=mc.URL, no_local=False):
+        seen.append((tool, local, no_local))
+        return 6, "down"
+
+    monkeypatch.setattr(mc, "run", fake_run)
+    assert mc.main(["odds_devig", "{}", "--no-local"]) == 6 and mc.main(["odds_devig", "{}"]) == 6
+    assert seen == [("odds_devig", False, True), ("odds_devig", False, False)]  # the default keeps the fallback
+    with pytest.raises(SystemExit) as e:
+        mc.main(["odds_devig", "{}", "--local", "--no-local"])
+    assert e.value.code == 2 and "not allowed with" in capsys.readouterr().err
 
 
 def _service_without_fallback(monkeypatch):

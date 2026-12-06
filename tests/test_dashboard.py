@@ -477,7 +477,7 @@ def test_nav_three_sections_then_the_rest_under_detailed():
     main = db._nav("brief")
     assert main.index(">Ринок<") < main.index(">Мої угоди<") < main.index(">Система<") < main.index("<details class='more'>")
     assert "href='/brief' aria-current=page>Ринок" in main and "<summary>Детально</summary>" in main
-    for href in ("/", "/brief", "/journal", "/options", "/positions", "/radar", "/flows", "/demo", "/polymarket"):
+    for href in ("/", "/brief", "/journal", "/options", "/positions", "/radar", "/flows", "/liquidity", "/demo", "/polymarket"):
         assert main.count(f"href='{href}'") == 1, href  # every tab still reachable, once
     assert main.count("aria-current") == 1 and "class='howto'" in main
     radar = db._nav("radar")  # a tab under «Детально»: the closed drop-down names it and is marked current
@@ -2412,6 +2412,9 @@ def _all_tab_pages(tmp_path) -> dict[str, str]:
 
     pages["positions"] = db.render_positions(tp._payload(), None, tp.NOW)
     pages["positions empty"] = db.render_positions(None, "missing", tp.NOW)
+    import test_dashboard_liquidity as tl
+
+    pages.update(tl.pages())
     return pages
 
 
@@ -2760,6 +2763,9 @@ RULE6_ACTION: dict[str, tuple[str, ...]] = {
     "demo empty": _RULE6_DEMO,
     "positions": (RULE6_LEAD, "Відкриті позиції"),
     "positions empty": ("Позиції",),  # no positions file: the block says why
+    "liquidity": (RULE6_LEAD, "Ринок і розмір"),
+    "liquidity wait": (RULE6_LEAD, "Ринок і розмір"),
+    "liquidity down": (RULE6_LEAD, "Ринок і розмір"),
 }
 RULE6_TODO: dict[str, str] = {}
 

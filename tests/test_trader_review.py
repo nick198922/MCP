@@ -250,9 +250,9 @@ def test_commit_and_push_stops_on_a_lint_failure(tmp_path, monkeypatch):
     real = subprocess.run
 
     def fake_run(cmd, **kw):
-        if cmd[:3] == ["uv", "run", "ruff"] and "check" in cmd:
+        if cmd[1:3] == ["run", "ruff"] and "check" in cmd:
             return subprocess.CompletedProcess(cmd, 1, "E999 broken", "")
-        if cmd[:2] == ["uv", "run"]:
+        if cmd[1:2] == ["run"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return real(cmd, **kw)
 

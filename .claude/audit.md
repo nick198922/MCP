@@ -36,7 +36,7 @@ Write the report `docs/reviews/YYYY-MM-DD-weekly-audit.md` in Ukrainian: a verdi
 
 ## 5. Report
 
-Your final answer goes to the owner's Telegram as is: Ukrainian, read on a phone, at most 25 short lines. Structured, never a wall of text (owner, 2026-11-02): exactly these blocks, a bold label each, one fact per bullet (`•`), each bullet at most ~15 words, no paragraphs, no tables, no file paths except the report's:
+Your final answer goes to the owner's Telegram as is: Ukrainian, read on a phone, at most 25 short lines. Structured, never a wall of text (owner, 2026-11-02); no filler (owner 06.12): no opening phrase, no restating the task, no closing recap; the first line is the outcome, a caveat only when it changes what the owner should do.: exactly these blocks, a bold label each, one fact per bullet (`•`), each bullet at most ~15 words, no paragraphs, no tables, no file paths except the report's:
 
 **Вердикт:** one line.
 **Напрям:** 2-3 bullets (item 9: continue / change / stop and why).

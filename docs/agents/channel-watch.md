@@ -59,4 +59,4 @@ Keep the pictures you copy few and relevant (the charts that carry the numbers).
 It goes to the owner's Telegram as is (plain text, Ukrainian, ≤ 1200 characters, no tables, no markdown headings):
 for each post one to four short lines — what it says (with the key numbers), what it means for the market view, the
 calls you recorded, and anything worth the owner's attention (a contradiction with our results, a testable idea). Then
-the list of files you created. Do not commit or push: the script does that.
+the list of files you created. Do not commit or push: the script does that. Start with the post that matters most; a post with nothing useful gets one line («нічого нового»); no opening phrase, no closing recap (owner 06.12).

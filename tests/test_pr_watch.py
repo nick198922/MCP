@@ -23,6 +23,22 @@ def log_dir(tmp_path, monkeypatch):
     return d
 
 
+@pytest.fixture(autouse=True)
+def no_real_clone(tmp_path, monkeypatch):
+    """``watch`` defaults to the real merge_main, which would fetch from GitHub in (or clone to) ~/tradedesk-prfix.
+    Neither directory here exists, so git fails before any network; the merge_main tests set their own local ones."""
+    monkeypatch.setattr(pw, "FIX_DIR", tmp_path / "no-fix-clone")
+    monkeypatch.setattr(pw, "REPO_DIR", tmp_path / "no-repo")
+
+
+def test_merge_main_cannot_reach_the_real_clone_from_a_test(monkeypatch):
+    real_run, ran = subprocess.run, []
+    monkeypatch.setattr(pw.subprocess, "run", lambda args, **kw: ran.append(args) or real_run(args, **kw))
+    with pytest.raises(FileNotFoundError):
+        pw.merge_main("agent/2026-10-20-x")
+    assert ran == [["git", "remote", "get-url", "origin"]]  # no clone, fetch or push
+
+
 def pr(number=1, ref="agent/2026-10-20-x", sha="abc", updated="2026-10-20T11:30:00Z", ready=False):
     return {
         "number": number,
@@ -120,10 +136,37 @@ def test_a_failed_merge_falls_back_to_the_stale_message():
 )
 def test_a_stale_pr_names_what_holds_it_and_keeps_it_in_the_state(ready, runs, why):
     call = fake([pr(updated="2026-10-20T08:00:00Z", ready=ready)], {"abc": runs}, merge_status=405)
-    ((msg, _),), state = pw.watch(call, "o/r", {}, NOW)
+    ((msg, _),), state = pw.watch(call, "o/r", {}, NOW, fix=None)
     assert why in msg and why in state["1"]["why"]
-    again, state = pw.watch(call, "o/r", state, NOW)
+    again, state = pw.watch(call, "o/r", state, NOW, fix=None)
     assert again == [] and why in state["1"]["why"]
+
+
+def test_a_ready_pr_without_any_ci_run_gets_main_merged_in_at_most_twice():
+    seen, state = [], {}
+
+    def fix(ref):
+        seen.append(ref)
+        return "fixed", []
+
+    old = "2026-10-20T08:00:00Z"
+    for sha in ("a", "b", "c"):
+        _, state = pw.watch(fake([pr(sha=sha, updated=old, ready=True)]), "o/r", state, NOW, fix=fix)
+    assert len(seen) == pw.KICK_MAX == state["1"]["kicks"]
+
+
+def test_a_failed_ci_kick_is_counted_and_the_pr_is_still_told():
+    def fix(ref):
+        raise subprocess.CalledProcessError(128, ["git", "fetch"])
+
+    ((msg, _),), state = pw.watch(fake([pr(updated="2026-10-20T08:00:00Z", ready=True)]), "o/r", {}, NOW, fix=fix)
+    assert "CI не запускався" in msg and state["1"]["kicks"] == 1
+
+
+@pytest.mark.parametrize(("ready", "updated"), [(False, "2026-10-20T08:00:00Z"), (True, "2026-10-20T11:30:00Z")])
+def test_no_ci_kick_for_an_unready_or_fresh_pr(ready, updated):
+    fix = lambda ref: pytest.fail("no kick expected")  # noqa: E731
+    pw.watch(fake([pr(updated=updated, ready=ready)]), "o/r", {}, NOW, fix=fix)
 
 
 def test_a_green_pr_not_marked_ready_is_not_merged():

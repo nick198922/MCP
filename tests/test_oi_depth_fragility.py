@@ -5,9 +5,13 @@ import pytest
 
 from tradedesk.analytics.oi_depth_fragility import (
     DAY_MS,
+    circular_block_indices,
     day_features,
+    expanding_top_flag,
     fragility,
     fwl_spread,
+    group_sides,
+    mean_ci_wider,
     newey_west_se,
     oi_day_summary,
     parkinson_var,
@@ -111,6 +115,56 @@ def test_residualize_and_spreads():
     s3 = rng.normal(size=400)
     y3 = 0.5 * s3 + ctl
     assert fwl_spread(s3, y3, ctl) > 0.5
+
+
+def test_day_features_return_and_forward_vol():
+    n = 40
+    h, lo, c, q = np.full(n, 110.0), np.full(n, 100.0), np.full(n, 105.0), np.full(n, 2e6)
+    c[31] = 105.0 * math.e
+    f = day_features(h, lo, c, q, 30)
+    assert f["r1"] == pytest.approx(1.0)
+    assert f["rv3"] == pytest.approx(math.sqrt(365 * math.log(1.1) ** 2 / (4 * math.log(2))))
+    assert math.isnan(day_features(h, lo, c, q, n - 2)["rv3"])  # needs t+1..t+3
+
+
+def test_group_sides_and_terciles():
+    s = np.arange(10.0)
+    sides = group_sides(s, 5)
+    assert sides.tolist() == [-1, -1, 0, 0, 0, 0, 0, 0, 1, 1]
+    assert group_sides(np.array([np.nan, 1.0, 2.0, 3.0, 4.0, 5.0]), 5).tolist() == [0, -1, 0, 0, 0, 1]
+    v = np.where(s >= 7, 1.0, 0.0)
+    assert quintile_spread(s, v, min_n=5, groups=3) == pytest.approx(1.0)  # top 3 = 7, 8, 9
+
+
+def test_circular_block_indices_shape_and_contiguity():
+    idx = circular_block_indices(7, 3, 50, np.random.default_rng(0))
+    assert idx.shape == (50, 7)
+    assert idx.min() >= 0 and idx.max() <= 6
+    # inside a block consecutive positions follow each other modulo n
+    assert np.all((idx[:, 1] - idx[:, 0]) % 7 == 1) and np.all((idx[:, 2] - idx[:, 1]) % 7 == 1)
+
+
+def test_mean_ci_wider_contains_mean_and_constant():
+    rng = np.random.default_rng(5)
+    x = 0.1 + rng.normal(0, 1, 400)
+    r = mean_ci_wider(x, n_boot=500, seed=1)
+    assert r["lo"] < r["mean"] < r["hi"]
+    assert r["se"] >= r["se_nw"] and r["se"] == pytest.approx(1 / 20, rel=0.25)
+    c = mean_ci_wider(np.full(20, 0.3), n_boot=100)
+    assert c["mean"] == pytest.approx(0.3) and c["lo"] == pytest.approx(0.3) and c["hi"] == pytest.approx(0.3)
+
+
+def test_expanding_top_flag_and_no_lookahead():
+    x = np.arange(300.0)
+    f = expanding_top_flag(x, min_hist=180)
+    assert np.all(np.isnan(f[:180])) and np.all(f[180:] == 1.0)  # rising series: always above the past quantile
+    y = np.concatenate([np.arange(200.0), [10.0]])
+    assert expanding_top_flag(y, min_hist=180)[-1] == 0.0
+    z = np.random.default_rng(2).normal(size=400)
+    base = expanding_top_flag(z, min_hist=100)
+    z2 = z.copy()
+    z2[300:] += 50  # data after t = 299 change
+    assert np.array_equal(expanding_top_flag(z2, min_hist=100)[:300], base[:300], equal_nan=True)
 
 
 def test_newey_west_iid_and_constant():

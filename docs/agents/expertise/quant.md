@@ -14,7 +14,9 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
 - Binance premium-index and mark-price klines: `um_premium_index_monthly`, `um_premium_index_daily` and `um_mark_price_monthly` in `binance_vision.py`.
 - Binance 5-minute OI and long/short archive (`metrics`): `um_metrics_daily(sym, day)`, `um_metrics_ratios_daily` and `parse_metrics_zip`. It is documented in `docs/knowledge/data-sources.md`, including a `create_time` semantics change around 2024-03-04 and empty top-trader columns in most files from 2022.
 - Binance depth archive: `um_book_depth_daily`. Daily features of the top-200 are cached in `~/.cache/tradedesk-agents/market_makers_depth/depth/<SYM>/<YYYY-MM>.json` (`n_snap`, `d1`/`d2` mean AND `d1_med`/`d2_med` median, ±1/±2 % only, no ±0.2 %): 2023-01…2024-04 and 2024-09…2026-09; 2024-05…08 missing (count 06.12, `docs/verification/2026-12-06-oi-depth-fragility-count.md`). `universe.json` there: point-in-time top-200, 648 members.
-- Metrics coverage without downloading: `list_dir(f"data/futures/um/daily/metrics/{s}/", max_pages=20)` per symbol (max 2 287 dates, BTC); files come at ≈ 21/s with 16 workers. Joint loader universe × depth × klines × listing and placebo-score MDE: `Joint` and `power` in `scripts/verify_oi_depth_fragility.py`.
+- Metrics coverage without downloading: `list_dir(f"data/futures/um/daily/metrics/{s}/", max_pages=20)` per symbol (max 2 287 dates, BTC). Files come at ≈ 20/s per process (the Vision rate limit is per process); a second process walking the list backwards (`fetch --reverse` in `scripts/verify_oi_depth_fragility.py`) doubles it. `Fetcher.one` checks `exists` for all jobs at start, so both processes keep refetching after they cross: watch the file count and stop them (`pkill` is denied, the 2 h background timeout ends them). Daily OI of top-200 2023-01…2026-09 (t and t+1 of every depth day) is cached in `~/.cache/tradedesk-agents/oi_depth_fragility/metrics/` (234 417 files, `oi_day_summary` records); loaders `Joint`, `OI` there.
+- Binance `openInterestHist` 1d row at D+1 00:00 = archive OI at the end of D (−0.2 % on 2026-12-05); the row at D 00:00 is the start of D.
+- Date-series CI helpers: `mean_ci_wider` (wider of circular block bootstrap and Newey-West), `circular_block_indices`, `group_sides`, `expanding_top_flag` in `src/tradedesk/analytics/oi_depth_fragility.py`.
 - Live Binance candles in a window: `rt.binance_futures.klines_range(sym, interval, start_ms, end_ms, max_pages=4)` in `providers/binance_futures.py`. It pages 1500 bars per request (`KLINES_PAGE`). `premium_index_klines_range` works the same way.
 - Binance OI and long/short, recent only: `rt.binance_futures.open_interest_hist(sym, period, limit)` and `long_short_account_ratio`.
 - Other exchanges' candles, funding and OI, through ccxt in `providers/exchanges.py`:
@@ -23,8 +25,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `funding_rate_history` is the single-page version, `funding_intervals(ex)` gives the venue's interval list, and `open_interest(ex, sym)` is a snapshot only.
   - `public_get(ex, endpoint, params)` reaches raw `*PublicGet*` endpoints (`docs/ARCHITECTURE.md`).
 - Hyperliquid: `rt.hyperliquid.funding_history_range(coin, start_ms, end_ms)` is hourly, 500 rows per call, and returns `{"rows", "complete"}`. Also `candles(coin, interval, start_ms, end_ms)`, `asset_contexts()`, `leaderboard()` and `clearinghouse_state(user)`.
-- Coinalyze (needs a key): `rt.coinalyze.liquidation_history`, `open_interest_history`, `funding_rate_history` and `long_short_ratio_history` (`symbol, interval, start, end`). Symbols look like `BTCUSDT_PERP.A` (Binance) and `.6` (Bybit).
-  - Funding comes in percent, so divide by 100.
+- Coinalyze (needs a key): `rt.coinalyze.liquidation_history`, `open_interest_history`, `funding_rate_history` and `long_short_ratio_history` (`symbol, interval, start, end`). Symbols look like `BTCUSDT_PERP.A` (Binance) and `.6` (Bybit); funding comes in percent, so divide by 100.
   - The live DB table `coinalyze_history` already holds daily BTC/ETH `oi_usd`, `funding` and `long_short`. Bar semantics are in `docs/knowledge/data-sources.md`: `long_short` is a snapshot at the START of the bar's day, so use row D+1 for "end of day D".
 - Deribit options and DVOL:
   - `rt.deribit.volatility_index_data(cur, start_ms, end_ms, resolution)`. Resolution must be 60, 3600, 43200 or 86400 seconds.
@@ -58,7 +59,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
 ## 2. Pagination, caching, pacing (reuse, do not rewrite)
 
 - Cache location: `~/.cache/tradedesk-agents/<slug>/`, passed with `--cache-dir` (for example `scripts/verify_liquidation_flush.py`). The pattern is one JSON file per (symbol, month or day), so a rerun resumes.
-- Parallel fetch with a per-file cache: `Fetcher(rt, cache, workers=16).many(label, jobs)` in `scripts/verify_liquidation_flush.py`.
+- Parallel fetch with a per-file cache: `Fetcher(rt, cache, workers=16).many(label, jobs)` in `scripts/verify_liquidation_flush.py`. It writes via `path.with_suffix(".tmp")`: two processes on one cache (e.g. `fetch --reverse`) race on the same `.tmp` and one dies with `FileNotFoundError`; use a PID in the tmp name, and prove completeness by a coverage check, not by "identical files" (review `docs/reviews/2026-12-06-oi-depth-fragility.md`, item 6).
   - `jobs` is a list of `(Path, async callable)`.
   - Writes are atomic (temp file then rename).
   - `data_unavailable` is cached as `null`; other `ProviderError`s are left uncached and retried on rerun.
@@ -96,7 +97,7 @@ The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
   - Trades after the reference time `t_ref` counted in the entry window (the same file, item 4).
   - A look-ahead test that checks independence from bars after the exit instead of after the entry (`docs/reviews/2026-10-15-listing-drift.md`, item 6).
   - Unclear point timestamps in `/prices-history` (`docs/reviews/2026-10-15-idea-triage-4.md`).
-- Ratio features: F = ln(OI/depth) = L − G with L = ln(OI/turnover), G = ln(depth/turnover), so controlling both L and G leaves F nothing; test F in two models (L or G as control, intersection-union), as registered in `docs/ideas/IDEA-20261206-oi-depth-fragility.md`.
+- Ratio features: F = ln(OI/depth) = L − G with L = ln(OI/turnover), G = ln(depth/turnover), so controlling both L and G leaves F nothing; test F in two models (L or G as control, intersection-union), as registered in `docs/ideas/IDEA-20261206-oi-depth-fragility.md`. Critic's findings there: a strong partner model (L's residual) is exploratory, never a headline; a lag placebo F_{t−30} under control L_t partly measures −ΔL; an expanding-window "top 20 %" flag on a trending feature fires on 40–50 % of days; with N permutations write p ≤ 1/(N+1).
 - Power gate failed (MDE far above the plausible effect). Compute SD, ICC and MDE with clusters before any means. Example: `docs/reviews/2026-10-15-listing-drift.md` (verdict `inconclusive`, MDE 7.25 percentage points against a 5-point gate).
 - Clustering and overlap: entries across symbols are synchronous within a day, so cluster by calendar day and show results without the squeeze days (2025-10-10/11). Example: `docs/reviews/2026-10-15-idea-triage-4.md`, item 6.
 - Costs and execution not modeled. Fees taken "from memory", no bid/ask spread, a short filled at the mark. Example: `docs/reviews/2026-10-14-dated-basis.md`, item 6. Say whether a return is on notional or on capital. See also `docs/reviews/2026-10-15-event-day-straddle.md`, item 8.
@@ -142,7 +143,7 @@ The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
 - Alt downside-beta basket: ✗ `2026-10-15-alt-downside-beta-basket.md`. BTC-shock alt lag: ✗ `2026-10-25-btc-shock-alt-lag.md`.
 - Market-flow model (spot/perp CVD, OI, funding, Coinbase premium): ✗ `2026-10-28-market-flow-reader.md`.
 - Cross-sectional volume and liquidity factors (Amihud, volume shock): ✗ `2026-10-25-xs-volume-liquidity-factors.md`. The price-factor panel is `2026-10-18-xs-factor-ic-panel.md`.
-- Order-book liquidity exit ("market makers' depth"): ✗ `2026-10-18-market-makers-depth.md`.
+- Order-book liquidity exit ("market makers' depth"): ✗ `2026-10-18-market-makers-depth.md`. OI / depth ±1 % as a next-day range predictor beyond OI / turnover: ✗ `2026-12-06-oi-depth-fragility.md` (depth adds +0.011 < 0.02, all from 2023, ≈ 0 since 2024-10; OI / turnover itself carries +0.095, exploratory and unstable, IS +0.075 → OOS +0.155; a new card must control turnover anomaly t vs 7/30 d, listing age, coin type). `leverage-tail-risk-forecast` was rejected at triage for power, never tested on data.
 - VRP hedged-straddle model on real marks: ✗ `2026-10-18-vrp*`; the DVOL IV−RV gap itself is ✓ `2026-10-13-vrp.md`.
 - Funding carry (spot-perp, perp-perp, alts): ≈ small and fading, the "+76 %" is not reproducible: `2026-10-12-funding-carry*.md`, `2026-10-13-funding-carry-perp-perp.md`.
 - Demo exit grid (A–F, 9 setups, 43 cells, Holm): rejected under the kill criterion (`docs/knowledge/README.md`, row "Сітка виходів").

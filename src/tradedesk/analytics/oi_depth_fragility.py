@@ -55,8 +55,9 @@ def day_features(high: np.ndarray, low: np.ndarray, close: np.ndarray, qv: np.nd
     Controls (bars <= t): ``lrv1``, ``lrv7``, ``lrv30`` = 0.5 ln(mean Parkinson variance over 1 / 7 / 30 days) (log
     daily vol, HAR terms; 7 needs >= 5 bars, 30 needs >= 20), ``atr14`` = mean true range over 14 days (>= 10 bars),
     ``lturn`` = ln(median quote volume over 7 days, USDT; >= 5 bars).
-    Targets (bars > t): ``y1`` = ln((H - L)_{t+1} / atr14), ``y3`` = ln(max H - min L over t+1..t+3 / (3 atr14)).
-    Missing inputs give NaN."""
+    Targets (bars > t): ``y1`` = ln((H - L)_{t+1} / atr14), ``y3`` = ln(max H - min L over t+1..t+3 / (3 atr14)),
+    ``r1`` = ln(C_{t+1} / C_t) (next-day log return), ``rv3`` = sqrt(365 x mean Parkinson variance over t+1..t+3)
+    (annualised decimal vol, all three bars required). Missing inputs give NaN."""
     h = np.asarray(high, dtype=float)
     lo = np.asarray(low, dtype=float)
     c = np.asarray(close, dtype=float)
@@ -64,9 +65,13 @@ def day_features(high: np.ndarray, low: np.ndarray, close: np.ndarray, qv: np.nd
     pv = parkinson_var(h, lo)
     tr = true_range(h, lo, c)
     nan = float("nan")
-    out = {k: nan for k in ("lrv1", "lrv7", "lrv30", "atr14", "lturn", "y1", "y3")}
+    out = {k: nan for k in ("lrv1", "lrv7", "lrv30", "atr14", "lturn", "y1", "y3", "r1", "rv3")}
     if t < 0 or t >= h.size:
         return out
+    if t + 1 < h.size and c[t] > 0 and c[t + 1] > 0:
+        out["r1"] = math.log(c[t + 1] / c[t])
+    if t + 3 < h.size and np.all(np.isfinite(pv[t + 1 : t + 4])):
+        out["rv3"] = math.sqrt(365.0 * float(np.mean(pv[t + 1 : t + 4])))
     for k, w, m in (("lrv1", 1, 1), ("lrv7", 7, 5), ("lrv30", 30, 20)):
         v = _trailing(pv, t, w, m, "mean")
         out[k] = 0.5 * math.log(v) if v > 0 else nan
@@ -133,9 +138,9 @@ def residualize(y: np.ndarray, x: np.ndarray) -> np.ndarray:
     return out
 
 
-def quintile_spread(score: np.ndarray, y: np.ndarray, *, min_n: int = 50) -> float:
-    """Mean ``y`` of the top score quintile minus the bottom one (rank-based, ties by position); NaN below ``min_n``
-    finite pairs. The quintile size is ``n // 5``."""
+def quintile_spread(score: np.ndarray, y: np.ndarray, *, min_n: int = 50, groups: int = 5) -> float:
+    """Mean ``y`` of the top score group minus the bottom one (rank-based, ties by position); NaN below ``min_n``
+    finite pairs. The group size is ``n // groups`` (5 = quintiles, 3 = terciles, 10 = deciles)."""
     s = np.asarray(score, dtype=float)
     v = np.asarray(y, dtype=float)
     ok = np.isfinite(s) & np.isfinite(v)
@@ -143,11 +148,11 @@ def quintile_spread(score: np.ndarray, y: np.ndarray, *, min_n: int = 50) -> flo
         return float("nan")
     s, v = s[ok], v[ok]
     order = np.argsort(s, kind="stable")
-    k = len(s) // 5
+    k = len(s) // groups
     return float(v[order[-k:]].mean() - v[order[:k]].mean())
 
 
-def fwl_spread(score: np.ndarray, y: np.ndarray, controls: np.ndarray, *, min_n: int = 50) -> float:
+def fwl_spread(score: np.ndarray, y: np.ndarray, controls: np.ndarray, *, min_n: int = 50, groups: int = 5) -> float:
     """Incremental quintile spread (Frisch-Waugh-Lovell): residualize both ``score`` and ``y`` on ``controls`` within
     the cross-section, then ``quintile_spread`` of the residuals. Rows with any NaN are dropped first."""
     s = np.asarray(score, dtype=float)
@@ -156,7 +161,71 @@ def fwl_spread(score: np.ndarray, y: np.ndarray, controls: np.ndarray, *, min_n:
     ok = np.isfinite(s) & np.isfinite(v) & np.all(np.isfinite(x), axis=1)
     if ok.sum() < min_n:
         return float("nan")
-    return quintile_spread(residualize(s[ok], x[ok]), residualize(v[ok], x[ok]), min_n=min_n)
+    return quintile_spread(residualize(s[ok], x[ok]), residualize(v[ok], x[ok]), min_n=min_n, groups=groups)
+
+
+def group_sides(score: np.ndarray, groups: int = 5) -> np.ndarray:
+    """+1 for the top ``n // groups`` scores, -1 for the bottom ones, 0 otherwise (same ranking as ``quintile_spread``;
+    NaN scores get 0)."""
+    s = np.asarray(score, dtype=float)
+    out = np.zeros(s.size)
+    ok = np.flatnonzero(np.isfinite(s))
+    order = ok[np.argsort(s[ok], kind="stable")]
+    k = ok.size // groups
+    if k > 0:
+        out[order[-k:]] = 1.0
+        out[order[:k]] = -1.0
+    return out
+
+
+def circular_block_indices(n: int, block: int, n_boot: int, rng: np.random.Generator) -> np.ndarray:
+    """Index matrix (n_boot x n) of a circular block bootstrap of a series of length ``n``: blocks of ``block``
+    consecutive positions (wrapping around the end) with uniform random starts, cut to length ``n``."""
+    b = max(1, min(block, n))
+    nb = -(-n // b)
+    starts = rng.integers(0, n, size=(n_boot, nb))
+    idx = (starts[:, :, None] + np.arange(b)[None, None, :]) % n
+    return idx.reshape(n_boot, nb * b)[:, :n]
+
+
+def mean_ci_wider(x: np.ndarray, *, nw_lag: int = 10, block: int = 10, n_boot: int = 10_000, seed: int = 0) -> dict[str, float]:
+    """Mean of a time series with the wider of two 95 % CIs: circular block bootstrap (percentile) and Newey-West
+    (mean +- 1.96 SE). ``se`` is the larger of the NW SE and the bootstrap SD (used for MDE = 2.8 x se). NaNs dropped."""
+    v = np.asarray(x, dtype=float)
+    v = v[np.isfinite(v)]
+    nan = float("nan")
+    if v.size < 3:
+        return {"n": float(v.size), "mean": float(v.mean()) if v.size else nan, "se": nan, "lo": nan, "hi": nan}
+    m = float(v.mean())
+    se_nw = newey_west_se(v, nw_lag)
+    bm = v[circular_block_indices(v.size, block, n_boot, np.random.default_rng(seed))].mean(axis=1)
+    b_lo, b_hi = (float(q) for q in np.quantile(bm, [0.025, 0.975]))
+    n_lo, n_hi = m - 1.96 * se_nw, m + 1.96 * se_nw
+    lo, hi = (b_lo, b_hi) if (b_hi - b_lo) >= (n_hi - n_lo) else (n_lo, n_hi)
+    return {
+        "n": float(v.size),
+        "mean": m,
+        "se": max(se_nw, float(np.std(bm, ddof=1))),
+        "se_nw": se_nw,
+        "se_boot": float(np.std(bm, ddof=1)),
+        "lo": lo,
+        "hi": hi,
+    }
+
+
+def expanding_top_flag(x: np.ndarray, *, q: float = 0.8, min_hist: int = 180) -> np.ndarray:
+    """1.0 where ``x[t]`` is at or above the ``q`` quantile of the finite values strictly before ``t`` (an expanding
+    window of the series' own history), 0.0 below it, NaN where ``x[t]`` is NaN or fewer than ``min_hist`` earlier
+    finite values exist. Uses data ``<= t`` only."""
+    v = np.asarray(x, dtype=float)
+    out = np.full(v.size, np.nan)
+    for t in range(v.size):
+        if not np.isfinite(v[t]):
+            continue
+        h = v[:t][np.isfinite(v[:t])]
+        if h.size >= min_hist:
+            out[t] = 1.0 if v[t] >= np.quantile(h, q) else 0.0
+    return out
 
 
 def newey_west_se(x: np.ndarray, lags: int) -> float:

@@ -3,6 +3,7 @@
 Зміни, зроблені агентами, — по файлу на крок у [`docs/changes/`](docs/changes/).
 
 ## Unreleased
+- Черговий агент (розбір IndyDevDan, 06.12): збій будь-якої служби tradedesk → повідомлення в тему агентів з хвостом журналу (раз на 6 год на службу) і черга для лікаря, який бере її в циклі агентів з тими самими денними лімітами (`scripts/unit_failed.sh`, `OnFailure=` у `deploy/user-units/`, системні служби — `scripts/server/33-unit-failure-alerts.sh`).
 - Файл досвіду кванта `docs/agents/expertise/quant.md` (експеримент з розбору IndyDevDan, 06.12): джерела даних, готові помічники, часті зауваження критика, закриті напрями; квант читає його першим і доповнює в кінці запуску. Замір — `scripts/agent_tool_calls.py`.
 - Агенти під окремим користувачем ОС `tdagent` (крок 32, `scripts/server/32-agents-own-user.sh`, власник 06.12): ключі сервера закриті для скриптів агентів на рівні ОС; `scripts/claude_as_agent.sh`, перемикач `TRADEDESK_AGENTS_USER` у `nightly_agents.sh`; самоперевірка перед перемиканням. Також `scripts/mac/yt_subs.sh` — субтитри YouTube пакетом.
 - Журнал на панелі: кнопка «Оновити угоди» (власник 23.10) — у фоні тягне закриті угоди Bybit за 30 днів і угоди Hyperliquid (`scripts/journal_refresh.py`, обидва імпорти лише читають, дублікати пропускаються), показує хід і скільки угод додано; адреса гаманця HL — один раз `journal_refresh.py --set-hl-address`, поза git.

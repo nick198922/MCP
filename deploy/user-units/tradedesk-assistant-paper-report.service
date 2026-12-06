@@ -3,6 +3,7 @@ Description=tradedesk: weekly counters-only report of the assistant_paper journa
 # Off until this file exists: scripts/server/30-assistant-paper-report-timer.sh creates it ("off" removes it). The
 # directory belongs to tradedesk, so any tradedesk process can flip it; not an owner-only switch (as for steps 22, 25-29).
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/assistant-paper-report.on
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

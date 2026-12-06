@@ -10,6 +10,7 @@
 # deploy/user-units/tradedesk-example.service
 [Unit]
 Description=tradedesk: example
+OnFailure=tradedesk-failed@%n.service
 [Service]
 Type=oneshot
 WorkingDirectory=/home/tradedesk/tradedesk-mcp

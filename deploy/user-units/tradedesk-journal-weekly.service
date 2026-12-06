@@ -3,6 +3,7 @@ Description=tradedesk: weekly review of the owner's journal trades to Telegram (
 # Off until this file exists: scripts/server/28-journal-weekly-timer.sh creates it ("off" removes it). The directory
 # belongs to tradedesk, so any tradedesk process can flip it; not an owner-only switch (as for the brief, Q-20261021-1).
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/journal-telegram.on
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

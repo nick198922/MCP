@@ -26,7 +26,16 @@ def make_repo(tmp_path: Path) -> Path:
     (tmp_path / "docs/library/LIB-20261201-x.md").write_text("# x\n\nСтатус: new\n", encoding="utf-8")
     (tmp_path / "docs/library/LIB-20261202-y.md").write_text("# y\n\nСтатус: triaged\n", encoding="utf-8")
     (tmp_path / "docs/calls/REPORT.md").write_text("Звіт на 2026-12-01\n", encoding="utf-8")
+    (tmp_path / "docs/BACKLOG.md").write_text(
+        "# BACKLOG\n" + "- [ ] **Claude в сесії:** чужий\n" * 30 + "- [x] **Агенти (квант):** зроблено\n"
+        "- [ ] ~~**Агенти:** закреслено~~\n- [ ] **Агенти (квант, лише замір):** частка постів вотчера\n",
+        encoding="utf-8",
+    )
     return tmp_path
+
+
+def test_backlog_agent_items_lists_open_agent_items_past_the_first_25(tmp_path):
+    assert aq.backlog_agent_items(make_repo(tmp_path)) == [(34, "**Агенти (квант, лише замір):** частка постів вотчера")]
 
 
 def test_open_questions_skip_answered_and_the_format_example(tmp_path):
@@ -44,6 +53,7 @@ def test_render_has_every_section_and_no_owner_cards(tmp_path):
     assert "IDEA-20261101-a — accepted, score 4.5" in text and "20261103-c" not in text and "20261102-b" not in text
     assert "Library items with status new: LIB-20261201-x" in text
     assert "Calls report (step a0): 2026-12-01" in text
+    assert "- line 34: **Агенти (квант, лише замір):** частка постів вотчера" in text
 
 
 def test_short_with_no_tail_does_not_repeat_the_text():

@@ -93,6 +93,22 @@ def library_new(root: Path) -> list[str]:
     return out
 
 
+def backlog_agent_items(root: Path) -> list[tuple[int, str]]:
+    """(line, text) of open docs/BACKLOG.md items tagged for the agents (`- [ ] **Агенти …`), anywhere in the file.
+
+    On 06.12 the coordinator read only the first 25 open items of the 280-line BACKLOG and missed two agent items the
+    owner had just appended at its end: two idle runs in a row. Items for Claude in a session or the owner start with
+    another bold tag and are left out."""
+    p = root / "docs/BACKLOG.md"
+    if not p.exists():
+        return []
+    return [
+        (i, m.group(1))
+        for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+        if (m := OPEN_ITEM.match(line)) and m.group(1).startswith("**Агенти")
+    ]
+
+
 def calls_report(root: Path) -> str:
     p = root / "docs/calls/REPORT.md"
     if not p.exists():
@@ -119,6 +135,9 @@ def render(root: Path) -> str:
     lines += [f"- {q}: {short(t, 110, 0)}" for q, t in qs.items()] or ["- none"]
     lines += ["", "Other workable cards (status, «Цінність» score if found):"]
     lines += [f"- {s} — {st}" + (f", score {sc}" if sc else "") + (f", {n} open" if n else "") for s, st, n, sc in other] or ["- none"]
+    bl = backlog_agent_items(root)
+    lines += ["", f"Open docs/BACKLOG.md items tagged «Агенти» (step e; a source of the standing card) ({len(bl)}):"]
+    lines += [f"- line {n}: {short(t, 150, 0)}" for n, t in bl] or ["- none"]
     lib = library_new(root)
     lines += ["", f"Library items with status new: {', '.join(lib) if lib else 'none'}"]
     lines += [f"Calls report (step a0): {calls_report(root)}"]

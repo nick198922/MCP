@@ -13,6 +13,7 @@ EXPECTED_TOOLS = {
     "market_ohlcv",
     "chart_markup",
     "market_orderbook",
+    "market_liquidity_map",  # bands / walls / voids / impact on a Binance or Bybit book, added 2026-12-06 (test_liquidity_map.py)
     "market_trades",
     "perps_funding_compare",
     # The next three also take source="coinalyze" (the former coinalyze_funding_history / coinalyze_long_short_history /

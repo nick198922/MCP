@@ -49,6 +49,7 @@ ARGS: dict[str, dict] = {
     "journal_add": {"symbol": "BTC/USDT:USDT", "side": "long", "size": 0.1, "entry": 82000.0},
     "journal_close": {"id": 1, "exit": 83000.0},
     "liquidations_history": {"symbol": "BTC"},
+    "market_liquidity_map": {"exchange": "binanceusdm", "symbol": "BTC/USDT:USDT", "notional_usd": 100_000.0},
     "market_markets": {"exchange": "binanceusdm"},
     "market_ohlcv": {"exchange": "binanceusdm", "symbol": "BTC/USDT:USDT"},
     "market_orderbook": {"exchange": "binanceusdm", "symbol": "BTC/USDT:USDT"},

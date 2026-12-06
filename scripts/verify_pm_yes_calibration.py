@@ -33,6 +33,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from common_helpers import needs_fetch as _needs_fetch  # an error file of any size is fetched again (item 561)
+
 from tradedesk.analytics.pm_calibration import (
     HOUR_S,
     basket,
@@ -117,18 +119,6 @@ def _write(p: Path, obj: Any) -> None:
     tmp = p.with_suffix(f".{os.getpid()}.tmp")  # per process: two fetchers may share the cache
     tmp.write_text(json.dumps(obj))
     tmp.replace(p)
-
-
-def _needs_fetch(p: Path) -> bool:
-    """Missing cache file, or a small file holding a transient error (timeouts after retries are fetched again)."""
-    if not p.exists():
-        return True
-    if p.stat().st_size > 600:
-        return False
-    try:
-        return "error" in json.loads(p.read_text())
-    except (OSError, json.JSONDecodeError):
-        return True
 
 
 def registration_hash() -> str:

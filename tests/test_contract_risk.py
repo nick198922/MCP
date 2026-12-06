@@ -24,6 +24,10 @@ HP_SHIB = HP_LIVE["shib_ethereum"]
 SHIB = "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce"
 SHIB_TOKEN = SHIB_BODY["result"][SHIB]
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=UTC)
+# Etherscan contract/getsourcecode bodies, DOCUMENTATION-DERIVED (tests/fixtures/etherscan_v2_docs_2026-11-19.json).
+ES_DOCS = json.loads((FIX / "etherscan_v2_docs_2026-11-19.json").read_text())
+ES_VERIFIED, ES_UNVERIFIED = ES_DOCS["getsourcecode_verified"], ES_DOCS["getsourcecode_unverified"]
+ES_TEST_KEY = "test-dummy-etherscan-key"  # not a real key: the transport is a fake
 ZERO = "0x0000000000000000000000000000000000000000"
 
 # Synthetic DexScreener pairs in the documented shape (the real sample in test_onchain is a Solana token).
@@ -220,9 +224,9 @@ def test_liquidity_from_pairs_and_check():
     from tradedesk.analytics.dex import summarise_pairs
 
     pairs = summarise_pairs(DEX_PAIRS["pairs"], chain="ethereum", limit=100)["pairs"]
-    liq, mcap, n_fake = cr.liquidity_from_pairs(pairs, SHIB)
-    assert liq == pytest.approx(4_000_000.0) and mcap == pytest.approx(5e9) and n_fake == 0
-    assert cr.liquidity_from_pairs(pairs, "0x" + "9" * 40) == (None, None, 0)
+    liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(pairs, SHIB)
+    assert liq == pytest.approx(4_000_000.0) and mcap == pytest.approx(5e9) and n_fake == 0 and n_unverifiable == 0
+    assert cr.liquidity_from_pairs(pairs, "0x" + "9" * 40) == (None, None, 0, 0)
     c = by_name(assess(clean_token(), liquidity_usd=99.0, market_cap_usd=1000.0))["liquidity_to_mcap"]
     assert c["verdict"] == "fail" and c["value"] == 0.099
     c = by_name(assess(clean_token(), liquidity_usd=100.0, market_cap_usd=0.0))["liquidity_to_mcap"]
@@ -246,8 +250,8 @@ def test_fake_pairs_do_not_count_as_liquidity():
 
     pairs = summarise_pairs([FAKE_USDT_PAIR], chain="ethereum", limit=100)["pairs"]
     assert pairs[0]["likely_fake"] is True
-    liq, mcap, n_fake = cr.liquidity_from_pairs(pairs, TKN)
-    assert (liq, mcap, n_fake) == (None, None, 1)
+    liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(pairs, TKN)
+    assert (liq, mcap, n_fake, n_unverifiable) == (None, None, 1, 0)
     assert by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]["verdict"] == "unknown"
     # A small real pool next to the fake one: measured on the real pool only -> fail, not pass.
     real = {
@@ -260,10 +264,81 @@ def test_fake_pairs_do_not_count_as_liquidity():
         "marketCap": 10_000_000,
     }
     pairs = summarise_pairs([FAKE_USDT_PAIR, real], chain="ethereum", limit=100)["pairs"]
-    liq, mcap, n_fake = cr.liquidity_from_pairs(pairs, TKN)
+    liq, mcap, n_fake, _ = cr.liquidity_from_pairs(pairs, TKN)
     assert liq == pytest.approx(50_000.0) and n_fake == 1
     c = by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]
     assert c["verdict"] == "fail" and c["value"] == pytest.approx(0.005)
+
+
+def test_unverifiable_pairs_are_counted_apart_and_not_counted_as_liquidity():
+    """Polygon has no canonical list: the same thin "USDT" quote pool is likely_fake None there, not True. Its
+    liquidity is still left out (unchecked liquidity must not earn a pass), but it is not counted as fake."""
+    from tradedesk.analytics.dex import summarise_pairs
+
+    pairs = summarise_pairs([{**FAKE_USDT_PAIR, "chainId": "polygon"}], chain="polygon", limit=100)["pairs"]
+    assert pairs[0]["likely_fake"] is None
+    assert cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
+
+
+def test_uncovered_ticker_on_listed_chain_never_earns_a_pass():
+    """Review 2026-12-04 finding 2: a thin "DAI" quote pool on base (base lists no DAI) is now likely_fake None,
+    not True. It is still left out of liquidity_to_mcap exactly as the True pool was, so the verdict is unchanged:
+    unknown alone, fail next to a small real pool, never pass (with it counted the ratio would be 0.505 and pass)."""
+    from tradedesk.analytics.dex import summarise_pairs
+
+    dai_pool = {**FAKE_USDT_PAIR, "chainId": "base", "quoteToken": {"address": "0x" + "e" * 40, "symbol": "DAI"}}
+    usdt_pool = {**FAKE_USDT_PAIR, "chainId": "base"}  # base lists no USDT either
+    covered_fake = {**FAKE_USDT_PAIR, "chainId": "base", "quoteToken": {"address": "0x" + "e" * 40, "symbol": "USDC"}}
+    real = {
+        "chainId": "base",
+        "pairAddress": "0x" + "f" * 40,
+        "baseToken": {"address": TKN, "symbol": "TKN"},
+        "quoteToken": {"address": "0x4200000000000000000000000000000000000006", "symbol": "WETH"},
+        "liquidity": {"usd": 50_000.0},
+        "volume": {"h24": 20_000.0},
+        "marketCap": 10_000_000,
+    }
+    for pool in (dai_pool, usdt_pool):
+        pairs = summarise_pairs([pool], chain="base", limit=100)["pairs"]
+        assert pairs[0]["likely_fake"] is None
+        assert cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
+    fake_pairs = summarise_pairs([covered_fake], chain="base", limit=100)["pairs"]
+    assert fake_pairs[0]["likely_fake"] is True and cr.liquidity_from_pairs(fake_pairs, TKN) == (None, None, 1, 0)
+
+    verdicts = {}
+    for name, pool in (("none", dai_pool), ("true", covered_fake)):
+        for extra in ([], [real]):
+            pairs = summarise_pairs([pool, *extra], chain="base", limit=100)["pairs"]
+            liq, mcap, _, _ = cr.liquidity_from_pairs(pairs, TKN)
+            c = by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]
+            verdicts[(name, len(extra))] = (c["verdict"], c["value"])
+    assert verdicts[("none", 0)] == verdicts[("true", 0)] == ("unknown", None)
+    assert verdicts[("none", 1)] == verdicts[("true", 1)] == ("fail", pytest.approx(0.005))
+
+
+def test_native_eth_at_zero_address_counts_like_weth():
+    """Review 2026-12-04 dex-unlisted-symbol, remark 2: a quiet TKN / native ETH (0x0) pool was likely_fake True and
+    left out of liquidity_to_mcap, while the same pool against canonical WETH counted. Now both count alike; a fake
+    ticker at 0x0 (USDC) and the chain-blind label on avalanche stay excluded."""
+    from tradedesk.analytics.dex import summarise_pairs
+
+    zero = "0x0000000000000000000000000000000000000000"
+    native = {**FAKE_USDT_PAIR, "quoteToken": {"address": zero, "symbol": "ETH"}}
+    weth = {**FAKE_USDT_PAIR, "quoteToken": {"address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "symbol": "WETH"}}
+    results = {}
+    for name, pool in (("native", native), ("weth", weth)):
+        pairs = summarise_pairs([pool], chain="ethereum", limit=100)["pairs"]
+        assert pairs[0]["likely_fake"] is False, name
+        liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(pairs, TKN)
+        c = by_name(assess(clean_token(), liquidity_usd=liq, market_cap_usd=mcap))["liquidity_to_mcap"]
+        results[name] = (liq, mcap, n_fake, n_unverifiable, c["verdict"], c["value"])
+    assert results["native"] == results["weth"] == (5_000_000.0, 10_000_000, 0, 0, "pass", 0.5)
+    usdc0 = {**FAKE_USDT_PAIR, "quoteToken": {"address": zero, "symbol": "USDC"}}
+    pairs = summarise_pairs([usdc0], chain="ethereum", limit=100)["pairs"]
+    assert pairs[0]["likely_fake"] is True and cr.liquidity_from_pairs(pairs, TKN) == (None, None, 1, 0)
+    avax = {**native, "chainId": "avalanche"}
+    pairs = summarise_pairs([avax], chain="avalanche", limit=100)["pairs"]
+    assert pairs[0]["likely_fake"] is None and cr.liquidity_from_pairs(pairs, TKN) == (None, None, 0, 1)
 
 
 def test_top10_without_usable_shares_is_unknown():
@@ -422,7 +497,7 @@ async def call(server, name, **args):
     return data["result"] if set(data) == {"result"} else data
 
 
-def make_server(goplus_handler=None, dex_handler=None, seen=None, hp_handler=None):
+def make_server(goplus_handler=None, dex_handler=None, seen=None, hp_handler=None, es_handler=None, es_key=ES_TEST_KEY):
     def default_goplus(req):
         if seen is not None:
             seen.append(req)
@@ -432,8 +507,10 @@ def make_server(goplus_handler=None, dex_handler=None, seen=None, hp_handler=Non
         "goplus": httpx.MockTransport(goplus_handler or default_goplus),
         "dexscreener": httpx.MockTransport(dex_handler or (lambda req: httpx.Response(200, json=DEX_PAIRS))),
         "honeypot_is": httpx.MockTransport(hp_handler or (lambda req: httpx.Response(200, json=copy.deepcopy(HP_SHIB)))),
+        "etherscan": httpx.MockTransport(es_handler or (lambda req: httpx.Response(200, json=copy.deepcopy(ES_VERIFIED)))),
     }
-    rt = Runtime(Settings(http_retries=1, http_retry_backoff=0.0, cache_scale=0.0), transports=tr)
+    rt = Runtime(Settings(http_retries=1, http_retry_backoff=0.0, cache_scale=0.0, etherscan_api_key=es_key), transports=tr)
+    rt.etherscan.http._limiter = TokenBucket(1_000.0, 1_000)  # the production 2 req/s, burst 1 would pace the fakes
     rt.now = lambda: NOW
     srv, _ = build_server(rt)
     return srv
@@ -450,7 +527,7 @@ async def test_contract_risk_happy():
     c = by_name(d)
     assert c["liquidity_to_mcap"]["value"] == pytest.approx(0.0008)  # bsc pair ignored
     assert d["info"]["liquidity_usd"] == 4_000_000.0
-    assert {e["provider"] for e in env["evidence"]} == {"goplus", "dexscreener", "honeypot_is"}
+    assert {e["provider"] for e in env["evidence"]} == {"goplus", "dexscreener", "honeypot_is", "etherscan"}
     assert any("Heuristic" in w for w in env["warnings"])
     assert any("unknown is not pass" in w for w in env["warnings"])
 
@@ -468,6 +545,90 @@ async def test_contract_risk_dexscreener_failure_keeps_goplus_checks():
     assert env["ok"] is True
     assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
     assert [m["provider"] for m in env["missing"]] == ["dexscreener"]
+
+
+async def test_contract_risk_unverifiable_pool_on_polygon_is_warned_apart():
+    """A thin "USDT"-quoted pool on polygon (no canonical list) is left out of liquidity_to_mcap and warned as
+    unchecked, not as a fake-ticker pool."""
+    pool = {**FAKE_USDT_PAIR, "chainId": "polygon", "baseToken": {"address": SHIB, "symbol": "SHIB"}}
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": [pool]}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    assert env["ok"] is True
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    assert any(w.startswith("1 pair(s) match the fake-ticker pattern") and "could not be checked" in w for w in env["warnings"])
+    assert not any("look like fake-ticker pools" in w for w in env["warnings"])
+
+
+async def test_contract_risk_uncovered_ticker_on_ethereum_is_warned_as_unchecked():
+    """A thin "LINK"-quoted pool on ethereum (its list has no LINK address): excluded as before (unknown, not pass),
+    but warned as unchecked rather than as a fake-ticker pool."""
+    pool = {
+        **FAKE_USDT_PAIR,
+        "baseToken": {"address": SHIB, "symbol": "SHIB"},
+        "quoteToken": {"address": "0x514910771af9ca656af840dff83e8264ecf986ca", "symbol": "LINK"},
+    }
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": [pool]}))
+    env = await call(srv, "contract_risk", chain="ethereum", address=SHIB)
+    assert env["ok"] is True
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    w = _unverifiable_warning(env)
+    assert "the list does not cover the ticker" in w and "could not be checked" in w
+    assert not any("look like fake-ticker pools" in w for w in env["warnings"])
+
+
+def _unverifiable_warning(env: dict) -> str:
+    (w,) = [w for w in env["warnings"] if "match the fake-ticker pattern" in w]
+    return w
+
+
+async def test_contract_risk_unverifiable_warning_states_unknown_when_all_pools_excluded():
+    """Every pool unverifiable: no liquidity and no market cap are left, so the check is unknown and the warning
+    says so (not only that it may fail)."""
+    pool = {**FAKE_USDT_PAIR, "chainId": "polygon", "baseToken": {"address": SHIB, "symbol": "SHIB"}}
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": [pool]}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    w = _unverifiable_warning(env)
+    assert "It reads unknown if those give no liquidity or no market cap" in w
+    assert "verified by hand" in w
+
+
+_UNVERIFIABLE_POLYGON = {**FAKE_USDT_PAIR, "chainId": "polygon", "baseToken": {"address": SHIB, "symbol": "SHIB"}}
+_UNFLAGGED_POLYGON = {  # not a major ticker: likely_fake False, yet its addresses are not verified on polygon either
+    "chainId": "polygon",
+    "pairAddress": "0x" + "f" * 40,
+    "baseToken": {"address": SHIB, "symbol": "SHIB"},
+    "quoteToken": {"address": "0x" + "a" * 40, "symbol": "XYZ"},
+    "liquidity": {"usd": 50_000.0},
+    "volume": {"h24": 20_000.0},
+    "marketCap": 10_000_000,
+}
+
+
+async def test_contract_risk_unverifiable_warning_states_fail_on_partial_exclusion():
+    """One unverifiable pool next to a small unflagged one: the ratio uses the unflagged pool only and fails; the
+    warning names that case and does not call the remaining pool verified."""
+    pairs = [_UNVERIFIABLE_POLYGON, _UNFLAGGED_POLYGON]
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": pairs}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    c = by_name(env["data"])["liquidity_to_mcap"]
+    assert c["verdict"] == "fail" and c["value"] == pytest.approx(0.005)
+    w = _unverifiable_warning(env)
+    assert w.startswith("1 pair(s) match the fake-ticker pattern")
+    assert "uses only the pools the pattern did not flag (their addresses are not verified on this chain either)" in w
+    assert "otherwise it can pass or fail, and a fail may be caused by the exclusion" in w
+    assert "checked pool" not in w
+
+
+async def test_contract_risk_unverifiable_market_cap_only_on_excluded_pool_is_unknown():
+    """A pool is left with liquidity, but only the excluded pool reported a market cap: market cap is taken from the
+    unexcluded pools alone, so the check is unknown even though a pool remains."""
+    remaining = {k: v for k, v in _UNFLAGGED_POLYGON.items() if k != "marketCap"}
+    pairs = [_UNVERIFIABLE_POLYGON, remaining]
+    srv = make_server(dex_handler=lambda req: httpx.Response(200, json={"pairs": pairs}))
+    env = await call(srv, "contract_risk", chain="polygon", address=SHIB)
+    assert by_name(env["data"])["liquidity_to_mcap"]["verdict"] == "unknown"
+    assert "It reads unknown if those give no liquidity or no market cap" in _unverifiable_warning(env)
 
 
 async def test_contract_risk_empty_result_and_error_codes():

@@ -129,6 +129,9 @@ def magnitude(metric: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
             "ratio_consistent_share": consistent / len(rows),
         }
     if metric == "liq_usd":  # daily liquidations (schema 45): no OHLC, long + short in USD
+        # A magnitude sanity check only: '.6' rows before 2025-03-07 are not comparable with later ones (nor with each
+        # other across ~2024-10-31) and '.A' levels across ~2026-04-13 may not be (schema 45 comment), so the
+        # whole-history median / max mix incomparable levels.
         totals = [r["liq_long_usd"] + r["liq_short_usd"] for r in rows]
         return {"total_usd_median": statistics.median(totals), "total_usd_max": max(totals), "zero_days": sum(1 for t in totals if t == 0)}
     closes = [r["close"] for r in rows]

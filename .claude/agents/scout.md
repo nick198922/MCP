@@ -12,7 +12,7 @@ This run is headless and its permissions are fixed. A denied Bash call means onl
 
 ## Before you write anything
 
-Read: `CLAUDE.md`, `docs/AGENTS.md` (vision and priorities), `docs/QUESTIONS.md` (owner answers), `docs/HANDOFF.md`, `docs/BACKLOG.md`, every report in `docs/verification/` and every card in `docs/ideas/`. Do not propose anything already tested or already carded unless you bring a materially different mechanism, and say how it differs.
+Read: `docs/AGENTS.md` (vision and priorities), `docs/QUESTIONS.md` (owner answers), `docs/HANDOFF.md`, `docs/BACKLOG.md` and the index `docs/knowledge/README.md` (`CLAUDE.md` is already loaded). There are hundreds of reports in `docs/verification/` and cards in `docs/ideas/`, too many to read whole: for each candidate idea, Grep both folders for its mechanism, instrument and key terms, and Read only the matches. Do not propose anything already tested or already carded unless you bring a materially different mechanism, and say how it differs.
 
 What our own backtests already showed (details in `docs/verification/`):
 - Chart patterns (range sweeps / SFP from video lectures): no edge after costs, out of sample.

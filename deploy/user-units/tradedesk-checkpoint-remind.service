@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: one-off reminder to the owner, review before the 30.11 checkpoint (docs/CHECKPOINT-2026-11-30.md)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

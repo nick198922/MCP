@@ -1,0 +1,2 @@
+- Стакани: інвентар історичних даних (Binance Vision `bookDepth`, Bybit, OKX, Hyperliquid, Deribit, Tardis, Kaiko, CoinAPI, наш колектор стін) — новий розділ «Історія стаканів» у `docs/knowledge/data-sources.md` з рекомендацією, що брати першим.
+- Рев'ю критика: `docs/reviews/2026-12-06-orderbook-inventory.md`; п. 1 картки `IDEA-20261206-orderbook-research` закрито.

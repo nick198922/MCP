@@ -17,6 +17,12 @@ and sell_tax: the worse verdict wins, a disagreement is reported, and without a 
 checks cannot pass. TAX_GAP_MAX (2 percentage points) is our own threshold. honeypot.is's holder sell fail-rate
 flags are a separate check of their own (holder_sell_fail_rate), with the source's own severity.
 
+`cross_check_source` adds Etherscan V2 (contract/getsourcecode) as a second source for open_source, with the same
+rule: the worse verdict wins and pass vs fail is a disagreement. Only Etherscan's explicit answer counts: verified
+source passes, its "not verified" answer fails, anything else is unknown. It covers the queried address only (for a
+proxy, the proxy's own code, not the implementation). Without an Etherscan answer (no key, request failed) the check
+keeps the GoPlus verdict, as before the cross-check, and says so in `detail` and `sources`.
+
 `assess_solana` reads GoPlus's Solana schema with the same thresholds and rules: the SPL token-program powers that
 can block a sale or dilute holders (non-transferable, frozen by default, freeze / mint / close authority, permanent
 delegate, transfer hook, transfer fee and the authorities that can change them) replace the EVM contract flags;
@@ -31,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .dex import clean_text, num
+from .evm import NOT_VERIFIED_ABI
 
 TAX_MAX = 0.05  # course: buy/sell tax <= 5 %
 LIQ_MCAP_MIN = 0.10  # course: liquidity >= 10 % of market cap
@@ -337,26 +344,29 @@ def _liquidity_check(liquidity_usd: float | None, market_cap_usd: float | None) 
     ratio = liquidity_usd / market_cap_usd
     verdict = "pass" if ratio >= LIQ_MCAP_MIN else "fail"
     detail = (
-        "DEX pool liquidity on this chain / market cap (DexScreener), likely-fake pairs excluded; "
+        "DEX pool liquidity on this chain / market cap (DexScreener), likely-fake and unverifiable pairs excluded; "
         "tokens that trade mainly on CEX fail it by design"
     )
     return _check("liquidity_to_mcap", verdict, "red_flag", round(ratio, 6), thr, detail)
 
 
-def liquidity_from_pairs(pairs: list[dict[str, Any]], address: str) -> tuple[float | None, float | None, int]:
-    """(total liquidity USD, market cap USD, likely-fake pairs excluded) over parsed DexScreener pairs where
-    `address` is the base token.
+def liquidity_from_pairs(pairs: list[dict[str, Any]], address: str) -> tuple[float | None, float | None, int, int]:
+    """(total liquidity USD, market cap USD, likely-fake pairs excluded, unverifiable pairs excluded) over parsed
+    DexScreener pairs where `address` is the base token.
 
-    Pairs flagged `likely_fake` (fake-ticker pools) are left out of both numbers: their liquidity and price are
-    not real. Market cap is the largest one reported (the same token, so they should agree); None when nothing
-    is reported.
+    Pairs flagged `likely_fake` True (fake-ticker pools) are left out of both numbers: their liquidity and price are
+    not real. Pairs with `likely_fake` None (the fake-ticker pattern where no canonical address is listed for that
+    ticker on that chain, so the address could not be checked) are left out too: unchecked liquidity must not earn a pass. Market cap is the
+    largest one reported (the same token, so they should agree); None when nothing is reported.
     """
     a = address.lower()
     mine = [p for p in pairs if (p.get("base_token") or {}).get("address", "").lower() == a]
-    real = [p for p in mine if not p.get("likely_fake")]
+    n_fake = sum(1 for p in mine if p.get("likely_fake") is True)
+    n_unverifiable = sum(1 for p in mine if p.get("likely_fake", False) is None)
+    real = [p for p in mine if p.get("likely_fake", False) is False]
     liqs = [p["liquidity_usd"] for p in real if p.get("liquidity_usd") is not None]
     caps = [p["market_cap_usd"] for p in real if p.get("market_cap_usd") is not None]
-    return (sum(liqs) if liqs else None), (max(caps) if caps else None), len(mine) - len(real)
+    return (sum(liqs) if liqs else None), (max(caps) if caps else None), n_fake, n_unverifiable
 
 
 def _fake_token_value(v: Any) -> Any:
@@ -851,3 +861,79 @@ def cross_check(result: dict[str, Any], second: dict[str, Any] | None) -> dict[s
     if second is not None:
         src |= {k: second.get(k) for k in ("simulation_success", "risk", "risk_level", "flags")}
     return {**result, **_summary(checks), "checks": checks, "second_source": src}
+
+
+# ---------- second source for open_source: Etherscan V2 verified source ----------
+
+
+def parse_etherscan_source(item: Any) -> dict[str, Any]:
+    """Etherscan contract/getsourcecode item -> {'verified': True / False / None, 'proxy', 'implementation'}.
+
+    True needs a non-empty SourceCode with an ABI other than Etherscan's "Contract source code not verified" text;
+    False needs exactly that text with an empty SourceCode (Etherscan's own "not verified" answer); any other shape
+    is None (unknown), never read as either. `proxy` and `implementation` are Etherscan's own proxy detection of the
+    queried address; the implementation's source is not looked up here."""
+    it = item if isinstance(item, dict) else {}
+    code, abi = it.get("SourceCode"), it.get("ABI")
+    has_code = isinstance(code, str) and bool(code.strip())
+    if has_code and isinstance(abi, str) and abi.strip() and abi.strip() != NOT_VERIFIED_ABI:
+        verified: bool | None = True
+    elif not has_code and isinstance(code, str) and isinstance(abi, str) and abi.strip() == NOT_VERIFIED_ABI:
+        verified = False
+    else:
+        verified = None
+    return {"verified": verified, "proxy": _flag(it.get("Proxy")), "implementation": _addr(it.get("Implementation"))}
+
+
+def _etherscan_verdict(es: dict[str, Any]) -> tuple[str, str]:
+    v = es.get("verified")
+    if v is None:
+        return "unknown", "Etherscan answered, but not in a shape read as verified or not verified"
+    if v is False:
+        return "fail", "Etherscan: source of this address is not verified"
+    detail = "Etherscan: source of this address is verified"
+    if es.get("proxy") is True:
+        impl = es.get("implementation") or "not reported"
+        detail += f"; it is a proxy (implementation {impl}), whose own source is not checked here"
+    return "pass", detail
+
+
+def cross_check_source(result: dict[str, Any], es: dict[str, Any] | None) -> dict[str, Any]:
+    """A new result where open_source takes the worse verdict of GoPlus is_open_source and Etherscan's verified
+    source (`es` = parse_etherscan_source(...), or None when Etherscan gave no answer: no key or a failed request).
+    An Etherscan pass never upgrades a GoPlus verdict; pass vs fail is a disagreement. Without an Etherscan answer
+    the GoPlus verdict stands, as before this cross-check, and `sources.etherscan` is unknown. Adds
+    `source_verification` with Etherscan's answer and the disagreements."""
+    checks, disagreements = [], []
+    for c in result["checks"]:
+        if c["name"] == "open_source":
+            g, gv = c["verdict"], c["value"]
+            if es is None:
+                e, ev = "unknown", None
+                detail = (
+                    f"GoPlus: {c['detail']}; Etherscan gave no answer (no API key or the request failed, see missing), "
+                    "so this rests on GoPlus alone"
+                )
+                merged, value = g, gv
+            else:
+                ev = es.get("verified")
+                e, ed = _etherscan_verdict(es)
+                by_es = _RANK[e] > _RANK[g]
+                merged, value = (e, ev) if by_es else (g, gv)
+                if by_es:
+                    detail = f"verdict from {ed}; GoPlus: {g} ({c['detail']}); the worse verdict of the two is kept"
+                else:
+                    detail = f"verdict from GoPlus: {c['detail']}; {ed} ({e}); the worse verdict of the two is kept"
+                if {g, e} == {"pass", "fail"}:
+                    disagreements.append({"check": "open_source", "goplus": [g, gv], "etherscan": [e, ev]})
+            c = {
+                **c,
+                "verdict": merged,
+                "value": value,
+                "detail": detail,
+                "sources": {"goplus": {"verdict": g, "value": gv}, "etherscan": {"verdict": e, "value": ev}},
+            }
+        checks.append(c)
+    info: dict[str, Any] = {"provider": "etherscan", "available": es is not None, "disagreements": disagreements}
+    info |= {k: (es or {}).get(k) for k in ("verified", "proxy", "implementation")}
+    return {**result, **_summary(checks), "checks": checks, "source_verification": info}

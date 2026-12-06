@@ -3,6 +3,7 @@ scripts/coingecko_universe.py on a temporary CSV."""
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -174,12 +175,12 @@ def test_dominance_from_history_then_snapshot() -> None:
 def test_perp_id_map_keeps_only_price_checked() -> None:
     rows = [
         PerpMapRow("BTC", "bitcoin", "binance", "price_ok"),
-        PerpMapRow("hype", "hyperliquid", "hyperliquid", "price_ok_current"),
+        PerpMapRow("hype", "hyperliquid", "hl_or_bybit", "price_ok_current"),
         PerpMapRow("ABC", "abc-coin", "binance", "top1000_symbol"),
         PerpMapRow("BAD", "bad-coin", "binance", "mismatch"),
         PerpMapRow("OLD", "old-coin", "binance", "no_binance_klines"),
         PerpMapRow("DUP", "dup-one", "binance", "price_ok"),
-        PerpMapRow("DUP", "dup-two", "bybit", "price_ok_current"),
+        PerpMapRow("DUP", "dup-two", "hl_or_bybit", "price_ok_current"),
         PerpMapRow("NOID", "", "binance", "price_ok"),
         PerpMapRow("BROKEN", None, None, None),  # a short CSV row
         PerpMapRow(None, "x-coin", "binance", "price_ok"),
@@ -189,11 +190,97 @@ def test_perp_id_map_keeps_only_price_checked() -> None:
 
 
 def test_read_perp_map_counts_short_rows(tmp_path: Path) -> None:
+    # synthetic rows in the real file's layout: lower-case bases, venues binance / hl_or_bybit
     p = tmp_path / "perp_universe.csv"
-    p.write_text("base,cg_id,venue,mapping\nBTC,bitcoin,binance,price_ok\nBROKEN\nETH,,binance,price_ok\n")
+    p.write_text(
+        "base,cg_id,venue,mapping\nbtc,bitcoin,binance,price_ok\nBROKEN\neth,,binance,price_ok\n"
+        "abc,abc-coin,binance,top1000_symbol\nhype,hyperliquid,hl_or_bybit,price_ok_current\n"
+    )
     rows, bad = script.read_perp_map(p)
     assert bad == 2
-    assert cu.perp_id_map(rows) == {"BTC": "bitcoin"}
+    assert cu.perp_id_map(rows) == {"BTC": "bitcoin", "HYPE": "hyperliquid"}
+    assert cu.perp_id_map(rows, venue="binance") == {"BTC": "bitcoin"}
+
+
+# Made-up values (nothing copied from the licensed files) in the real files' layout (checked 2026-12-03): %g numbers, empty cells, Monday dates in weekly.csv.
+WEEKLY = (
+    "id,date,mcap_usd,price_usd,volume_usd\n"
+    "_global,2024-01-01,1e+12,1e+12,5e+10\n"
+    "bitcoin,2024-01-01,7e+11,11111.1,1.11111e+10\n"
+    "ethereum,2024-01-01,2e+11,2222.22,\n"
+    "deadcoin,2024-01-01,,0.0111,111111\n"
+)
+DAILY = "id,date,mcap_usd,price_usd\nbitcoin,2024-01-02,7.01e+11,11122\nethereum,2024-01-02,2.01e+11,2233.5\n"
+
+
+def test_read_points_real_format(tmp_path: Path) -> None:
+    p = tmp_path / "weekly.csv"
+    p.write_text(WEEKLY + "broken,not-a-date,1,1,1\n")
+    pts, bad = script.read_points(p)
+    assert bad == 1
+    by = {x.coin_id: x for x in pts}
+    assert by["bitcoin"] == CapPoint("bitcoin", MON, 7e11, 11111.1)
+    assert by["ethereum"].mcap_usd == pytest.approx(2e11)  # empty volume cell: not needed, not an error
+    assert by["deadcoin"].mcap_usd is None and by["deadcoin"].price_usd == pytest.approx(0.0111)
+    only, bad2 = script.read_points(p, ids={cu.GLOBAL_ID, "bitcoin"})
+    assert {x.coin_id for x in only} == {cu.GLOBAL_ID, "bitcoin"} and bad2 == 0
+
+
+def test_collector_days_never_reads_todays_row() -> None:
+    today = date(2026, 12, 3)
+    assert cu.collector_days(today - timedelta(days=5), today) == (CUT - timedelta(days=1), today - timedelta(days=6))
+    assert cu.collector_days(today, today) == (CUT - timedelta(days=1), today - timedelta(days=1))
+    # a date after today: capped at yesterday's row (point day = today), not today's partial one
+    assert cu.collector_days(today + timedelta(days=3), today) == (CUT - timedelta(days=1), today - timedelta(days=1))
+    lo, hi = cu.collector_days(CUT - timedelta(days=30), today)
+    assert lo > hi  # before the cutover: nothing to read
+
+
+def _store(path: Path, days: list[date]) -> None:
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE supply_snapshot (day TEXT, coin_id TEXT, ts INTEGER, market_cap REAL, price REAL, circulating_supply REAL)")
+    con.execute("CREATE TABLE global_snapshot (day TEXT, ts INTEGER, total_market_cap REAL, btc_dominance REAL, eth_dominance REAL)")
+    for d in days:
+        con.execute("INSERT INTO supply_snapshot VALUES (?, 'bitcoin', ?, 1.2e12, 60000, 2e7)", (d.isoformat(), _ts(d, 23, 20)))
+        con.execute("INSERT INTO global_snapshot VALUES (?, ?, 2e12, 0.6, 0.1)", (d.isoformat(), _ts(d, 23, 20)))
+    con.commit()
+    con.close()
+
+
+def test_read_snapshots_skips_todays_partial_row(tmp_path: Path) -> None:
+    today = date(2026, 12, 3)
+    db = tmp_path / "store.sqlite"
+    _store(db, [CUT - timedelta(days=2), CUT - timedelta(days=1), today - timedelta(days=1), today])
+    rows, why = script.read_snapshots(str(db), today + timedelta(days=3), today)
+    assert why is None
+    got = sorted({cu.snapshot_point_day(r.ts) for r in rows})
+    assert got == [CUT, today]  # CUT-1's row is the point of CUT; today's row (point today+1) is not read
+    assert len(rows) == 4  # two days x (supply + global)
+    assert script.read_snapshots(str(tmp_path / "none.sqlite"), today, today) == ([], "missing")
+
+
+def test_main_daily_dominance_from_weekly_and_labels(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "weekly.csv").write_text(WEEKLY)
+    (tmp_path / "daily.csv").write_text(DAILY)
+    db = tmp_path / "store.sqlite"
+    _store(db, [CUT - timedelta(days=1), CUT + timedelta(days=1)])
+    args = ["--dir", str(tmp_path), "--db", str(db), "--top", "5"]
+    # daily.csv has no _global row: dominance is the weekly ratio (7e11 / 1e12), within the weekly 7-day limit
+    assert script.main(["--date", "2024-01-03", "--daily", *args], today=date(2026, 12, 3)) == 0
+    out = capsys.readouterr().out
+    assert "daily.csv: 2 rows, 0 unparsed, 2 coins, days 2024-01-02..2024-01-02, 0 without mcap, 0 without price" in out
+    assert "collector: not used (date before 2026-11-02)" in out
+    assert "dominance on 2024-01-01 (history): BTC 0.7000  ETH 0.2000" in out
+    # a date after today: a note, and today's row is not read (the snapshot of CUT+1 = point CUT+2 is today's row)
+    today = CUT + timedelta(days=1)
+    assert script.main(["--date", (CUT + timedelta(days=5)).isoformat(), *args], today=today) == 0
+    out = capsys.readouterr().out
+    assert f"is after today ({today} UTC)" in out
+    assert f"collector points {CUT}..{today}: 2 rows read, 1 coin x day points (1 coins, 1 with circulating supply), 1 global days" in out
+    assert f"dominance on {CUT} (snapshot): BTC 0.6000" in out
+    # --daily after the cutover: dominance of the weekly + snapshot merge comes from the snapshot
+    assert script.main(["--date", (CUT + timedelta(days=2)).isoformat(), "--daily", *args], today=date(2026, 12, 3)) == 0
+    assert f"dominance on {CUT + timedelta(days=2)} (snapshot): BTC 0.6000" in capsys.readouterr().out
 
 
 def _ts(d: date, hh: int, mm: int = 0) -> int:

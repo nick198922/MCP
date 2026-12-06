@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: Claude's review of held pull requests (demo trader, merge rules)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

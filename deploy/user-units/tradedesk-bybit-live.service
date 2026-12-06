@@ -3,6 +3,7 @@ Description=tradedesk: owner's live Bybit positions for the dashboard tab «По
 # No key on this machine -> nothing runs. The key file is root:tradedesk 0640 (scripts/server/bybit-key.sh); the script
 # checks that the key is read-only and calls only GET endpoints. Refreshes the file every 10 s for 55 s, then exits.
 ConditionPathExists=/etc/tradedesk-bybit.env
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

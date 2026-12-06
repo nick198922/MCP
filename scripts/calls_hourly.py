@@ -6,14 +6,19 @@ CALLS.csv columns (extra columns are ignored): id, utc (YYYY-MM-DDTHH:MM, the mo
 side (long|short), entry_low, entry_high ("mkt" = market at the next bar's open), stop (a price, or LOW / HIGH = beyond
 the extreme of the 24 h before the call), tp1, setup, evaluable (y = entry and stop, p = entry only, n = skip), symbol
 (optional "venue:SYMBOL" override), entry_type (mkt | limit, as the author worded it; empty = a single price within
-0.5 % of the market is taken as market), cancel_utc (optional: the author withdrew a resting limit then; the entry stays a
-limit and an unfilled call ends there), author_r, author_depo_pct (what the author reported, optional).
+0.5 % of the market is taken as market; any other value, e.g. stop, in a y/p row stops the run before any network
+access, naming the rows, and nothing is written), cancel_utc (optional: the author withdrew a resting limit then; the
+entry stays a limit and an unfilled call ends there), author_r, author_depo_pct (what the author reported, optional).
 
 Bars: 1h perps from Binance USD-M, Bybit, Gate, MEXC, OKX, Bitget, then KuCoin spot and Hyperliquid; cached in
 ~/.cache/tradedesk-agents/calls-1h. Replay rules: src/tradedesk/analytics/trade_replay.py. A zone enters at its near edge (long: top, short: bottom),
 as in the daily tracker (docs/calls); a single entry price within 0.5 % of the market at the call is a market order
 (authors quote the current price rounded). A call whose market has no bar within 2 h of the call (listed later) or whose
 entry is more than 50 % away from the first open (another token under the same ticker) is reported as no_data.
+There is no stop-entry type: entry_type=stop is rejected (see above), but a breakout call (long on a break above the
+market, short on a break below) with entry_type empty or limit is still replayed as a limit and filled at the first open
+without its trigger (stopped_before, -1R, if the stop lies between the market and the entry); check all breakout rows by
+hand.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ H = 3_600_000
 FILL_H, HOLD_H, COST = 72, 168, 0.0014
 M = 60_000
 MKT_TOL = 0.005  # a single entry price this close to the market is a market order
+ENTRY_TYPES = ("", "mkt", "limit")  # anything else in a replayed row stops the run (there is no stop-entry type here)
 CACHE = Path.home() / ".cache/tradedesk-agents/calls-1h"
 VENUES = ("binanceusdm", "bybit", "gate", "mexc", "okx", "bitget")
 ALIASES = {"XAU": ["XAU", "PAXG"], "FARTCOIN": ["FARTCOIN"], "SPX": ["SPX"], "PEPE": ["1000PEPE"], "BONK": ["1000BONK"]}
@@ -141,6 +147,18 @@ def plan(row: dict, bars: list[Bar], start: int) -> tuple[float | None, float | 
     return entry, stop, _f(row.get("tp1", ""))
 
 
+def bad_entry_types(rows: list[dict]) -> list[str]:
+    """``id='value'`` of every row that would be replayed (evaluable y or p) with an ``entry_type`` other than
+    "", "mkt" or "limit" (surrounding whitespace ignored). Such a value (e.g. ``stop`` from the daily tracker) would
+    otherwise be replayed as a limit."""
+    bad = []
+    for n, row in enumerate(rows, start=2):  # line 1 is the header
+        kind = (row.get("entry_type") or "").strip()
+        if row.get("evaluable") in ("y", "p") and kind not in ENTRY_TYPES:
+            bad.append(f"{row.get('id') or f'line {n}'}={kind!r}")
+    return bad
+
+
 def fill_window(row: dict, start: int) -> int | None:
     """How long a limit may wait when the author withdrew it (``cancel_utc``), capped at FILL_H; None if not withdrawn."""
     c = (row.get("cancel_utc") or "").strip()
@@ -163,7 +181,8 @@ def summarise(results: list[tuple[dict, Replay, str, float | None, float | None,
     out = ["# Заклики на годинних свічках: підсумок", ""]
     out.append(
         f"Правила: вхід — ліміт на ближньому краї зони (чекаємо {FILL_H} год; година заклику — хвилинні свічки; одна ціна в межах 0.5 % від ринку = вхід за ринком), стоп від "
-        f"бару входу, перша ціль з наступного бару, обидва в одному барі = стоп, вихід за часом через {HOLD_H} год; "
+        f"бару входу, перша ціль з наступного бару, обидва в одному барі = стоп, ліміт, бар заповнення якого відкрився вже за "
+        f"стопом, = стоп до входу (−1R), вихід за часом через {HOLD_H} год; "
         f"R — від запланованого ризику; витрати {COST * 100:.2f} % за коло."
     )
     out.append("")
@@ -174,7 +193,7 @@ def summarise(results: list[tuple[dict, Replay, str, float | None, float | None,
         rn = [r.r_net for _, r in rows]
         lo, hi = boot_ci(rn) if len(rn) >= 5 else (float("nan"), float("nan"))
         st = {k: sum(r.status == k for _, r in rows) for k in ("target", "stop", "time")}
-        st["stop"] += sum(r.status == "breakeven" for _, r in rows)
+        st["stop"] += sum(r.status in ("breakeven", "stopped_before") for _, r in rows)
         return [
             f"| {title} | {len(rows)} | {st['target']} | {st['stop']} | {st['time']} | "
             f"{sum(x > 0 for x in rn) / len(rn) * 100:.0f} % | {statistics.fmean(rn):+.2f} | [{lo:+.2f}; {hi:+.2f}] | "
@@ -271,6 +290,12 @@ def main() -> None:
     a = ap.parse_args()
     with a.calls.open(encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
+    bad = bad_entry_types(rows)
+    if bad:  # before any network access; nothing is written
+        raise SystemExit(
+            f"{a.calls}: entry_type must be empty, 'mkt' or 'limit' in rows with evaluable y/p "
+            "(the hourly replay has no stop/breakout entry; check such calls by hand and set evaluable=n): " + ", ".join(bad)
+        )
     res = asyncio.run(run(rows))
     cols = [
         "id",

@@ -1,6 +1,7 @@
 [Unit]
 Description=tradedesk: weekly paper copy vs vault report to the demo topic (scripts/copy_vaults.py report --tg)
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/copy-vaults.on
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

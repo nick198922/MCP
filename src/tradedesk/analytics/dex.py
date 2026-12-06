@@ -88,6 +88,29 @@ CANONICAL_TOKENS: dict[str, frozenset[str]] = {
         }
     ),
 }  # fmt: skip
+# MAJOR_SYMBOLS whose canonical address each chain's list above actually holds. A ticker outside its chain's set
+# cannot be checked there (e.g. DAI or USDT on base, LINK or DOGE on ethereum), so a thin pool wearing it is
+# unverifiable, not fake. Natural equivalents count only where the matching contract is listed: ETH/WETH where a
+# WETH (or bsc's ETH) contract is, BTC/WBTC where a WBTC contract is (BTC alone for bsc's BTCB), SOL/WSOL, BNB/WBNB.
+# cbBTC is not in MAJOR_SYMBOLS and covers nothing, so BTC/WBTC on base are not covered. Kept conservative on
+# purpose: a symbol listed here turns a thin non-canonical pool into True.
+CANONICAL_SYMBOLS: dict[str, frozenset[str]] = {
+    "solana": frozenset({"SOL", "WSOL", "USDC", "USDT", "BTC", "WBTC", "ETH", "WETH"}),
+    "ethereum": frozenset({"ETH", "WETH", "USDC", "USDT", "BTC", "WBTC", "DAI"}),
+    "base": frozenset({"ETH", "WETH", "USDC"}),
+    "bsc": frozenset({"BNB", "WBNB", "USDT", "USDC", "ETH", "BTC"}),
+    "arbitrum": frozenset({"ETH", "WETH", "USDC", "USDT", "BTC", "WBTC"}),
+}  # fmt: skip
+
+
+# DexScreener reports a chain's native coin (not a token contract) at the zero address, e.g. native ETH in Uniswap v4
+# pools. No contract can be deployed there, so it cannot be an impostor; but DexScreener's label for it is chain-blind
+# (live 2026-12-05: avalanche showed "ETH"/"Ether" at ~$5.3, i.e. native AVAX). So the zero address counts as the real
+# asset only under the chain's own native ticker, on the chains where live pools showed it so labelled: ethereum and
+# base "ETH", bsc "BNB". Any other ticker there (e.g. "USDC" or "WETH" at 0x0) is checked as before; arbitrum is left
+# out (no zero-address pool seen there), and chains without a canonical list stay null.
+ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+NATIVE_AT_ZERO: dict[str, str] = {"ethereum": "ETH", "base": "ETH", "bsc": "BNB"}
 
 
 def is_canonical(chain: str, address: str) -> bool:
@@ -95,6 +118,12 @@ def is_canonical(chain: str, address: str) -> bool:
     if a.lower().startswith("0x"):
         a = a.lower()
     return a in CANONICAL_TOKENS.get(chain.strip().lower(), frozenset())
+
+
+def is_native_at_zero(chain: str, symbol: str, address: str) -> bool:
+    """The chain's native coin as DexScreener reports it: the zero address under that chain's native ticker."""
+    native = NATIVE_AT_ZERO.get(chain.strip().lower())
+    return native is not None and symbol.strip().upper() == native and address.strip().lower() == ZERO_ADDRESS
 
 
 # A major-ticker pool with at least this much liquidity is implausible when 24h volume / liquidity is below
@@ -156,26 +185,38 @@ def likely_fake(
     *,
     chain: str = "",
     address: str = "",
-) -> tuple[bool, str | None]:
+) -> tuple[bool | None, str | None]:
     """Flag a token whose symbol imitates a major asset but whose pool liquidity/volume ratio is implausible.
 
-    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged.
+    Tokens at a canonical address (`CANONICAL_TOKENS`) are never flagged, nor is the native coin at the zero address
+    under its chain's native ticker (`NATIVE_AT_ZERO`: ETH on ethereum and base, BNB on bsc). A pool that matches the pattern gets None
+    (the address could not be checked, so neither fake nor real) on a named chain without a canonical list, and on a
+    listed chain whose list has no address for that ticker (`CANONICAL_SYMBOLS`, e.g. LINK on ethereum, DAI on base),
+    whatever `address` is: a genuine token there would otherwise be called fake. An empty `chain` means "chain not
+    given": the bare ticker/turnover rule applies (True), as when `address` is empty for a ticker the chain's list
+    covers.
     """
     sym = symbol.strip().upper()
     if sym not in MAJOR_SYMBOLS:
         return False, None
-    if address and is_canonical(chain, address):
+    if address and (is_canonical(chain, address) or is_native_at_zero(chain, sym, address)):
         return False, None
     if liquidity_usd is None or liquidity_usd < MIN_LIQUIDITY_USD:
         return False, None
     vol = volume_24h_usd or 0.0
     turnover = vol / liquidity_usd
-    if turnover < MAX_TURNOVER:
-        return True, (
-            f"symbol {sym} matches a major asset but 24h volume is {turnover:.4%} of ${liquidity_usd:,.0f} liquidity "
-            f"(< {MAX_TURNOVER:.0%}); verify the token address"
-        )
-    return False, None
+    if turnover >= MAX_TURNOVER:
+        return False, None
+    pattern = (
+        f"symbol {sym} matches a major asset but 24h volume is {turnover:.4%} of ${liquidity_usd:,.0f} liquidity (< {MAX_TURNOVER:.0%})"
+    )
+    c = chain.strip().lower()
+    if c and c not in CANONICAL_TOKENS:
+        return None, f"{pattern}; no canonical token list for chain {c!r}, so the address could not be checked; verify it by hand"
+    if c and sym not in CANONICAL_SYMBOLS.get(c, frozenset()):
+        why = f"no canonical address for {sym} on chain {c!r} in our list, so the address could not be checked"
+        return None, f"{pattern}; {why}; verify it by hand"
+    return True, f"{pattern}; verify the token address"
 
 
 def parse_pair(raw: dict[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
@@ -198,11 +239,20 @@ def parse_pair(raw: dict[str, Any], now: datetime | None = None) -> dict[str, An
     quote_addr = clean_text(quote.get("address"), 100)
     quote_symbol = clean_text(quote.get("symbol"), 20)
     # Either side can be the impostor (e.g. a pool X / fake "SOL"); checked against canonical addresses.
-    fake, reason = likely_fake(symbol, liquidity_usd, volume_24h, chain=chain_id, address=base_addr)
-    if not fake:
-        fake, reason = likely_fake(quote_symbol, liquidity_usd, volume_24h, chain=chain_id, address=quote_addr)
-        if fake:
-            reason = f"quote token: {reason}"
+    # True on either side wins, then None (unverifiable), then False.
+    base_fake, base_reason = likely_fake(symbol, liquidity_usd, volume_24h, chain=chain_id, address=base_addr)
+    quote_fake, quote_reason = likely_fake(quote_symbol, liquidity_usd, volume_24h, chain=chain_id, address=quote_addr)
+    if quote_reason is not None:
+        quote_reason = f"quote token: {quote_reason}"
+    fake: bool | None = False
+    reason: str | None = None
+    for verdict in (True, None):
+        if base_fake is verdict:
+            fake, reason = base_fake, base_reason
+            break
+        if quote_fake is verdict:
+            fake, reason = quote_fake, quote_reason
+            break
     pct24 = num(chg.get("h24"))
     created_ms = num(raw.get("pairCreatedAt"))
     created = None
@@ -252,6 +302,7 @@ def summarise_pairs(rows: list[Any], *, chain: str | None = None, limit: int = 2
     return {
         "pairs_total": total,
         "pairs_returned": min(total, limit),
-        "likely_fake_count": sum(1 for p in pairs if p["likely_fake"]),
+        "likely_fake_count": sum(1 for p in pairs if p["likely_fake"] is True),
+        "likely_fake_unverifiable_count": sum(1 for p in pairs if p["likely_fake"] is None),
         "pairs": pairs[:limit],
     }

@@ -116,8 +116,23 @@ def test_an_option_past_its_expiry_is_out_of_rule_2_and_named_for_closing():
     assert statuses(out)["2"] == "✓ виконано" and "разом з цією $180 при межі $300 (відкритих у журналі 1)" in out
     lines = out.split("\n")
     i = next(n for n, x in enumerate(lines) if x.startswith("Правило 2"))
-    assert lines[i + 1] == "Прострочені в журналі, закрийте: id 422 (опціони після експірації, у ризик правила 2 не входять)."
+    tail = " (опціони після експірації, у ризик правила 2 не входять)."
+    assert lines[i + 1] == "Прострочені в журналі, закрийте: id 422" + tail
     assert "Прострочені" not in rp.build_reply(check, NOW, [live])
+    # dozens of stale rows: the reply names the first 10 ids and counts the rest
+    stale = [_row(100 + i, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0) for i in range(12)]
+    exp = [x for x in rp.build_reply(check, NOW, stale).split("\n") if x.startswith("Прострочені")]
+    assert exp == [f"Прострочені в журналі, закрийте: id {', '.join(str(100 + i) for i in range(10))} …ще 2{tail}"]
+
+
+def test_the_planned_option_is_never_listed_as_expired():
+    # the parser refuses a symbol delivered at or before now and an 'expiry' below 0.001 h (3.6 s from the whole
+    # second), so the planned row's delivery is always after now, even at a fractional second
+    now = NOW + 0.999
+    for text in ("/check BTC call premium 80 expiry 0.001h", "/check BTC-27OCT26-90000-C premium 80"):
+        risk = rp.evaluate(rp.parse_check_command(text, now)["check"], now, [])["risk"]
+        assert risk["expired"] == [] and risk["n_open"] == 1
+    assert rp.parse_check_command("/check BTC-25OCT26-90000-C premium 80", NOW)["error"] == "option_expired"  # 08:00 < 10:00
 
 
 def test_rule_4_48h_pause_after_a_big_loss_day():
@@ -164,10 +179,180 @@ def test_rule_3_alt_notional_half_with_the_open_alts():
     assert "3" not in statuses(out) and "Правило 3" not in out and "2 і 4 — за реальними угодами журналу" in out
 
 
+def _line(out, n):
+    return next((x for x in out.split("\n") if x.startswith(f"Правило {n} ")), None)
+
+
+def _reply(text, journal):
+    return rp.build_reply(rp.parse_check_command(text, NOW)["check"], NOW, journal)
+
+
+def test_rule_3_liquidation_half_with_liq():
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 150", [])
+    assert _line(out, 3) == (
+        "Правило 3 · ліквідація ≥ 2 × стоп від входу, номінал альтів ≤ 2 депозитів: ✓ виконано — ліквідація 150 ✓: "
+        "від входу 3 × відстані до стопу (треба ≥ 2 ×); альти ✓: номінал цієї $1 620; разом з відкритими в журналі "
+        "позиціями в альтах $1 620 при межі $20 000."
+    )
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✓ виконано: 1, 2, 3, 4, 5</b>"  # both halves passed
+    # exactly 2x passes; a hair closer is violated, and the multiple never reads as the limit itself
+    assert statuses(_reply("/check SOL long 180 stop 170 target 200 risk 90 liq 160", []))["3"] == "✓ виконано"
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 160.01", [])
+    assert statuses(out)["3"] == "✗ порушено" and "від входу 1.99 × відстані до стопу" in out
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✗ порушено: 3</b>"
+    # BTC: no notional half, the line shows for the liquidation alone; the disclaimer keeps "2 і 4"
+    out = _reply("/check BTC short 84000 stop 85000 target 80000 size 0.1 liq 85500", [])
+    assert _line(out, 3) == (
+        "Правило 3 · ліквідація ≥ 2 × стоп від входу: ✗ порушено — ліквідація 85 500 ✗: від входу 1.5 × відстані до стопу (треба ≥ 2 ×)."
+    )
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✗ порушено: 3</b>" and "2 і 4 — за реальними угодами журналу" in out
+    out = _reply("/check BTC long 84000 stop 83000 target 86000 size 0.1 liq 1.1", [])  # ~84 x the stop distance
+    assert statuses(out)["3"] == "✓ виконано" and "✓ виконано: 1, 2, 3, 4, 5" in out.split("\n")[0]
+
+
+def test_a_liquidation_pass_alone_never_passes_rule_3():
+    check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90 liq 150", NOW)["check"]
+    # the notional half unknown (no journal): rule 3 unknown, and with liq given it is in the verdict's unknown group
+    out = rp.build_reply(check, NOW, None)
+    assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ✓" in _line(out, 3) and "альти ?: " in _line(out, 3)
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ? невідомо: 2, 3, 4</b>"
+    # the notional half violated: rule 3 violated
+    doge = _row(1, "DOGE", "short", NOW - 5 * H, tags="[]", size=19000.0, entry=1.0, stop=1.001)
+    out = rp.build_reply(check, NOW, [doge])
+    assert statuses(out)["3"] == "✗ порушено" and "альти ✗: " in _line(out, 3) and "✗ порушено: 3" in out.split("\n")[0]
+    # no stop: the liquidation cannot be compared, unknown
+    out = _reply("/check SOL long 180 size 1 liq 150", [])
+    assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ?: без стопу відстані не порівняти — додайте stop" in out
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ? невідомо: 1, 2, 3, 5</b>"
+
+
+def test_with_liq_an_unknown_rule_3_is_never_hidden_behind_a_pass():
+    # review C 2026-12-05, note 2: the journal is read, but an open Hyperliquid import (its size an upper bound) puts
+    # the alt notional over the cap without proof, so the notional half is unknown; the liquidation half passes.
+    # Rules 1, 2, 4, 5 pass, so hiding 3 read as a clean «✓ виконано»
+    doge = _row(1, "DOGE", "short", NOW - 5 * H, size=18381.0, entry=1.0, stop=1.001)  # a Hyperliquid import by default
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 150", [doge])
+    assert statuses(out)["3"] == "? невідомо" and "ліквідація 150 ✓" in _line(out, 3)
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ? невідомо: 3</b>"
+    # without liq the same journal keeps rule 3 out of the verdict, as before
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90", [doge])
+    assert statuses(out)["3"] == "? невідомо" and out.split("\n")[0] == "<b>Перевірка перед угодою: ✓ виконано: 1, 2, 4, 5</b>"
+    assert rp.verdict_text({1: "ok", 3: "unknown"}) == "✓ виконано: 1"
+    assert rp.verdict_text({1: "ok", 3: "unknown"}, liq_given=True) == "? невідомо: 3"
+
+
+LIQ_HINT = "⚠ liq після thesis — це текст тези, ліквідацію не перевірено; поставте liq перед thesis."
+
+
+def test_a_liq_after_the_thesis_gets_a_hint():
+    # BTC: no rule 3 line at all, so without the hint nothing says the typed liquidation was ignored
+    check = rp.parse_check_command("/check BTC long 84000 stop 83000 target 86000 size 0.1 thesis пробій liq 81000", NOW)["check"]
+    assert check["liq"] is None and check["thesis"] == "пробій liq 81000"  # the parser is unchanged
+    out = rp.build_reply(check, NOW, [])
+    assert LIQ_HINT in out.split("\n") and _line(out, 3) is None
+    # an alt: right after the rule 3 line, which says the liquidation is not checked; the Ukrainian keyword too
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 thesis ліквідація 150", [])
+    lines = out.split("\n")
+    i = lines.index(_line(out, 3))
+    assert "ліквідацію не перевірено" in lines[i] and lines[i + 1] == LIQ_HINT
+    for text in (
+        "/check SOL long 180 stop 170 target 200 risk 90 liq 150 thesis liq 150",  # liq given
+        "/check SOL long 180 stop 170 target 200 risk 90 thesis ліквідація далеко",  # no number
+        "/check BTC call premium 80 expiry 5d thesis liq 1000",  # an option
+    ):
+        assert "liq після thesis" not in _reply(text, []), text
+
+
+def test_the_reply_with_the_hint_keeps_at_most_13_lines():
+    opt = '["telegram", "option"]'
+    old = _row(422, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0)  # expired line
+    sol = _row(7, "SOLUSDT", "long", NOW - 5 * H, tags='["bybit", "import", "linear"]', size=5.0, entry=185.0, stop=175.0)
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 thesis liq 150", [old, sol])  # rules 3, 6, 7, expired, hint
+    assert len(out.split("\n")) == 13 and LIQ_HINT in out.split("\n")
+
+
+def test_without_liq_rule_3_is_as_before():
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90", [])
+    assert _line(out, 3).startswith("Правило 3 · лише номінал альтів ≤ 2 депозитів, ліквідацію не перевірено: ✓ виконано — ")
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✓ виконано: 1, 2, 4, 5</b>"
+    ev = rp.evaluate(rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"], NOW, [])
+    assert ev["statuses"][3] == "unknown" and ev["notional"] == "ok" and ev["liq"] is None  # never ok without liq
+    assert _line(_reply("/check BTC long 84000 stop 83000 size 0.1", []), 3) is None
+
+
+def test_the_reply_with_liq_keeps_at_most_12_lines():
+    opt = '["telegram", "option"]'
+    old = _row(422, "BTC-17OCT26-110000-C", "long", NOW - 200 * H, tags=opt, size=0.1, entry=2500.0)  # expired line
+    sol = _row(7, "SOLUSDT", "long", NOW - 5 * H, tags='["bybit", "import", "linear"]', size=5.0, entry=185.0, stop=175.0)
+    out = _reply("/check SOL long 180 stop 170 target 200 risk 90 liq 150", [old, sol])  # rules 3, 6, 7 and the expired line
+    lines = out.split("\n")
+    assert len(lines) == 12 and all(_line(out, n) for n in (1, 2, 3, 4, 5, 6, 7, 8)) and lines[4].startswith("Прострочені")
+
+
+def test_a_bad_liq_is_refused_in_words(journal_db):
+    for text, phrase in (
+        ("/check SOL long 180 stop 170 liq 190", "ціна ліквідації з іншого боку від входу"),
+        ("/check BTC call premium 80 expiry 5d liq 1000", "liq — лише для лінійної угоди (перп), не для опціону"),
+        ("/check SOL long 180 stop 170 liq -1", "число має бути додатним"),
+    ):
+        out = rp.handle(text, journal_db, NOW)
+        assert out.startswith("❌ Перевірку не виконано: " + phrase) and "(поле liq)" in out and "liq 150" in out, text
+
+
+def test_rule_6_is_a_warning_for_an_alt_long_and_never_a_pass():
+    out = rp.build_reply(rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"], NOW, [])
+    assert _line(out, 6) == (
+        "Правило 6 · лонг в альті лише з причиною поза графіком (новина, перекіс funding, подія): ⚠ перевірте самі — "
+        "тези немає — причину не записано."
+    )
+    assert "6" not in statuses(out) and "6" not in out.split("\n")[0]  # not a status, not in the verdict
+    check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90 thesis перекіс funding <b>", NOW)["check"]
+    out = rp.build_reply(check, NOW, [])
+    assert "⚠ перевірте самі — теза записана — чи це причина поза графіком, код не оцінює." in _line(out, 6)
+    assert "виконано" not in _line(out, 6) and "<b>" not in out.split("\n", 1)[1]  # the thesis text is never echoed raw
+    # a short, BTC / ETH and options get no rule 6 line
+    for text in ("/check SOL short 180 size 1", "/check BTC long 84000 size 0.1", "/check BTC call premium 80 expiry 5d"):
+        assert _line(rp.build_reply(rp.parse_check_command(text, NOW)["check"], NOW, []), 6) is None, text
+
+
+def test_rule_7_averaging_into_an_open_losing_position():
+    sol = _row(7, "SOLUSDT", "long", NOW - 5 * H, tags='["bybit", "import", "linear"]', size=5.0, entry=185.0, stop=175.0)
+    check = rp.parse_check_command("/check SOL long 180 stop 170 target 200 risk 90", NOW)["check"]
+    out = rp.build_reply(check, NOW, [sol])
+    assert _line(out, 7) == (
+        "Правило 7 · лише «не усереднювати збиткову», «стоп не відсувати» не перевірено: ✗ порушено — "
+        "відкритий лонг #7 SOLUSDT за 185; вхід 180 гірший — це усереднення збиткової позиції."
+    )
+    assert out.split("\n")[0] == "<b>Перевірка перед угодою: ✗ порушено: 7</b>"
+    # adding at a better price: not a violation, and never "виконано" for the whole rule 7
+    out = rp.build_reply(rp.parse_check_command("/check SOL long 190 stop 180 target 210 risk 90", NOW)["check"], NOW, [sol])
+    assert _line(out, 7).startswith("Правило 7 · лише «не усереднювати збиткову», «стоп не відсувати» не перевірено: ✓ не усереднення")
+    assert "7" not in statuses(out) and "7" not in out.split("\n")[0] and "виконано" not in _line(out, 7)
+    # an open row without an entry: unknown, not in the verdict (half checked)
+    out = rp.build_reply(check, NOW, [{**sol, "entry": None}])
+    assert statuses(out)["7"] == "? невідомо" and "#7 SOLUSDT без ціни входу — не порівняти" in out
+    assert "7" not in out.split("\n")[0]
+    # nothing open on that asset and side, a paper row, an option: no rule 7 line
+    for journal, text in (
+        ([{**sol, "side": "short"}], "/check SOL long 180 size 1"),
+        ([{**sol, "tags": '["carry-paper"]'}], "/check SOL long 180 size 1"),
+        ([sol], "/check SOL-27NOV26-200-C premium 50"),
+    ):
+        assert _line(rp.build_reply(rp.parse_check_command(text, NOW)["check"], NOW, journal), 7) is None, text
+
+
+def test_rule_7_escapes_journal_symbols_and_counts_beyond_three():
+    # the journal's symbol is untrusted text: 'SOL/<b>&' is still the asset SOL (base_asset), shown escaped
+    bad = [_row(i, "SOL/<b>&", "long", NOW - H, tags="[]", entry=200.0 + i) for i in range(1, 6)]
+    out = rp.build_reply(rp.parse_check_command("/check SOL long 180 size 1", NOW)["check"], NOW, bad)
+    line = _line(out, 7)
+    assert "<b>" not in line and "#1 SOL/&lt;b&gt;&amp; за 201, #2" in line and "#4" not in line and "…ще 2;" in line
+
+
 def test_an_unreadable_journal_makes_rules_2_and_4_unknown(tmp_path):
     out = rp.handle("/check SOL long 180 stop 170 target 200 risk 90", tmp_path / "missing.sqlite", NOW)
-    assert statuses(out)["2"] == statuses(out)["3"] == statuses(out)["4"] == "? невідомо"
-    assert out.count("журнал не прочитано") == 3
+    assert statuses(out)["2"] == statuses(out)["3"] == statuses(out)["4"] == statuses(out)["7"] == "? невідомо"
+    assert out.count("журнал не прочитано") == 4  # rules 2, 3, 4 and 7's averaging half
     assert statuses(out)["1"] == "✓ виконано" and "? невідомо: 2, 4" in out.split("\n")[0]
     assert not (tmp_path / "missing.sqlite").exists()  # never created
 
@@ -180,6 +365,9 @@ def test_the_check_matches_the_trade_answer_on_the_same_line(journal_db, tmp_pat
             "SOL/USDT:USDT short 182.5 size 3",
             "BTC-27OCT26-90000-C long 1200 size 0.01 target 95000 thesis чому",
             "BTC-26OCT26-90000-P long 150 size 1",
+            "SOL long 180 size 3 stop 170 liq 150",
+            "BTC long 84000 size 0.1 stop 82000 liq 81000",
+            "AVAX long 29 size 1 liq 20",
         )
     ):
         other = tmp_path / f"trade{i}.sqlite"  # /trade writes its row: a fresh copy per line

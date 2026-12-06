@@ -21,6 +21,7 @@ FORBIDDEN = ("model_prob", "model_note", "model_iv", "model_expiry", "expiry_gap
 
 def full_db(path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(path)
+    con.execute("PRAGMA synchronous=OFF")  # a throwaway file: no fsync per DDL statement
     for v in sorted(MIGRATIONS):
         for sql in MIGRATIONS[v]:
             con.execute(sql)

@@ -45,6 +45,16 @@ def test_a_linear_trade_by_risk_or_by_size():
     assert c["risk"] is None and c["size"] is None and c["stop"] is None
 
 
+def test_liq_of_a_linear_trade_is_kept_out_of_the_journal_row():
+    c = ok("/check SOL long 180 stop 170 target 200 risk 90 liq 150")
+    assert c["liq"] == 150.0
+    assert as_journal_row(c, NOW) == as_journal_row(ok("/check SOL long 180 stop 170 target 200 risk 90"), NOW)
+    assert ok("/check SOL short 180 ліквідація 210 size 1")["liq"] == 210.0
+    assert ok("/check SOL long 180 stop 170")["liq"] is None and ok("/check BTC call premium 80 expiry 5d")["liq"] is None
+    c = ok("/check SOL long 180 stop 170 thesis liq 150")  # after the thesis: thesis text
+    assert c["liq"] is None and c["thesis"] == "liq 150"
+
+
 def test_the_journal_row_is_what_rules_check_reads():
     r = as_journal_row(ok("/check BTC call premium 80 expiry 36h"), NOW)
     assert (r["id"], r["status"], r["opened_ts"], r["size"], r["entry"], r["tags"]) == (CHECK_ID, "open", NOW, 1.0, 80.0, ["option"])
@@ -109,6 +119,18 @@ def test_bad_expiry_tokens(token):
         ("/check BTC-31OCT26-90000-C put premium 80", "kind_conflict"),
         ("/check call BTC-31OCT26-90000-P premium 80", "kind_conflict"),
         ("/check BTC call premium 80 expiry 2d thesis " + "x" * 1001, "thesis_too_long"),
+        ("/check SOL long 180 stop 170 liq 175 liq 150", "duplicate"),
+        ("/check SOL long 180 stop 170 liq 190", "liq_wrong_side"),
+        ("/check SOL long 180 stop 170 liq 180", "liq_wrong_side"),
+        ("/check SOL short 180 stop 190 liq 150", "liq_wrong_side"),
+        ("/check SOL long 180 stop 170 liq nan", "bad_number"),
+        ("/check SOL long 180 stop 170 liq -150", "bad_number"),
+        ("/check SOL long 180 stop 170 liq 0", "bad_number"),
+        ("/check SOL short 180 stop 190 liq 2e9", "bad_number"),
+        ("/check SOL short 180 stop 190 liq 2000000000", "bad_number"),
+        ("/check SOL long 180 stop 170 liq", "missing_value"),
+        ("/check BTC call premium 80 expiry 2d liq 1000", "liq_not_linear"),
+        ("/check BTC-27OCT26-90000-C premium 80 liq 1", "liq_not_linear"),
     ],
 )
 def test_errors(text, code):

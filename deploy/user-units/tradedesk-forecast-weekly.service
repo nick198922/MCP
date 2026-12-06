@@ -3,6 +3,7 @@ Description=tradedesk: weekly option ideas at Bybit prices + forecast-log line t
 # Off until this file exists: scripts/server/26-forecast-weekly-timer.sh creates it ("off" removes it). The directory
 # belongs to tradedesk, so any tradedesk process can flip it; not an owner-only switch (as for the brief, Q-20261021-1).
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/forecast-telegram.on
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: finish automatic merges, stuck pull requests to Telegram
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

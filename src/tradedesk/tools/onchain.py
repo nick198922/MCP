@@ -50,6 +50,19 @@ def _explain_no_goplus_data(b: Builder, rows: list[Any] | None, dex_chain: str) 
     )
 
 
+def _warn_unverifiable_liquidity(b: Builder, n: int) -> None:
+    """contract_risk: pools left out of liquidity_to_mcap because likely_fake is None (no canonical address listed)."""
+    if n:
+        b.warn(
+            f"{n} pair(s) match the fake-ticker pattern where no canonical address is listed for that ticker on this "
+            "chain (no list for the chain, or the list does not cover the ticker), so their quote/base "
+            "addresses could not be checked; they are excluded from liquidity_to_mcap, which uses only the pools the "
+            "pattern did not flag (their addresses are not verified on this chain either). It reads unknown if those "
+            "give no liquidity or no market cap; otherwise it can pass or fail, and a fail may be caused by the "
+            "exclusion. The check stays as reported until the excluded pools are verified by hand."
+        )
+
+
 async def _contract_risk_solana(rt: Runtime, b: Builder, address: str) -> dict[str, Any]:
     """contract_risk for an SPL mint: GoPlus solana/token_security + DexScreener liquidity (no honeypot.is)."""
     mint, err = cr.valid_solana_address(address)
@@ -63,9 +76,9 @@ async def _contract_risk_solana(rt: Runtime, b: Builder, address: str) -> dict[s
     if sec is None:
         _explain_no_goplus_data(b, rows, cr.SOLANA)
         return b.build(None, ok=False)
-    liq, mcap, n_fake = (None, None, 0)
+    liq, mcap, n_fake, n_unverifiable = (None, None, 0, 0)
     if rows is not None:
-        liq, mcap, n_fake = cr.liquidity_from_pairs(summarise_pairs(rows, chain=cr.SOLANA, limit=100)["pairs"], mint)
+        liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(summarise_pairs(rows, chain=cr.SOLANA, limit=100)["pairs"], mint)
     data = cr.assess_solana(sec["token"], liquidity_usd=liq, market_cap_usd=mcap)
     data["chain"] = cr.SOLANA
     data["address"] = mint
@@ -90,6 +103,7 @@ async def _contract_risk_solana(rt: Runtime, b: Builder, address: str) -> dict[s
         b.warn("GoPlus returned partial data (code 2); some checks may be unknown.")
     if n_fake:
         b.warn(f"{n_fake} pair(s) look like fake-ticker pools; their liquidity is excluded from liquidity_to_mcap.")
+    _warn_unverifiable_liquidity(b, n_unverifiable)
     if data["critical_failed"]:
         b.warn(f"Critical checks failed: {', '.join(data['critical_failed'])}; under the course rules the token is not tradable.")
     if data["unknown"]:
@@ -107,7 +121,16 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "symbol matches a major asset (BTC, ETH, SOL, USDT, ...) at a NON-canonical address while 24h volume "
             "is under 1 % of a liquidity of at least $1M, the typical pattern of fake-ticker pools with fabricated "
             "liquidity; canonical contracts of major tokens (wSOL, WETH, USDC, USDT, BTC wrappers on the main "
-            "chains) are never flagged. It is a heuristic, not proof, and a false value does not make a token safe. "
+            "chains) are never flagged, nor is the native coin DexScreener reports at the zero address 0x000...0 "
+            "(e.g. Uniswap v4 pools) under its chain's own ticker: ETH on ethereum and base, BNB on bsc (any other "
+            "ticker there, and other chains, are checked as usual). Canonical lists exist only for solana, ethereum, base, bsc and arbitrum, and "
+            "each covers a few tickers only (e.g. base: ETH/WETH and USDC; ethereum: ETH/WETH, USDC, USDT, BTC/WBTC, "
+            "DAI): on any other chain, or for a major ticker the chain's list does not cover (e.g. LINK on ethereum, "
+            "USDT on base), a pool that matches the pattern gets `likely_fake` null (the address could not be "
+            "checked; neither fake nor real, verify by hand), counted in likely_fake_unverifiable_count, while "
+            "likely_fake_count counts true only. So LINK, DOGE, XRP, ADA, AVAX, TRX, TON, MATIC, POL, SUI and HYPE are "
+            "never true on a named chain (null at most), nor is SOL outside solana or BNB outside bsc. "
+            "It is a heuristic, not proof, and a false value does not make a token safe. "
             "Token names and symbols are untrusted "
             "third-party text. Pool data is a snapshot (cached ~15 s); liquidity can be pulled at any time."
         ),
@@ -138,18 +161,27 @@ def register(server: MCPServer, rt: Runtime) -> None:
         data["chain_filter"] = chain
         b.warn(
             "likely_fake is a heuristic (major-asset ticker on a non-canonical address, liquidity >= $1M, 24h volume "
-            "< 1 % of liquidity; base and quote checked); "
+            "< 1 % of liquidity; base and quote checked; a matching pool gets null, not true, where no canonical address "
+            "is listed for that ticker on that chain); "
             "always verify the contract address against the project's official source."
         )
         if data["likely_fake_count"]:
             b.warn(f"{data['likely_fake_count']} pair(s) look like fake-ticker pools; do not treat their liquidity as real.")
+        if data["likely_fake_unverifiable_count"]:
+            b.warn(
+                f"{data['likely_fake_unverifiable_count']} pair(s) match the fake-ticker pattern where no canonical "
+                "address is listed for that ticker on that chain (no list for the chain, or the list does not cover "
+                "the ticker), so their token addresses could not be checked (likely_fake is null): this is "
+                "neither a fake verdict nor a sign the pool is real; verify those addresses by hand before relying on "
+                "their liquidity."
+            )
         return b.build(data)
 
     @server.tool(
         annotations=READ_ONLY,
         description=(
             "Token contract safety filter for one token address; EVM part (GoPlus Security token_security, free tier, "
-            "cross-checked with honeypot.is; liquidity and market cap from DexScreener). Each check returns verdict pass / fail / unknown with its "
+            "cross-checked with honeypot.is and Etherscan; liquidity and market cap from DexScreener). Each check returns verdict pass / fail / unknown with its "
             "value and threshold: honeypot, cannot_sell_all, cannot_buy, selfdestruct, buy_tax, sell_tax and "
             "transfer_tax (decimals, 0.05 = 5 %; > 0.05 fails), tax_modifiable, open_source, proxy, hidden_owner, "
             "mintable, pausable, blacklist, whitelist, owner_change_balance, external_call, trading_cooldown, "
@@ -163,7 +195,8 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "unknown when GoPlus lists too few LP holders to decide or the liquidity is mainly V3/V4), "
             "top10_holders (share of non-burned supply, DEX pools excluded, <= 0.30 = our own threshold; unknown "
             "without usable holder shares) and liquidity_to_mcap (DEX liquidity on the chain / market cap, "
-            "likely-fake pairs excluded, < 0.10 fails; unknown without both numbers; tokens traded mainly on CEX "
+            "likely-fake pairs and pairs whose fake-ticker check could not be done (no canonical address listed "
+            "for that ticker on the chain) excluded, < 0.10 fails; unknown without both numbers; tokens traded mainly on CEX "
             "fail it by design). Severity is 'critical' (honeypot, cannot sell, cannot buy, selfdestruct, closed "
             "source) or 'red_flag' (acceptable "
             "only with a stated reason). Missing data is always unknown, never pass; `overall` is pass only when "
@@ -178,8 +211,18 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "medium_fail_rate fails as a red flag, no flag after a successful simulation passes. When honeypot.is "
             "gives no answer (outage, token not found, or a chain it does not cover) these five checks cannot pass, "
             "so `overall` cannot be pass on arbitrum, polygon, optimism or avalanche. honeypot.is simulates on a "
-            "pair it picks itself, not necessarily the pool you would trade in. Caveats: heuristics from two checkers that can lag "
-            "or both be wrong, not advice and not proof of safety; it reduces the -100 % tail, it is not a trading "
+            "pair it picks itself, not necessarily the pool you would trade in. open_source is cross-checked with "
+            "Etherscan V2 verified source (contract/getsourcecode, all seven EVM chains, needs ETHERSCAN_API_KEY in "
+            "the server environment) under the same rule: the worse verdict wins, Etherscan's explicit 'not "
+            "verified' fails, a pass vs fail split is listed in `source_verification.disagreements` and `warnings`. "
+            "That 'not verified' reflects only Etherscan's own verification database (Etherscan-family explorers): "
+            "a contract verified only elsewhere (e.g. Sourcify, Blockscout or Routescan) may still fail here, and "
+            "`warnings` then say to check other verifiers by hand. "
+            "It covers the queried address only: for a proxy (source_verification.proxy, implementation) the "
+            "implementation's source is not checked. Without an Etherscan answer (no key or a failed request, "
+            "shown in `missing`) open_source keeps the GoPlus verdict alone and sources.etherscan is unknown. "
+            "Caveats: heuristics from third-party checkers that can lag "
+            "or all be wrong, not advice and not proof of safety; it reduces the -100 % tail, it is not a trading "
             "signal. Top-10 holders without wallet clustering understate concentration. Token name and symbol are "
             "untrusted third-party text. "
             "Chains: ethereum, bsc, base, arbitrum, polygon, optimism, avalanche, solana. "
@@ -229,23 +272,28 @@ def register(server: MCPServer, rt: Runtime) -> None:
         if addr is None:
             b.miss("address", "goplus", "invalid_argument", err or "invalid address")
             return b.build(None, ok=False)
-        sec, rows, hp_body = await asyncio.gather(
+        # Etherscan without ETHERSCAN_API_KEY raises a `config` ProviderError before any request: guard records it.
+        sec, rows, hp_body, es_item = await asyncio.gather(
             b.guard("contract_risk", "goplus", rt.goplus.token_security(chain_id, addr)),
             b.guard("liquidity_to_mcap", "dexscreener", rt.dexscreener.token_pairs([addr])),
             b.guard("honeypot_is", "honeypot_is", rt.honeypot_is.token_check(chain_id, addr)),
+            b.guard("open_source", "etherscan", rt.etherscan.source_code(int(chain_id), addr)),
         )
         if sec is None:
             _explain_no_goplus_data(b, rows, dex_chain)
             return b.build(None, ok=False)
-        liq, mcap, n_fake = (None, None, 0)
+        liq, mcap, n_fake, n_unverifiable = (None, None, 0, 0)
         if rows is not None:
-            liq, mcap, n_fake = cr.liquidity_from_pairs(summarise_pairs(rows, chain=dex_chain, limit=100)["pairs"], addr)
+            liq, mcap, n_fake, n_unverifiable = cr.liquidity_from_pairs(summarise_pairs(rows, chain=dex_chain, limit=100)["pairs"], addr)
         hp = cr.parse_honeypot_is(hp_body) if hp_body is not None else None
+        es = cr.parse_etherscan_source(es_item) if es_item is not None else None
         data = cr.cross_check(cr.assess(sec["token"], now=rt.now(), liquidity_usd=liq, market_cap_usd=mcap), hp)
+        data = cr.cross_check_source(data, es)
         data["chain"] = dex_chain
         data["address"] = addr
         b.warn(
-            "Heuristic from two checkers (GoPlus flags, honeypot.is buy/sell simulation) that lag and can both be wrong; "
+            "Heuristic from third-party checkers (GoPlus flags, honeypot.is buy/sell simulation, Etherscan verified "
+            "source) that lag and can all be wrong; "
             "pass is not proof of safety and not advice; the filter only cuts the worst (-100 %) outcomes."
         )
         if hp is None:
@@ -268,10 +316,36 @@ def register(server: MCPServer, rt: Runtime) -> None:
                 f"GoPlus and honeypot.is disagree on {d['check']} (GoPlus {d['goplus'][0]}, value {d['goplus'][1]}; "
                 f"honeypot.is {d['honeypot_is'][0]}, value {d['honeypot_is'][1]}); the worse verdict is kept."
             )
+        if es is None:
+            b.warn(
+                "Etherscan gave no answer (see missing: no ETHERSCAN_API_KEY or the request failed): open_source rests "
+                "on GoPlus alone, without the verified-source cross-check."
+            )
+        else:
+            if es["verified"] is None:
+                b.warn("Etherscan's source answer was not recognised, so its open_source verdict is unknown.")
+            elif es["verified"] is False:
+                b.warn(
+                    "Etherscan answered 'not verified', so open_source fails; that reflects only Etherscan's own "
+                    "verification database: a contract verified only on another verifier (e.g. Sourcify, Blockscout "
+                    "or Routescan) may still show as not verified here. Check other verifiers by hand before "
+                    "rejecting the token on open_source alone; if no verifier has the source, treat the code as closed."
+                )
+            if es["proxy"] is True:
+                b.warn(
+                    "Etherscan detects a proxy: open_source covers the proxy's own code only; the implementation's "
+                    "source is not checked here (onchain_contract_source on the implementation address)."
+                )
+        for d in data["source_verification"]["disagreements"]:
+            b.warn(
+                f"GoPlus and Etherscan disagree on open_source (GoPlus {d['goplus'][0]}, value {d['goplus'][1]}; "
+                f"Etherscan {d['etherscan'][0]}, verified {d['etherscan'][1]}); the worse verdict is kept."
+            )
         if sec["code"] != 1:
             b.warn("GoPlus returned partial data (code 2); some checks may be unknown.")
         if n_fake:
             b.warn(f"{n_fake} pair(s) look like fake-ticker pools; their liquidity is excluded from liquidity_to_mcap.")
+        _warn_unverifiable_liquidity(b, n_unverifiable)
         if data["critical_failed"]:
             b.warn(f"Critical checks failed: {', '.join(data['critical_failed'])}; under the course rules the token is not tradable.")
         if data["unknown"]:

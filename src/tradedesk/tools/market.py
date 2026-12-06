@@ -6,6 +6,8 @@ from typing import Annotated, Any, Literal
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
+from ..analytics.flow_snapshot import levels as book_levels
+from ..analytics.liquidity_map import liquidity_map
 from ..analytics.orderbook import book_stats, walk_book
 from ..analytics.trades import summarise as summarise_trades
 from ..core.envelope import Builder
@@ -18,6 +20,11 @@ MarketType = Literal["spot", "swap", "future", "option", "any"]
 MARKETS_COMPACT_ROWS = 10  # market_markets full rows in the default (compact) answer
 OHLCV_COMPACT_ROWS = 10  # market_ohlcv: the latest candles in the default (compact) answer
 TICKERS_COMPACT_ROWS = 10  # market_tickers full rows (top by quote volume) in the default (compact) answer
+# market_liquidity_map: the deepest public REST book of each venue (live 2026-12-06: Binance USD-M rejects a limit
+# outside 5/10/20/50/100/500/1000; Bybit answers 1000 levels a side for spot and linear alike).
+LiqExchange = Literal["binance", "binanceusdm", "bybit"]
+LIQ_BOOK_LIMIT: dict[str, int] = {"binance": 5000, "binanceusdm": 1000, "bybit": 1000}
+USD_QUOTES = frozenset({"USDT", "USDC", "USD", "FDUSD"})
 
 
 def _level_ok(lv: Any) -> bool:
@@ -26,6 +33,25 @@ def _level_ok(lv: Any) -> bool:
         return False
     price, size = store_num(lv[0]), store_num(lv[1])
     return price is not None and size is not None and 0 < price <= MAX_BAR_PRICE and 0 <= size <= MAX_BAR_VOLUME
+
+
+def _liq_refusal(exchange: str, symbol: str, market: Any) -> str | None:
+    """Why market_liquidity_map cannot read this market as coins at a quote price, or None. Sizes must be in the base
+    asset: an inverse contract or a contract size != 1 would be multiplied by the price as if it were coins."""
+    if not isinstance(market, dict):
+        hint = " (binanceusdm lists perps only; use binance for spot)" if exchange == "binanceusdm" else ""
+        return f"{symbol}: not a market on {exchange}{hint}; use the ccxt unified symbol (market_markets lists them)"
+    kind = market.get("type")
+    if market.get("option") or kind == "option":
+        return f"{symbol}: options are not supported (book in premium, shallow); use the option tools"
+    if exchange == "binance" and kind != "spot":
+        return f"{symbol}: exchange 'binance' here is Binance spot; for USDT-margined perps use exchange='binanceusdm'"
+    if market.get("inverse"):
+        return f"{symbol}: inverse contracts (sizes in contracts, not coins) are not supported"
+    size = market.get("contractSize")
+    if size is not None and size != 1:
+        return f"{symbol}: contract size {size} (not 1 coin) is not supported"
+    return None
 
 
 def register(server: MCPServer, rt: Runtime) -> None:
@@ -158,6 +184,99 @@ def register(server: MCPServer, rt: Runtime) -> None:
             if data["impact"]["buy"]["unfilled_usd"] > 0 or data["impact"]["sell"]["unfilled_usd"] > 0:
                 b.warn(f"only {len(bids)}/{len(asks)} levels loaded; raise `depth` to size this order")
         return b.build(data)
+
+    @server.tool(
+        annotations=READ_ONLY,
+        description=(
+            "Liquidity map of a live Binance or Bybit order book (spot or USDT/USDC-margined linear perp) and the cost of "
+            "a market order of a given size. Fetches the deepest public REST book: Binance spot 5000 levels a side, "
+            "Binance USD-M 1000, Bybit 1000. Returns mid, best bid / ask, spread_bps; `reach` = how far from the mid the "
+            "fetched levels go on each side (decimal, 0.01 = 1 %); `loaded` = levels, base size and USD notional fetched "
+            "per side; `bands` at +-1 / 2 / 5 % of the mid: base-asset size (`*_base`) and USD notional (`*_usd`, price x "
+            "size) resting on each side, imbalance = (bid - ask) / (bid + ask) in [-1, 1]. A band beyond a side's reach is "
+            "null, never a partial sum: live 2026-12-06 the BTC books reached ~4-5 % on Binance spot, ~2-2.5 % on Bybit "
+            "spot, ~0.5-0.7 % on Bybit perp and only ~0.3 % on Binance USD-M (all bands null there; coins with coarser "
+            "ticks reach further). `walls`: up to 5 per side, the largest single levels (by USD) at least 10x the median "
+            "size of their 10 neighbouring levels on each side, nearest first; distance is decimal, usd_before = depth "
+            "between the touch and the wall. `voids`: up to 3 per side, thin zones where at least 2 consecutive buckets "
+            "(void_bucket_bps wide: the shorter reach, capped at 5 %, split into 40) each hold <= 25 % of the side's median "
+            "bucket notional; from/to distance (decimal) and price, USD inside; null on a side whose book is too sparse "
+            "(median bucket empty: tick coarser than a bucket). With notional_usd: for a market buy and "
+            "sell, avg_price, slippage_bps_vs_mid (average fill vs mid), impact_bps (worst level touched vs mid), "
+            "levels_used, and unfilled_usd > 0 when the fetched book is too shallow for the size. Caveats: one snapshot; "
+            "displayed size only (iceberg / hidden orders unseen); walls can be pulled before price reaches them "
+            "(spoofing); fees not included; USD = the quote currency (USDT read as USD). Refused with missing reason "
+            "config (no book request): venue ids instead of unified symbols, options, inverse contracts, contract size "
+            "!= 1, perps on exchange='binance' (use binanceusdm). For Hyperliquid use "
+            "hyperliquid_book; for any other ccxt venue market_orderbook."
+        ),
+    )
+    async def market_liquidity_map(
+        exchange: Annotated[
+            LiqExchange,
+            Field(
+                description="binance = Binance spot, binanceusdm = Binance USDT-margined perps, bybit = Bybit spot or linear perp (by symbol)"
+            ),
+        ],
+        symbol: Annotated[
+            str,
+            Field(
+                description="ccxt unified symbol (not the venue id): spot 'BTC/USDT'; linear perp 'BTC/USDT:USDT'. "
+                "Inverse contracts, options and contract size != 1 are refused."
+            ),
+        ],
+        notional_usd: Annotated[
+            float | None, Field(gt=0, description="Market order size in quote currency (USD/USDT) to price as a buy and a sell")
+        ] = None,
+    ) -> dict[str, Any]:
+        b = Builder()
+        provider = f"ccxt:{exchange}"
+        if "/" not in symbol:  # a venue id ('BTCUSD' on Bybit is the inverse perp): refuse before any request
+            why = f"{symbol}: use the ccxt unified symbol, e.g. 'BTC/USDT' or 'BTC/USDT:USDT', not the venue id"
+            b.miss("symbol", "tradedesk", "config", why)
+            return b.build(None, ok=False)
+        mk = await b.guard("markets", provider, rt.exchanges.markets(exchange))
+        if mk is None:
+            return b.build(None, ok=False)
+        market = mk.get(symbol) if isinstance(mk, dict) else None
+        if why := _liq_refusal(exchange, symbol, market):
+            b.miss("symbol", "tradedesk", "config", why)
+            return b.build(None, ok=False)
+        quote = str(market.get("quote") or "")
+        ob = await b.guard("orderbook", provider, rt.exchanges.order_book(exchange, symbol, LIQ_BOOK_LIMIT[exchange]))
+        if ob is None:
+            return b.build(None, ok=False)
+        if not isinstance(ob, dict):
+            b.miss("orderbook", provider, "data_unavailable", f"unexpected response type {type(ob).__name__}")
+            return b.build(None, ok=False)
+        sent = [x if isinstance(x := ob.get(side), list | tuple) else [] for side in ("bids", "asks")]
+        bids, asks = book_levels(list(sent[0])), book_levels(list(sent[1]))
+        if dropped := len(sent[0]) + len(sent[1]) - len(bids) - len(asks):
+            b.warn(f"{dropped} book levels with a price or size that is not a positive finite number in range dropped")
+        lm = liquidity_map(bids, asks, notional_usd=notional_usd)
+        if lm is None:
+            b.miss("orderbook", provider, "data_unavailable", "empty or crossed book")
+            return b.build(None, ok=False)
+        short = [f"{row['band'] * 100:g} % {side}" for row in lm["bands"] for side in ("bid", "ask") if row[f"{side}_usd"] is None]
+        if short:
+            b.warn(
+                f"bands beyond the fetched book are null ({', '.join(short)}): {len(bids)}/{len(asks)} levels reach "
+                f"{lm['reach']['bid'] * 100:.2f} % / {lm['reach']['ask'] * 100:.2f} % of the mid (bid/ask); `loaded` has the depth fetched"
+            )
+        if sparse := [side for side in ("bid", "ask") if lm["voids"][side] is None]:
+            b.warn(
+                f"voids not computed on the {' / '.join(sparse)} side: the price tick is coarser than a "
+                f"{lm['void_bucket_bps']:g} bps bucket, so most buckets are empty"
+            )
+        imp = lm.get("impact", {})
+        if any(x["unfilled_usd"] > 0 for x in imp.values()):
+            b.warn("the fetched book does not hold the whole size on a side: see unfilled_usd; the true cost is higher")
+        if quote and quote.upper() not in USD_QUOTES:
+            b.warn(f"USD figures are in the quote currency {quote}, not converted")
+        b.warn("one snapshot of displayed size: walls can be pulled before price reaches them, hidden orders are unseen; fees not included")
+        ts = ob.get("timestamp")
+        data = {"exchange": exchange, "symbol": symbol, "book_ts_ms": ts if isinstance(ts, int) and not isinstance(ts, bool) else None}
+        return b.build({**data, **lm})
 
     @server.tool(
         annotations=READ_ONLY,

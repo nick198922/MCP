@@ -15,8 +15,14 @@ async def main():
     import json, urllib.request
     raw = json.load(urllib.request.urlopen(\"https://www.okx.com/api/v5/public/instruments?instType=SWAP\", timeout=20))
     specs = L.okx_contract_specs(raw[\"data\"])
+    # COIN-M contract sizes, as the collector reads them (without them the parser falls back to its static table)
+    try:
+        sizes = L.binance_coinm_contract_sizes(json.load(urllib.request.urlopen(\"https://dapi.binance.com/dapi/v1/exchangeInfo\", timeout=20)))
+    except Exception as e:
+        sizes = {}
+        print(f\"dapi exchangeInfo: {type(e).__name__}, static contract sizes used\")
     for r in await asyncio.gather(
-        count(\"binance\", L.binance_liquidation_stream(max_seconds=45)),
+        count(\"binance\", L.binance_liquidation_stream(coinm_sizes=sizes, max_seconds=45)),
         count(\"bybit\", L.bybit_liquidation_stream([\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\"], max_seconds=45)),
         count(\"okx\", L.okx_liquidation_stream(specs, \"SWAP\", max_seconds=45))):
         print(r)

@@ -1,6 +1,7 @@
 """Public liquidation streams: Binance / Bybit / OKX.
 
-Binance USD-M (`!forceOrder@arr`) covers all perps and needs no subscribe, but
+Binance USD-M (`!forceOrder@arr`) covers all perps (and, live 2026-12-05, the COIN-M inverse contracts too: their
+size is in contracts, converted with ``binance_coinm_contract_sizes``) and needs no subscribe, but
 sends at most the latest force-close per symbol each second (Binance docs), so
 cascades are undercounted. Bybit v5 needs an explicit ``subscribe`` for each
 ``allLiquidation.<symbol>`` channel. OKX v5 streams every SWAP liquidation
@@ -44,11 +45,12 @@ import logging
 import math
 import random
 import socket
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
-from ..analytics.liquidation_rows import BINANCE_VENUE
+from ..analytics.liquidation_rows import BINANCE_COINM_CONTRACT_USD, BINANCE_COINM_MARK, BINANCE_VENUE, binance_coinm_base
 
 # USD-M market streams moved under /market/ (checked 2026-10-17): the old /ws/ path still accepts the connection but
 # sends nothing, not even btcusdt@aggTrade.
@@ -61,10 +63,57 @@ BINANCE_WORKING = frozenset({"NEW", "PARTIALLY_FILLED"})
 # Upper bound of a plausible event time in ms (year 2286): a finite but absurd `T` such as 1e30 would overflow SQLite's
 # integer on insert and lose the whole batch.
 MAX_TS_MS = 10**13
+# Lower bound of a plausible event time in ms (2015-01-01 UTC, before any of these perp venues streamed liquidations):
+# a tiny `T` such as 1 would store a garbage row dated 1970 that any full-table query of `liquidations` would pick up.
+MIN_TS_MS = 1_420_070_400_000
+# Reasons ``parse_binance_force_order`` tallies (``coinm_tally``): two COIN-M drops and one stored-as-linear signal.
+COINM_UNKNOWN_SIZE = "unknown contract size"
+COINM_BAD_USD = "contracts x size not a positive finite USD / qty"
+ST2_LINEAR = "st=2 on a non-COIN-M symbol, stored as linear"
 
 
-def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
+def binance_coinm_contract_sizes(exchange_info: Any) -> dict[str, float]:
+    """``symbol -> USD per contract`` from Binance COIN-M ``GET /dapi/v1/exchangeInfo`` (``contractSize``).
+
+    Live 2026-12-05 (tests/fixtures/binance_coinm_exchange_info_2026-12-05.json): 30 symbols, quoteAsset USD,
+    contractSize 100 for BTC, 10 for the others. Rows not quoted in USD or without a positive finite size are left
+    out. For such a symbol the parser takes the static table by base coin when it looks like COIN-M (*USD_PERP /
+    *USD_YYMMDD; dropped if the base is not in the table either); any other symbol is not taken as COIN-M and is
+    stored as a linear row. Anything else than the documented shape gives an empty mapping."""
+    symbols = exchange_info.get("symbols") if isinstance(exchange_info, dict) else None
+    sizes: dict[str, float] = {}
+    for s in symbols if isinstance(symbols, list) else []:
+        if not isinstance(s, dict) or s.get("quoteAsset") != "USD":
+            continue
+        sym, raw = s.get("symbol"), s.get("contractSize")
+        size = None if isinstance(raw, bool) else _pos_float(raw)  # JSON true would read as 1 USD
+        if isinstance(sym, str) and sym and size is not None and math.isfinite(size):
+            sizes[sym] = size
+    return sizes
+
+
+def parse_binance_force_order(
+    event: dict[str, Any],
+    coinm_sizes: Mapping[str, float] | None = None,
+    coinm_tally: Counter[tuple[str, str]] | None = None,
+) -> dict[str, Any] | None:
     """Translate one `!forceOrder@arr` payload into our internal shape.
+
+    COIN-M: the USD-M stream also carries Binance COIN-M (inverse) liquidations (live 2026-12-05: BTCUSD_PERP,
+    ETHUSD_PERP, TRXUSD_PERP; ``tests/fixtures/binance_force_order_coinm_2026-12-05.json``), whose ``q`` / ``l`` /
+    ``z`` are contracts of a fixed USD face value. ``coinm_sizes`` (``binance_coinm_contract_sizes``) gives that value
+    per symbol; a symbol missing there takes the static table by base coin (``BINANCE_COINM_CONTRACT_USD``, BTC 100,
+    others 10 USD). Notional = contracts x size (USD), qty = notional / ``ap`` (coins), as OKX inverse; ``qty_src``
+    gets ``BINANCE_COINM_MARK`` ('z:coinm'), so readers do not correct the row again (analytics/liquidation_rows.py).
+    A message is taken as COIN-M when its symbol is in ``coinm_sizes`` or looks like one (*USD_PERP / *USD_YYMMDD);
+    without a size it is dropped, never stored in contracts. ``st`` == 2 (undocumented; 2 on the 5 COIN-M and 1 on
+    the 113 USD-M messages captured 2026-12-05) alone does not make a message COIN-M: such a message is stored as a
+    linear one, so a change of that flag cannot silently drop USD-M rows. Until 2026-12-05 COIN-M rows were stored
+    with qty in contracts and notional = contracts x price.
+
+    ``coinm_tally`` (optional) counts ``(symbol, reason)`` for every COIN-M message dropped here
+    (``COINM_UNKNOWN_SIZE``, ``COINM_BAD_USD``) and every ``st`` == 2 message stored as linear (``ST2_LINEAR``), so the
+    collector can log them per window.
 
     Returns ``None`` for anything that is not a forceOrder with a filled quantity > 0 and the other fields we need
     (symbol, side, price, ts), and for still-working orders.
@@ -105,16 +154,41 @@ def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
         side_raw = o["S"]
         qty = float(o[qty_src])
         price = float(o.get("ap") or o.get("p"))
-        ts_ms = int(o.get("T") or event.get("E"))  # JSON Infinity -> OverflowError
+        ts_raw = o.get("T") or event.get("E")
+        ts_ms = int(ts_raw)  # JSON Infinity -> OverflowError
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not (0 < qty < math.inf and 0 < price < math.inf) or not 0 < ts_ms < MAX_TS_MS:  # also drops nan
+    if not isinstance(symbol, str) or not symbol:  # null fails NOT NULL, a list / dict fails binding: batch lost
+        return None
+    if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
+        return None
+    if not (0 < qty < math.inf and 0 < price < math.inf) or not MIN_TS_MS <= ts_ms < MAX_TS_MS:  # also drops nan
         return None
     if not math.isfinite(qty * price):  # two finite but absurd factors
         return None
     side = "buy" if side_raw == "BUY" else "sell" if side_raw == "SELL" else None
     if side is None:
         return None
+    notional = qty * price
+    sizes = coinm_sizes or {}
+    base = binance_coinm_base(symbol)
+    if symbol in sizes or base is not None:
+        size = sizes.get(symbol)
+        if size is None and base is not None:
+            size = BINANCE_COINM_CONTRACT_USD.get(base)
+        if size is None:
+            if coinm_tally is not None:
+                coinm_tally[(symbol, COINM_UNKNOWN_SIZE)] += 1
+            return None  # inverse with an unknown contract size: dropped, never stored in contracts
+        notional = qty * size  # qty was contracts
+        qty = notional / price
+        qty_src += BINANCE_COINM_MARK
+        if not (math.isfinite(notional) and 0 < qty < math.inf):
+            if coinm_tally is not None:
+                coinm_tally[(symbol, COINM_BAD_USD)] += 1
+            return None
+    elif o.get("st") == 2 and coinm_tally is not None:
+        coinm_tally[(symbol, ST2_LINEAR)] += 1
     return {
         "ts": ts_ms // 1000,
         "venue": BINANCE_VENUE,
@@ -122,7 +196,7 @@ def parse_binance_force_order(event: dict[str, Any]) -> dict[str, Any] | None:
         "side": side,
         "qty": qty,
         "price": price,
-        "notional_usd": qty * price,
+        "notional_usd": notional,
         "qty_src": qty_src,
     }
 
@@ -141,21 +215,37 @@ def parse_bybit_liquidation(event: dict[str, Any]) -> list[dict[str, Any]]:
     opposite of Binance's taker side, so it maps to our ``sell``. ``v`` is in
     the base coin on the linear (USDT/USDC) stream, ``p`` is the bankruptcy
     price. Returns a list because ``data`` may hold several rows.
+
+    Never raises (a parser exception fails the collector run) and never returns a row the insert would reject (that
+    loses the whole batch): an unexpected shape or an absurd value drops the message or the row, as in
+    ``parse_binance_force_order``.
     """
+    if not isinstance(event, dict):
+        return []
     topic = event.get("topic") or ""
     if not isinstance(topic, str) or not topic.startswith("allLiquidation."):
         return []
+    data = event.get("data")
+    if not isinstance(data, list):
+        return []
     rows: list[dict[str, Any]] = []
-    for item in event.get("data") or []:
+    for item in data:
         try:
             symbol = item["s"]
             side_raw = item["S"]
             qty = float(item["v"])
             price = float(item["p"])
-            ts_ms = int(item["T"])
+            ts_raw = item["T"]
+            ts_ms = int(ts_raw)
         except (KeyError, TypeError, ValueError, OverflowError):  # JSON Infinity -> OverflowError
             continue
-        if not (0 < qty < math.inf and 0 < price < math.inf) or ts_ms <= 0:  # also drops nan
+        if not isinstance(symbol, str) or not symbol:  # null / list / dict: the insert would reject the whole batch
+            continue
+        if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
+            continue
+        if not (0 < qty < math.inf and 0 < price < math.inf) or not MIN_TS_MS <= ts_ms < MAX_TS_MS:  # also drops nan
+            continue
+        if not math.isfinite(qty * price):  # two finite but absurd factors
             continue
         # Position side -> taker side of the force order: a liquidated long (Buy) is closed by a sell.
         side = {"buy": "sell", "sell": "buy"}.get(str(side_raw).lower())
@@ -227,25 +317,40 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
     into coins (linear: sz x ctVal; inverse: USD = sz x ctVal, coins = USD / price). Instruments missing from
     ``specs`` are dropped. ``bkPx`` is, per the docs, the "liquidation mark price" at which the position went to the
     liquidation account; live 2026-10-28 it sat inside the minute's mark range (unlike Bybit's bankruptcy price).
+
+    Never raises and never returns a row the insert would reject, as ``parse_bybit_liquidation``.
     """
-    arg = event.get("arg") or {}
-    if arg.get("channel") != "liquidation-orders":
+    if not isinstance(event, dict):
+        return []
+    arg = event.get("arg")
+    if not isinstance(arg, dict) or arg.get("channel") != "liquidation-orders":
+        return []
+    data = event.get("data")
+    if not isinstance(data, list):
         return []
     rows: list[dict[str, Any]] = []
-    for inst in event.get("data") or []:
-        inst_id = inst.get("instId") or "?"
+    for inst in data:
+        if not isinstance(inst, dict):
+            continue
+        inst_id = inst.get("instId")
+        if not isinstance(inst_id, str) or not inst_id:  # a list / dict is unhashable in specs.get
+            continue
         spec = specs.get(inst_id)
-        if spec is None:
+        details = inst.get("details")
+        if spec is None or not isinstance(details, list):
             continue
         per_contract, inverse = spec
-        for d in inst.get("details") or []:
+        for d in details:
             try:
                 contracts = float(d["sz"])
                 price = float(d["bkPx"])
-                ts_ms = int(d["ts"])
+                ts_raw = d["ts"]
+                ts_ms = int(ts_raw)
             except (KeyError, TypeError, ValueError, OverflowError):  # JSON Infinity -> OverflowError
                 continue
-            if not (0 < contracts < math.inf and 0 < price < math.inf) or ts_ms <= 0:  # also drops nan
+            if isinstance(ts_raw, bool):  # JSON true would become ts 0 (1970)
+                continue
+            if not (0 < contracts < math.inf and 0 < price < math.inf) or not MIN_TS_MS <= ts_ms < MAX_TS_MS:  # also drops nan
                 continue
             side = {"buy": "buy", "sell": "sell"}.get(str(d.get("side") or "").lower())
             pos_side = str(d.get("posSide") or "").lower()
@@ -257,6 +362,8 @@ def parse_okx_liquidation(event: dict[str, Any], specs: Mapping[str, tuple[float
             else:
                 qty = contracts * per_contract
                 notional = qty * price
+            if not (math.isfinite(qty) and math.isfinite(notional)):  # finite but absurd factors
+                continue
             rows.append(
                 {
                     "ts": ts_ms // 1000,
@@ -562,9 +669,25 @@ async def _ws_consume(
         raise last_exc
 
 
-async def binance_liquidation_stream(*, max_seconds: float = 60.0, stats: StreamStats | None = None) -> AsyncIterator[dict[str, Any]]:
-    """Async-iterate parsed liquidation rows from Binance for at most max_seconds."""
-    async for row in _ws_consume(BINANCE_WS_URL, None, parse_binance_force_order, max_seconds=max_seconds, stats=stats):
+async def binance_liquidation_stream(
+    *,
+    coinm_sizes: Mapping[str, float] | None = None,
+    coinm_tally: Counter[tuple[str, str]] | None = None,
+    max_seconds: float = 60.0,
+    stats: StreamStats | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Async-iterate parsed liquidation rows from Binance for at most max_seconds. ``coinm_sizes`` comes from
+    ``binance_coinm_contract_sizes`` and is read on every message (not copied), so the caller may fill it while the
+    stream runs; COIN-M symbols missing there take the static table by base, the rest are dropped and counted in
+    ``coinm_tally`` (see ``parse_binance_force_order``)."""
+    sizes = coinm_sizes if coinm_sizes is not None else {}
+    async for row in _ws_consume(
+        BINANCE_WS_URL,
+        None,
+        lambda ev: parse_binance_force_order(ev, sizes, coinm_tally),
+        max_seconds=max_seconds,
+        stats=stats,
+    ):
         yield row
 
 

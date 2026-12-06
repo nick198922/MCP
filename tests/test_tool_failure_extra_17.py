@@ -34,13 +34,23 @@ async def _dvol(tmp_path, mode: tuple | None) -> dict:
     return await _env(rt, "deribit_dvol", DVOL_ARGS)
 
 
+_DVOL_DROP_REF: list[dict] = []  # one reply per process: fixed clock, fake transports and a fresh DB make it the same each time
+
+
+async def _dvol_drop_ref(tmp_path) -> dict:
+    """The reference reply with the middle DVOL row dropped, computed once per process (as `_vrp_drop_ref` in extra_16)."""
+    if not _DVOL_DROP_REF:
+        _DVOL_DROP_REF.append(await _dvol(tmp_path, ("drop",)))
+    return copy.deepcopy(_DVOL_DROP_REF[0])
+
+
 @pytest.mark.parametrize(
     "mode",
     [("close", v) for v in CLOSE_POISON] + [("ts", v) for v in TS_POISON] + [("row", v) for v in ROW_POISON],
     ids=_id,
 )
 async def test_deribit_dvol_drops_a_poisoned_row_and_says_so(tmp_path, mode):
-    ref = await _dvol(tmp_path, ("drop",))
+    ref = await _dvol_drop_ref(tmp_path)
     env = await _dvol(tmp_path, mode)  # a NaN close gave NaN mean / stdev / min / max before; no warning at all
     assert (env["ok"], env["data"], env["missing"]) == (ref["ok"], ref["data"], ref["missing"]), str(env)[:600]
     assert env["ok"] is True

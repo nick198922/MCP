@@ -112,6 +112,39 @@ def test_wrong_side_stop_gives_no_r_and_wrong_side_target_is_ignored():
     assert t.r_net is None and t.status in ("time", "open")
 
 
+def test_long_limit_filled_beyond_the_stop_keeps_the_registered_rule():
+    # registered in 3.1-3.3: the fill at an open below the stop drops the stop (no R) and holds to the target;
+    # trade_replay.replay books the same bars as stopped_before instead (standing-improvements item 556)
+    b = bars((90, 91, 89, 90.5), (90.5, 111, 90, 110))
+    t = simulate(b, Plan("long", "limit", 100.0, 95.0, 110.0), start_ms=T0, fill_ms=48 * H, hold_ms=48 * H, cost_frac=0.0015)
+    assert t.status == "target" and t.fill == 90.0 and t.risk is None and t.r_net is None
+    assert t.ret_net == pytest.approx(110 / 90 - 1 - 0.0015)
+    assert per_call_r([t]) == [] and per_call_ret([t]) == [pytest.approx(110 / 90 - 1 - 0.0015)]
+
+
+def test_short_limit_filled_beyond_the_stop_keeps_the_registered_rule():
+    b = bars((106, 107, 105.5, 106.5), (106.5, 107, 89, 90))
+    t = simulate(b, Plan("short", "limit", 100.0, 105.0, 90.0), start_ms=T0, fill_ms=48 * H, hold_ms=48 * H, cost_frac=0.0)
+    assert t.status == "target" and t.fill == 106.0 and t.risk is None and t.r_net is None
+    assert t.ret == pytest.approx(1 - 90 / 106)
+
+
+def test_author_stop_with_a_dropped_stop_leaves_both_metrics():
+    # standing-improvements item 564: the limit fills at an open below the stop, so the stop is dropped; an author's
+    # ("stop", t) exit then has no price to book and the call drops out of per_call_r and per_call_ret alike
+    b = bars((90, 91, 89, 90.5), (90.5, 92, 90, 91), (91, 92, 90, 91))
+    p = Plan("long", "limit", 100.0, 95.0, 110.0)
+    kw = {"start_ms": T0, "fill_ms": 48 * H, "hold_ms": 48 * H, "cost_frac": 0.0015}
+    s = simulate(b, p, **kw, author=("stop", T0 + H + 5))
+    assert s.status == "author_stop" and s.fill == 90.0 and s.risk is None
+    assert s.ret is None and s.ret_net is None and s.r_net is None
+    assert per_call_r([s]) == [] and per_call_ret([s]) == []
+    # an author's close still books a return on notional
+    c = simulate(b, p, **kw, author=("close", T0 + H + 60_000))
+    assert c.status == "author_close" and c.r_net is None
+    assert per_call_ret([c]) == [pytest.approx(91 / 90 - 1 - 0.0015)]
+
+
 def test_author_stop_and_close():
     b = bars((105, 106, 99, 101), (101, 102, 96, 97), (97, 98, 96, 97))
     p = Plan("long", "limit", 100.0, 95.0, 110.0)

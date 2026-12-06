@@ -168,6 +168,8 @@ def read_ours(db: str, start: int, end: int) -> dict[str, Any]:
                     "WHERE venue = ? AND symbol = ? AND ts >= ? AND ts < ?",
                     (venue, sym, start, end),
                 ).fetchone()[0]
+        # Counts and date ranges of the stored liq_usd rows only, never their values (the level breaks of the schema
+        # 45 comment do not apply to this read).
         out["table"] = con.execute(
             "SELECT symbol, COUNT(*), MIN(ts), MAX(ts), MIN(fetched_ts), MAX(fetched_ts) FROM coinalyze_history "
             "WHERE metric = 'liq_usd' GROUP BY symbol"

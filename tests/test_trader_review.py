@@ -261,3 +261,21 @@ def test_commit_and_push_stops_on_a_lint_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(tr.subprocess, "run", fake_run)
     result, why = tr.commit_and_push(tmp_path, "x", "m", push_url="nowhere")
     assert result == "failed" and why.startswith("ruff: E999")
+
+
+def test_uv_is_found_under_systemds_path(monkeypatch):
+    """06.12: the user manager's PATH has no ~/.local/bin, and every automatic fix died with FileNotFoundError: 'uv'."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    tr.add_uv_to_path()
+    tr.add_uv_to_path()
+    assert tr.os.environ["PATH"] == f"{tr.Path.home()}/.local/bin:/usr/bin:/bin"
+
+
+def test_a_round_cut_off_midway_is_tried_again_until_the_rounds_run_out(no_sync):
+    """04-06.12: two PRs stayed `running` for good after the fixer's tick had crashed."""
+    state = {"1": {"sha": "abc", "verdict": "changes", "review": "x", "fix": "running"}, "fixes": {"1": 1}}
+    _, _, _, asked, _ = run_fix([pr()], state)
+    assert len(asked) == 1 and state["fixes"]["1"] == 2
+    state = {"1": {"sha": "abc", "verdict": "changes", "review": "x", "fix": "running"}, "fixes": {"1": tr.MAX_FIXES}}
+    _, _, _, asked, _ = run_fix([pr()], state)
+    assert asked == []

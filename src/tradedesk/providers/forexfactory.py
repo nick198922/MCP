@@ -24,8 +24,8 @@ class ForexFactory:
     def __init__(self, http: Http) -> None:
         self.http = http
 
-    async def _week(self, path: str, label: str) -> Fetched:
-        f = await self.http.get_json(path, ttl=900, tool=f"calendar_{label}", args={"week": label})
+    async def _week(self, path: str, label: str, *, expect_404: bool = False) -> Fetched:
+        f = await self.http.get_json(path, ttl=900, tool=f"calendar_{label}", args={"week": label}, expect_404=expect_404)
         if not isinstance(f.data, list):
             raise ProviderError(self.name, "backend_error", f"unexpected response shape at {path}")
         return Fetched([r for r in f.data if isinstance(r, dict)], f.evidence)
@@ -34,4 +34,6 @@ class ForexFactory:
         return await self._week(THIS_WEEK, "thisweek")
 
     async def next_week(self) -> Fetched:
-        return await self._week(NEXT_WEEK, "nextweek")
+        # The file is a 404 until it is published late in the week: still `data_unavailable` for the caller (listed in
+        # `missing`), but not a provider failure in health, so no false `degraded` / provider-down alert.
+        return await self._week(NEXT_WEEK, "nextweek", expect_404=True)

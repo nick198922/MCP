@@ -12,6 +12,7 @@ The owner wants every merge automatic (2026-10-22), so before telling anything t
 - gives the branch's item of the standing card the next free number when it took the same number as an item main
   got meanwhile (two parallel steps both wrote «326.»; tests/test_idea_cards.py then keeps the PR red for good): on
   every merge of main above, and for a ready red PR whose card has such a repeat (PR #1015, 11–12.11, idled the agents).
+- merges main into a ready PR on whose head CI never ran for STALE_HOURS, so that it starts (PR #1735, 02–04.12), and
 - hands an agent/* branch whose CI failed again after the re-run back to the agents (hand_back: parked due now, the
   failure in the launcher's refusal note), at most HANDBACK_MAX times per PR (PR #1077, 13.11: red on Python 3.11
   only, it held its card and idled the agents).
@@ -262,6 +263,7 @@ def merge_main(ref: str) -> tuple[str, list[str]]:
     return "fixed", conflicted
 
 
+KICK_MAX = 2  # merges of main into one PR to start a CI that never ran (across its commits)
 HANDBACK_MAX = 2  # hand-backs of one PR to the agents (across its commits): a fix that fails twice goes to the owner
 GiveBack = Callable[[dict, str, datetime], bool]  # (pr, failed check names, now) -> handed back
 
@@ -298,7 +300,23 @@ def hand_back(pr: dict, failed: str, now: datetime) -> bool:
     return True
 
 
-def message(pr: dict, kind: str, detail: str, held: bool = False) -> str:
+def why_stale(ready: bool, check_runs: list[dict], merge_note: str) -> str:
+    """What keeps a PR from the automatic merge, as far as the watch can see: told with the stale message and kept in
+    pr_watch.json, which the doctor can read (it has no GitHub access: PR #1735, 02–03.12, could not be explained)."""
+    if not ready:
+        return "немає позначки «ready»"
+    if not check_runs:
+        return "CI не запускався на останньому коміті"
+    bad = failed_checks(check_runs)
+    if bad:
+        return f"CI червоний: {', '.join(bad)}"
+    if not all_passed(check_runs):
+        waiting = sorted({c.get("name", "?") for c in check_runs if c.get("status") != "completed"})
+        return f"CI не завершився: {', '.join(waiting) or '?'}"
+    return f"злиття не вдалося: {merge_note or '?'}"
+
+
+def message(pr: dict, kind: str, detail: str, held: bool = False, why: str = "") -> str:
     title = f"#{pr['number']} {pr.get('title', '')}".strip()
     if kind == "conflict":
         return f"⚔️ <b>Конфлікт з main у PR</b> {title}: {detail}. Сам не розвʼязав, потрібен Claude або агенти."
@@ -306,7 +324,8 @@ def message(pr: dict, kind: str, detail: str, held: bool = False) -> str:
         return f"🔴 <b>CI впав у PR</b> {title}: {detail} (і після перезапуску). Автозлиття не буде, доки не виправлять."
     if held:
         return f"⏳ <b>PR чекає рев'ю Claude</b> {detail} год (код демо-трейдера або правила злиття): {title}."
-    return f"⏳ <b>PR застряг</b> {detail} год без руху, хоча мав злитись сам: {title}."
+    reason = f" Причина: {why}." if why else ""
+    return f"⏳ <b>PR застряг</b> {detail} год без руху, хоча мав злитись сам: {title}.{reason}"
 
 
 def watch(
@@ -326,9 +345,12 @@ def watch(
             continue
         status, runs = call("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", None)
         check_runs = runs.get("check_runs", []) if status == 200 and isinstance(runs, dict) else []
+        no_ci = status == 200 and not check_runs  # read now: ``status`` is reused below
         told = state.get(str(pr["number"]), {})
         handbacks = int(told.get("handbacks", 0))  # counted across the PR's commits
-        told = told if told.get("sha") == sha else {"sha": sha, "kinds": [], **({"handbacks": handbacks} if handbacks else {})}
+        kicks = int(told.get("kicks", 0))
+        counted = {k: v for k, v in (("handbacks", handbacks), ("kicks", kicks)) if v}
+        told = told if told.get("sha") == sha else {"sha": sha, "kinds": [], **counted}
         ready = READY_MARK in (pr.get("body") or "")
         if ready:
             status, detail = call("GET", f"/repos/{repo}/pulls/{pr['number']}", None)
@@ -362,13 +384,16 @@ def watch(
             if verdict == "fixed":
                 new_state[str(pr["number"])] = told
                 continue
+        merge_note = ""
         if ready and all_passed(check_runs):
             try:
                 result = merge(call, repo, pr["number"], sha)  # a 'claude:' hold waits for scripts/trader_review.py
+                merge_note = result
                 print(result)
                 if result.startswith(f"PR #{pr['number']} merged"):
                     continue
             except RuntimeError as e:  # e.g. merged meanwhile by the workflow, or a conflict: the stale check tells
+                merge_note = str(e)[:200]
                 print(e, file=sys.stderr)
         rerun = failed_run_ids(check_runs) if ready and not told.get("rerun") else []
         if ready and told.get("rerun") and rerun_due(told, now):
@@ -383,11 +408,24 @@ def watch(
             told["rerun_at"] = now.isoformat()
             new_state[str(pr["number"])] = told
             continue
+        idle = (now - parse_time(pr["updated_at"])).total_seconds() / 3600
+        if ready and fix is not None and no_ci and idle >= STALE_HOURS and kicks < KICK_MAX:
+            # CI never ran on this head: a fresh main gives the branch a new commit, which starts it (no-op when up to date).
+            try:
+                verdict, paths = fix(ref)
+            except (subprocess.CalledProcessError, OSError) as e:
+                verdict, paths = "error", [str(e)[:200]]
+            told["kicks"] = kicks + 1
+            print(f"PR #{pr['number']}: no CI run, main merged in: {verdict} {', '.join(paths)}")
         for kind, detail in findings(pr, check_runs, now):
+            why = why_stale(ready, check_runs, merge_note) if kind == "stale" else ""
+            if why:
+                told["why"] = why  # refreshed on every pass, also after the message went out
+                print(f"PR #{pr['number']} ({ref}) stale: {why}")
             if kind in told["kinds"]:
                 continue
             hold = kind == "stale" and classify(pr_files(call, repo, pr["number"])).startswith("claude:")
-            out.append((message(pr, kind, detail, hold), pr["html_url"]))
+            out.append((message(pr, kind, detail, hold, why), pr["html_url"]))
             told["kinds"].append(kind)
         failed = failed_checks(check_runs)
         if (

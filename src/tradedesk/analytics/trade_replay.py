@@ -10,6 +10,19 @@ order of events:
   ``entry=None`` enters at the open of the first bar (a market order);
 * the stop counts from the fill bar itself, at ``min(open, stop)`` for a long (the stop on the fill bar fills at the
   stop); the target only from the next bar, at the target; a bar that reaches both is a stop;
+* a limit whose fill bar opens at or beyond the stop (long: open <= stop < entry; short: open >= stop > entry) is never
+  filled at that open. For a call meant as a limit this means the price had passed the limit and the stop before the
+  bar (on 24/7 perps in practice only the first bar, i.e. the price was already beyond the stop when the call was made,
+  or after a hole in the data). The trade is booked as the resting limit filled at ``entry`` and stopped at the stop on
+  the same bar: status ``stopped_before``, ``fill`` = ``entry``, ``exit`` = ``stop``, −1 R before costs; ``mae_r``,
+  ``paper_*`` and ``target_after_stop`` are computed from that fill as for ``stop``. Worst case on purpose, as in the
+  daily tracker (``analytics/calls.py``): nobody could have followed such a call. There are no stop-entry orders here,
+  and a price ``entry`` is always a limit: a breakout call (long on a break of 100, stop 95, market 90; short mirrored)
+  has ``entry`` on the far side of the market, so its first bar "fills" at once, opens beyond the stop and is booked as
+  ``stopped_before`` (−1 R) too, although the price never reached the level and the author's trigger never fired.
+  With the stop beyond the market (stop 85), or no stop, the same call is filled at the first open (90) without any
+  trigger. Neither result is the call's: such rows must be checked by hand. A stop on the wrong side of the planned entry
+  itself, or of a market fill, is still dropped (no R);
 * the position is closed at the close of the last bar opening within ``hold_ms`` of the fill bar if neither was reached
   (``time``), or at the last bar given if the data end earlier (``open``); no fill within ``fill_ms`` → ``no_fill``;
 * R = move in the direction of the call / the planned risk |entry − stop| (the size is set by the plan, so a better fill
@@ -41,7 +54,7 @@ class Bar:
 
 @dataclass(frozen=True)
 class Replay:
-    status: str  # no_data | no_fill | stop | breakeven | target | time | open
+    status: str  # no_data | no_fill | stop | stopped_before | breakeven | target | time | open
     fill_t: int | None = None
     fill: float | None = None
     exit_t: int | None = None
@@ -84,6 +97,7 @@ def replay(
     w = sorted((b for b in bars if b.t >= start_ms), key=lambda b: b.t)
     if not w:
         return Replay(status="no_data")
+    gapped_stop = False
     if entry is None:
         fi, fill = 0, w[0].open
     else:
@@ -92,6 +106,9 @@ def replay(
         if fi is None:
             return Replay(status="no_fill" if w[-1].t >= start_ms + fill_ms else "open")
         fill = min(w[fi].open, entry) if long else max(w[fi].open, entry)
+        gapped_stop = stop is not None and (fill <= stop < entry if long else fill >= stop > entry)
+        if gapped_stop:  # never fill at an open beyond the stop: book the limit at its price, stopped on the same bar
+            fill = entry
     planned = fill if entry is None else entry
     if stop is not None and (stop >= min(fill, planned) if long else stop <= max(fill, planned)):
         stop = None  # a stop on the wrong side of the entry cannot be honoured; treat the call as having none
@@ -117,6 +134,8 @@ def replay(
             break
         if trigger is not None and i > 0 and (b.high >= trigger if long else b.low <= trigger):
             cur, trigger = fill, None  # the stop moves to the fill price from the next bar
+    if gapped_stop:  # the fill bar opens beyond the stop, so the loop above stopped it at once
+        status = "stopped_before"
     if status is None:
         exit_i = len(held) - 1
         exit_px = held[exit_i].close
@@ -156,5 +175,5 @@ def replay(
         paper_ret=p_ret,
         paper_r=r_of(p_ret),
         paper_mae_r=r_of(_ret(long, fill, p_worst)),
-        target_after_stop=(p_status == "target") if status == "stop" and target is not None else None,
+        target_after_stop=(p_status == "target") if status in ("stop", "stopped_before") and target is not None else None,
     )

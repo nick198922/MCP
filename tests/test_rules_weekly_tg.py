@@ -88,7 +88,10 @@ def test_summary_on_a_real_shaped_journal(tmp_path):
     assert lines[1] == "Минулий тиждень 2025-W42 (13.10–19.10): перевірено угод 16, точно порушили хоч одне правило 4, їхній P&amp;L −$558."
     assert lines[2] == (
         "Найчастіше: 4 · денний стоп — 3, 2 · ≤ 3 лонги в альтах — 2. Ще 2 — лише наближене правило 4 (без часу відкриття, "
-        "оцінено за часом закриття), P&amp;L −$17: у «точно порушили» не входять."
+        "оцінено за часом закриття), P&amp;L −$17: у «точно порушили» не входять. "
+        # rule 6, a warning: 3 alt longs of the day-stop rows (DOGE, XRP, SOL) + 8 of the alt rows, all imports, no thesis;
+        # rule 7: the only overlap (SOL rows 101 and 104) is two imports, unknown, so not shown
+        "Правило 6 (попередження): лонгів в альтах 11, без записаної тези 11, з них імпорт з бірж 11."
     )
     # W43: the open 0DTE option bought 7 h before the 08:00 UTC delivery breaks rule 8; no P&L yet. It was bought at
     # 01:00 UTC on 20.10, inside the 48 h pause after Sunday 19.10 (the alt longs closed about −$1 800): rule 4 too
@@ -106,6 +109,64 @@ def test_summary_on_a_real_shaped_journal(tmp_path):
     for part in ("Не порада", "нічого не торгує", "$10 000"):
         assert part in rw.CAVEAT
     assert text == rw.build_summary(got, SEND_AT)  # pure
+
+
+def test_rules_6_and_7_on_the_second_line_apart_from_the_violations():
+    pepe = {**trc._t(20, "PEPE", "long", trc.D + 4 * H, trc.D + 5 * H, 3.0, trc.TG), "thesis": "листинг на Upbit"}
+    rows = trc._averaging_rows() + [pepe]
+    now = trc.D + 20 * H  # Friday of 2025-W41
+    text = rw.build_summary(rows, now)
+    lines = text.splitlines()
+    assert len(lines) <= 8 and len(text) < 2000, text
+    (w,) = rc.weekly_violations(rw.real_trades(rows), now_ts=now)
+    assert lines[2].startswith(f"Цей тиждень 2025-W41 (з 06.10): перевірено угод 17, точно порушили хоч одне правило {w['n_violating']}")
+    assert lines[3].endswith(
+        "Правило 7, усереднення збиткової (окремо від «точно порушили»): 2, P&amp;L доливок −$23. "
+        "Правило 6 (попередження): лонгів в альтах 10, без записаної тези 9, з них імпорт з бірж 2."
+    )
+    assert "з правила 7 — лише усереднення" in rw.CAVEAT and "правило 6 — лише попередження" in rw.CAVEAT
+    # what the rules rest on (review 05.12, remarks 1 and 3): «open» is the journal's, rule 6 skips options and HIP-3
+    assert "відкрита — не закрита в журналі /close" in rw.CAVEAT and "хибне «порушено»" in rw.CAVEAT
+    assert "правило 6 — лише попередження (опціони й HIP-3 не враховано)" in rw.CAVEAT
+    # closing the forgotten row now does not clear past weeks (/close records the command's time; review of item 566)
+    assert "пізнє /close минулих не знімає" in rw.CAVEAT and "/cancel" not in rw.CAVEAT
+    assert lines[-1] == f"<i>{rw._h(rw.CAVEAT)}</i>"
+    # rule 7 only unknown (an import's entry): not shown; no alt long: no rule 6 part
+    imp = [{**r, "tags": trc.HL} for r in trc._averaging_rows() if r["id"] in (5, 6)]
+    assert "Правило 7" not in rw.build_summary(imp, now) and "Правило 6" not in rw.build_summary(imp, now)
+
+
+def test_rule_7_stop_moves_on_the_second_line_from_the_store(tmp_path):
+    now = trc.D + 20 * H  # Friday of 2025-W41
+    text = rw.build_summary(trc._stop_move_rows(), now)
+    lines = text.splitlines()
+    assert len(lines) <= 8 and len(text) < 2000, text
+    # SOL 31 and ETH 33 moved their stop away (31 closed at −$40, 33 still open); apart from «точно порушили»
+    assert "Правило 7, стоп відсунуто (/movestop, окремо від «точно порушили»): 2, їхній P&amp;L −$40." in lines[3]
+    assert "перенос стопу, записаний /movestop (будь-яке послаблення, навіть стопу в плюсі; без запису — «невідомо»)" in rw.CAVEAT
+    # no recorded move: unknown, never shown as kept
+    plain = [{k: v for k, v in r.items() if k != "stop_moves"} for r in trc._stop_move_rows()]
+    assert "стоп відсунуто" not in rw.build_summary(plain, now)
+    # load_journal attaches the moves of table journal_stop_moves (schema v47) read-only
+    path = _store(
+        tmp_path / "m.sqlite",
+        max(MIGRATIONS),
+        [trc._t(1, "SOL", "long", now - 5 * H, None, None, trc.TG, entry=180.0, stop=170.0, status="open")],
+    )
+    con = sqlite3.connect(path)
+    con.execute("INSERT INTO journal_stop_moves (journal_id, ts, old_stop, new_stop) VALUES (1, ?, 170, 160)", (int(now - H),))
+    # a move voided by /movestop 1 undo is kept in the table but never read
+    con.execute("INSERT INTO journal_stop_moves (journal_id, ts, old_stop, new_stop, void) VALUES (1, ?, 160, 1500, 1)", (int(now),))
+    con.commit()
+    con.close()
+    before = path.read_bytes()
+    got, err = rw.load_journal(path)
+    assert err is None and path.read_bytes() == before
+    assert got[0]["stop_moves"] == [{"ts": int(now - H), "old_stop": 170.0, "new_stop": 160.0}]
+    assert "Правило 7, стоп відсунуто (/movestop, окремо від «точно порушили»): 1." in rw.build_summary(got, now)
+    # a store before v47 has no such table: the rows load as before
+    got, err = rw.load_journal(_store(tmp_path / "v46.sqlite", 46, [trc._t(1, "SOL", "long", now - 5 * H, None, None, trc.TG)]))
+    assert err is None and "stop_moves" not in got[0]
 
 
 def test_quiet_weeks_point_to_the_last_week_with_trades():

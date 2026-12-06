@@ -685,7 +685,7 @@ async def test_job_still_writes_walls_and_journal_when_closing_the_stream_fails(
         assert await job(rt) >= 1  # the wall is still stored
         (e,) = await rt.store.book_wall_events()
         assert e["price"] == 62_850.0 and e["reason"] == "withdrawn"
-        assert journaled == [True]
+        assert journaled == [True] * 3  # with each of the 2 minute rows, and once more after the failed close
         assert "closing the stream failed" in caplog.text
     finally:
         await rt.aclose()
@@ -847,6 +847,188 @@ async def test_job_journals_stream_hours_and_keeps_them_when_the_write_fails(sta
         await job(rt)
         cur = await rt.store.conn.execute("SELECT stream, hour_ts, failures FROM book_stream_hour")
         assert [tuple(r) for r in await cur.fetchall()] == [("bybit:book", hour, 1)]
+    finally:
+        await rt.aclose()
+
+
+async def test_job_journals_with_the_minute_rows_so_a_killed_process_keeps_them(state, tmp_path, monkeypatch):
+    # Item 534: a restart that ends in SIGKILL runs no finally; the journal must already hold the run up to the last
+    # minute row, and the end-of-run write must not count that part again.
+    hour = 3600 * 500_000
+    now = [hour + 10.0]
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake(symbols, *, max_seconds, stats):
+        st = stats.feeds["book"]
+        st.connected_since = now[0]  # what _ws_consume does on connect
+        yield {"kind": "_open", "feed": "book"}
+        yield {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0, "u": 10, "bids": BTC_BIDS, "asks": BTC_ASKS}
+        now[0] = hour + 70.0
+        st.count("frames", now[0])
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 61_000, "u": 11, "bids": [], "asks": [(63_010.0, 2.0)]}
+        blocked.set()  # mid-window: the process could be killed here
+        await release.wait()
+        now[0] = hour + 100.0
+        st.close_segment()  # the window ends: _ws_consume's finally
+
+    monkeypatch.setattr(obs, "bybit_book_stream", fake)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"], clock=lambda: now[0])
+
+    async def journal():
+        cur = await rt.store.conn.execute("SELECT hour_ts, connected_s, frames FROM book_stream_hour WHERE stream = 'bybit:book'")
+        return [tuple(r) for r in await cur.fetchall()]
+
+    run = asyncio.create_task(job(rt))
+    try:
+        await asyncio.wait_for(blocked.wait(), 2)
+        assert len(await rt.store.book_depth_rows()) == 2
+        assert await journal() == [(hour, 60.0, 1)]  # before the fix: [] until the window ended
+        release.set()
+        await asyncio.wait_for(run, 2)
+        assert await journal() == [(hour, 90.0, 1)]  # 10 -> 100 s once, not 60 + 90
+    finally:
+        release.set()
+        await asyncio.wait({run}, timeout=2)  # the run's last writes before the store closes
+        await rt.aclose()
+
+
+async def test_job_cancelled_while_journaling_stores_each_wall_once_and_keeps_the_tallies(state, tmp_path, monkeypatch):
+    # Scheduler.stop() cancels the run; if that lands in the journal write after a minute row, finally must not insert
+    # the same walls again (book_wall_event has no unique key) and the taken tallies must still reach the journal.
+    hour = 3600 * 500_000
+    now = [hour + 10.0]
+    wall = (62_850.0, 40.0)
+
+    async def fake(symbols, *, max_seconds, stats):
+        stats.feeds["book"].connected_since = now[0]  # what _ws_consume does on connect
+        yield {"kind": "_open", "feed": "book"}
+        yield {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0, "u": 10, "bids": [*BTC_BIDS, wall], "asks": BTC_ASKS}
+        yield {"kind": "trade", "symbol": "BTCUSDT", "ts": T0 + 100, "price": 62_850.0, "qty": 2.0, "side": "sell"}
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 7_000, "u": 11, "bids": [(62_850.0, 0.0)], "asks": []}
+        now[0] = hour + 70.0
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 61_000, "u": 12, "bids": [], "asks": [(63_010.0, 2.0)]}
+        await asyncio.Event().wait()  # not reached: the run is cancelled in the journal write above
+
+    monkeypatch.setattr(obs, "bybit_book_stream", fake)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"], clock=lambda: now[0])
+    real = rt.store.add_book_stream_hours
+    in_write = asyncio.Event()
+
+    async def hanging_after_the_wall(stream, hours):
+        if not in_write.is_set() and await rt.store.book_wall_events():  # the journal write that follows the wall
+            in_write.set()
+            await asyncio.Event().wait()  # cancelled here
+        return await real(stream, hours)
+
+    monkeypatch.setattr(rt.store, "add_book_stream_hours", hanging_after_the_wall)
+    run = asyncio.create_task(job(rt))
+    try:
+        await asyncio.wait_for(in_write.wait(), 2)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+        assert len(await rt.store.book_wall_events()) == 1  # before the fix: 2, finally flushed the buffer again
+        cur = await rt.store.conn.execute("SELECT hour_ts, connected_s FROM book_stream_hour WHERE stream = 'bybit:book'")
+        assert [tuple(r) for r in await cur.fetchall()] == [(hour, 60.0)]  # put back on cancel, written by finally
+    finally:
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+        await rt.aclose()
+
+
+def _wall_then_minute_stream(monkeypatch):
+    """Bybit rows: a wall that closes, then the second minute row, so walls and depth go in the same flush."""
+    wall = (62_850.0, 40.0)
+
+    async def fake(symbols, *, max_seconds, stats):
+        yield {"kind": "_open", "feed": "book"}
+        yield {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0, "u": 10, "bids": [*BTC_BIDS, wall], "asks": BTC_ASKS}
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 7_000, "u": 11, "bids": [(62_850.0, 0.0)], "asks": []}
+        yield {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 61_000, "u": 12, "bids": [], "asks": [(63_010.0, 2.0)]}
+        await asyncio.Event().wait()  # not reached: the depth write above fails or is cancelled
+
+    monkeypatch.setattr(obs, "bybit_book_stream", fake)
+
+
+async def test_job_cancelled_while_writing_depth_stores_each_wall_once(state, tmp_path, monkeypatch):
+    # Item 537: Scheduler.stop() lands in insert_book_depth after the walls of the same flush committed; finally must
+    # not insert them again (book_wall_event has no unique key), and it still writes the minute row.
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"])
+    real = rt.store.insert_book_depth
+    in_write = asyncio.Event()
+
+    async def hanging_after_the_wall(rows):
+        if not in_write.is_set() and await rt.store.book_wall_events():  # the depth write that follows the wall
+            in_write.set()
+            await asyncio.Event().wait()  # cancelled here
+        return await real(rows)
+
+    monkeypatch.setattr(rt.store, "insert_book_depth", hanging_after_the_wall)
+    run = asyncio.create_task(job(rt))
+    try:
+        await asyncio.wait_for(in_write.wait(), 2)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+        assert len(await rt.store.book_wall_events()) == 1  # before the fix: 2, finally flushed the buffer again
+        assert [d["ts"] for d in await rt.store.book_depth_rows()] == [T0 // 1000, T0 // 1000 + 60]  # retried by finally
+    finally:
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+        await rt.aclose()
+
+
+async def test_job_failing_to_write_depth_stores_each_wall_once(state, tmp_path, monkeypatch):
+    # Item 537: a plain error in insert_book_depth after the walls committed: finally retries the minute row only.
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"])
+    real = rt.store.insert_book_depth
+    failed = []
+
+    async def failing_after_the_wall(rows):
+        if not failed and await rt.store.book_wall_events():
+            failed.append(True)
+            raise sqlite3.OperationalError("database is locked")
+        return await real(rows)
+
+    monkeypatch.setattr(rt.store, "insert_book_depth", failing_after_the_wall)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await job(rt)
+        assert failed == [True]
+        assert len(await rt.store.book_wall_events()) == 1  # before the fix: 2
+        assert [d["ts"] for d in await rt.store.book_depth_rows()] == [T0 // 1000, T0 // 1000 + 60]
+    finally:
+        await rt.aclose()
+
+
+async def test_job_failing_to_write_walls_retries_them_once_in_finally(state, tmp_path, monkeypatch):
+    # The other side of item 537: walls whose insert did not happen stay buffered, finally writes them exactly once.
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    job = BookWallsJob("bybit", ["BTCUSDT"])
+    real = rt.store.insert_book_wall_events
+    calls = []
+
+    async def failing_once(rows):
+        if rows:
+            calls.append(len(rows))
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+        return await real(rows)
+
+    monkeypatch.setattr(rt.store, "insert_book_wall_events", failing_once)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await job(rt)
+        assert calls == [1, 1]  # failed in the loop, written by finally
+        assert len(await rt.store.book_wall_events()) == 1
     finally:
         await rt.aclose()
 

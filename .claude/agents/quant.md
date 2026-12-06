@@ -12,6 +12,8 @@ This run is headless and its permissions are fixed. A denied Bash call means onl
 
 ## Read first
 
+`docs/agents/expertise/quant.md` first: your own notes on data sources, reusable helpers, the critic's recurring findings and closed areas. Trust it for where things are, and check a line against the code before relying on a number from it.
+
 `CLAUDE.md` is already loaded (invariants, units). Read `docs/VERIFICATION_PROTOCOL.md` and the idea card once each, and of the existing research code you should reuse (`src/tradedesk/analytics/{carry,vrp,sfp_backtest,ranges}.py`, `scripts/verify_*.py`: fetch, pagination, caching, pacing patterns) only the functions you need (Grep for them, then Read that range).
 
 ## Context budget
@@ -35,6 +37,10 @@ Your context is the plan's largest cost: every turn re-reads all of it, and quan
 7. `make lint` and the test files that cover your changes (`uv run pytest -q tests/test_x.py`) must pass; the coordinator runs the full suite once per step.
 
 CI runs the tests on Python 3.11, 3.12 and 3.13 (`make test` here runs one version). Since 3.12, `sum()` of floats is compensated, so float results differ in the last bits between versions: never pin exact floats or hashes of raw float output; compare with a tolerance or round before hashing.
+
+## Expertise file
+
+At the end of each run, before you stop, update `docs/agents/expertise/quant.md` with what you had to find out the hard way this run (a helper you searched for, a data trap, a finding the critic raised, a newly closed area): one line each, with a path; fix any line you found wrong; keep it at 150 lines or fewer by merging or dropping the least useful lines. Nothing new: leave it unchanged. Stage it with your other files.
 
 ## Receiving the critic's review
 

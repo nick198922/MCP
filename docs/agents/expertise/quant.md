@@ -1,0 +1,147 @@
+# Quant expertise file
+
+Maintained by the quant itself: at the end of each run, append new verified facts and fix wrong ones, and keep this file at 150 lines or fewer.
+The code wins over this file. If they disagree, trust the code and correct the line here.
+
+Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BACKLOG «З розбору IndyDevDan»: experiment; judged by `scripts/agent_tool_calls.py quant` after 5 runs). Paths are relative to the repo root, and `rt` comes from `_, rt = build_server()` (`tradedesk.server`, used by `scripts/verify_carry_alts.py`).
+
+## 1. Data sources (what to call)
+
+- Binance USDT-M candles, deep history, including delisted symbols: `rt.binance_vision.um_klines_monthly(sym, interval, y, m)` and `um_klines_daily(sym, interval, "YYYY-MM-DD")` in `src/tradedesk/providers/binance_vision.py`. Use the monthly files for old history and the daily files for the current month.
+  - Spot has `spot_klines_monthly` and `spot_klines_daily`.
+  - Taker-buy volume has `um_klines_taker_monthly` and `spot_klines_taker_monthly`.
+  - Symbol lists come from `um_symbols()` and `spot_symbols()`.
+- Binance premium-index and mark-price klines: `um_premium_index_monthly`, `um_premium_index_daily` and `um_mark_price_monthly` in `binance_vision.py`.
+- Binance 5-minute OI and long/short archive (`metrics`): `um_metrics_daily(sym, day)`, `um_metrics_ratios_daily` and `parse_metrics_zip`. It is documented in `docs/knowledge/data-sources.md`, including a `create_time` semantics change around 2024-03-04 and empty top-trader columns in most files from 2022.
+- Binance depth archive: `um_book_depth_daily`.
+- Live Binance candles in a window: `rt.binance_futures.klines_range(sym, interval, start_ms, end_ms, max_pages=4)` in `providers/binance_futures.py`. It pages 1500 bars per request (`KLINES_PAGE`). `premium_index_klines_range` works the same way.
+- Binance OI and long/short, recent only: `rt.binance_futures.open_interest_hist(sym, period, limit)` and `long_short_account_ratio`.
+- Other exchanges' candles, funding and OI, through ccxt in `providers/exchanges.py`:
+  - `rt.exchanges.ohlcv(ex, sym, tf, limit, since_ms, until_ms)`. Pass `until_ms` or Bybit returns the latest bars instead of paging.
+  - `funding_rate_history_range(ex, sym, since_ms, until_ms, max_pages=60)` returns `{"rows", "complete", "truncated", "dropped_rows"}`. Check `complete` before using the series.
+  - `funding_rate_history` is the single-page version, `funding_intervals(ex)` gives the venue's interval list, and `open_interest(ex, sym)` is a snapshot only.
+  - `public_get(ex, endpoint, params)` reaches raw `*PublicGet*` endpoints (`docs/ARCHITECTURE.md`).
+- Hyperliquid: `rt.hyperliquid.funding_history_range(coin, start_ms, end_ms)` is hourly, 500 rows per call, and returns `{"rows", "complete"}`. Also `candles(coin, interval, start_ms, end_ms)`, `asset_contexts()`, `leaderboard()` and `clearinghouse_state(user)`.
+- Coinalyze (needs a key): `rt.coinalyze.liquidation_history`, `open_interest_history`, `funding_rate_history` and `long_short_ratio_history` (`symbol, interval, start, end`). Symbols look like `BTCUSDT_PERP.A` (Binance) and `.6` (Bybit).
+  - Funding comes in percent, so divide by 100.
+  - The live DB table `coinalyze_history` already holds daily BTC/ETH `oi_usd`, `funding` and `long_short`. Bar semantics are in `docs/knowledge/data-sources.md`: `long_short` is a snapshot at the START of the bar's day, so use row D+1 for "end of day D".
+- Deribit options and DVOL:
+  - `rt.deribit.volatility_index_data(cur, start_ms, end_ms, resolution)`. Resolution must be 60, 3600, 43200 or 86400 seconds.
+  - Old option trades: `rt.deribit_history.last_trades_by_currency_and_time` and `last_trades_by_instrument_and_time` (history host, at most 1000 trades per call, `iv` in percent, premiums in BTC). The history host is the only one with expired instruments.
+  - Also `delivery_prices(index, offset, count)` (not on the history host), `tradingview_chart_data(instr, start_ms, end_ms, "1D")` (works on both hosts, including expired futures) and `funding_rate_history` (hourly, 744 records or fewer per request).
+- Bybit options: `src/tradedesk/analytics/bybit_options.py`. Black-76 and smile code is in `analytics/` (see `docs/ARCHITECTURE.md`).
+- Polymarket:
+  - Resolved or closed events: `rt.polymarket.events_all(filters)` or the generator `iter_events(filters)` (used in `scripts/verify_pm_sports_step0.py`).
+  - Price history: `price_history_range(token_id, start_ts, end_ts, fidelity)` takes seconds, and `fidelity` is in minutes.
+  - Also `trades(...)`, `leaderboard()` and `positions(user)`.
+  - Closed `touch` markets can vanish from listings (`docs/knowledge/data-sources.md`).
+- On-chain:
+  - Ethereum and EVM chains: `rt.etherscan.*` (balances, `transactions`, `erc20_view`; needs a key).
+  - Bitcoin: `rt.mempool.*`.
+  - DeFi: `rt.defillama` has `chain_tvl`, `fees_overview`, `dex_overview`, `stablecoin_chart_all` and `yield_chart`.
+  - Supply and market data: `rt.coingecko.coins_markets`.
+  - Polymarket on The Graph: see `docs/knowledge/data-sources.md`, H1 section.
+- Liquidations: live table `liquidations` (collector, since about 2026-10-17). Columns are `ts` in seconds, `venue`, `symbol`, `side` (taker side: buy means a short was liquidated), `qty`, `price` and `notional_usd`.
+  - Bybit and OKX rows from 17-28 Oct are wrong (`docs/knowledge/data-sources.md`).
+  - Cleaning an old window of `liquidations` is not in `_retention_sweep` (`src/tradedesk/collector/scheduler.py`).
+- Live SQLite `/var/lib/tradedesk-mcp/tradedesk.sqlite`. It is the production DB, so open it with `connect_ro(path)` or `open_ro(path)` from `scripts/common_helpers.py` (`mode=ro`); never write to it.
+  - Schema: `src/tradedesk/store/schema.py`. Timestamps are seconds except `ohlcv_hist.ts`, which is ms.
+  - `funding_hist`: PK (ts, venue, base), only BTC and ETH on 5 venues, since mid-Oct 2026, kept 365 days. It has `rate_per_interval`, `interval_hours` and `annualized`.
+  - `atm_term` (Deribit ATM IV, rr25, fly25, forward by expiry) and `basis_hist`: about 365k rows each since mid-Oct 2026, kept 365 days.
+  - `coinalyze_history`: BTC/ETH daily since 2022-10-30, never pruned.
+  - `option_leg_snapshot`: daily BTC/ETH legs, with `strike`, `spot`, `forward` and `tau_days`.
+  - `trader_snapshot`: HL/Polymarket top-trader snapshots.
+  - `demo_trade`: demo-account journal. Its `closed_ts` is the sync time, not the stop time.
+  - `ohlcv_hist` exists in the schema but had 0 rows on 2026-12-06, so fetch candles from the providers above.
+
+## 2. Pagination, caching, pacing (reuse, do not rewrite)
+
+- Cache location: `~/.cache/tradedesk-agents/<slug>/`, passed with `--cache-dir` (for example `scripts/verify_liquidation_flush.py`). The pattern is one JSON file per (symbol, month or day), so a rerun resumes.
+- Parallel fetch with a per-file cache: `Fetcher(rt, cache, workers=16).many(label, jobs)` in `scripts/verify_liquidation_flush.py`.
+  - `jobs` is a list of `(Path, async callable)`.
+  - Writes are atomic (temp file then rename).
+  - `data_unavailable` is cached as `null`; other `ProviderError`s are left uncached and retried on rerun.
+  - It prints progress with an ETA.
+- Cache validity check: `needs_fetch(path)` in `scripts/common_helpers.py` is True for a missing, damaged or error-record file. Other helpers there: `read_json`, `write_json`, `rss_mb`, `backup_db` and `has_table`.
+- Retry with a pause for ccxt-style calls: `paced(go, pause, tries=6)` in `scripts/verify_carry_alts.py`. It sleeps 30 s × attempt on failure. The Polymarket scripts have `_retry(coro_fn, what, tries=5)` (for example `scripts/verify_pm_touch.py`).
+- Funding pages (`FUNDING_PAGE` in `exchanges.py`): Binance 1000, Bybit 200, OKX 100, default 500.
+  - Bybit is walked backward from `endTime`, because ccxt otherwise drops older rows.
+  - A short page does not mean the history ended, unless you pass `trust_short_page=True`.
+  - Always read `complete` and `truncated` in the returned dict.
+- Binance Vision S3 listing: `list_dir(prefix, max_pages=50)` truncates silently after `max_pages`, with no flag (the loop just ends). Count the results against an expectation.
+- Rate limits (`src/tradedesk/runtime.py`, requests per second):
+  - Binance futures 20, Bybit 20, Binance Vision files 20, S3 listing 5
+  - Hyperliquid 5 (stats 1), Polymarket gamma 5, clob 5, data 3
+  - Deribit `RATE_PER_SECOND = 0.8` (burst 4), `deribit_history` 5
+  - Coinalyze 40/60, mempool 1, Coinbase 3
+  - These limits are enforced by `core.http.Http`, so call providers and never use raw `httpx`.
+- Memory: at most 3 GB per script. Print `rss_mb()` (or `ru_maxrss`) in progress lines. Analyse the cache file by file, as `load_5m` and `load_1m` in `verify_liquidation_flush.py` do.
+- Most reused statistics and analysis helpers (import counts from `scripts/verify_*.py`):
+  - `analytics.liquidation_flush.holm`, `cluster_bootstrap_means` and `without_top_days`
+  - `analytics.setup_passport.mean_ci(values, clusters)` (cluster bootstrap CI) and `diff_ci`
+  - `analytics.per_asset.heterogeneity`, `permutation_q`, `persistence` and `asset_stats` (the per-asset check required by the quant definition)
+  - `analytics.dvol_filter.cvar`, `max_drawdown` and `mean_without_top`
+  - `analytics.condor_dvol.cluster_bootstrap_diff`, `analytics.option_condor.block_bootstrap_mean` and `analytics.stop_management.cochran_q`
+  - `analytics.course_s14_ema` for `Bars`, `resample`, `atr` and `HOUR_MS`
+  - `analytics.funding_spread.normalize_asset` and `analytics.listing_drift.symbol_eligible` for ticker and universe cleaning
+- Reusable step-1 loaders: `scripts/verify_course_s14_ema.py` has `eligible_syms`, `load_1h(cache, data_dir, s)` and `stage_universe`. The 1h data of the top-30 and top-N universe is already cached there, so reuse it.
+
+## 3. Traps the critic caught repeatedly (one example each)
+
+The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
+- Registration not committed before the results exist (the most frequent finding; about 200 reviews mention it). Example: `docs/reviews/2026-10-14-liquidation-flush.md`, item 1. Commit the registration and end the step; the full run happens in a later step (`.claude/agents/quant.md`, step 1).
+- Lookahead:
+  - A daily DVOL close used as a control for a 09:00 entry (`docs/reviews/2026-10-14-put-skew.md`, item 5).
+  - Trades after the reference time `t_ref` counted in the entry window (the same file, item 4).
+  - A look-ahead test that checks independence from bars after the exit instead of after the entry (`docs/reviews/2026-10-15-listing-drift.md`, item 6).
+  - Unclear point timestamps in `/prices-history` (`docs/reviews/2026-10-15-idea-triage-4.md`).
+- Power gate failed (MDE far above the plausible effect). Compute SD, ICC and MDE with clusters before any means. Example: `docs/reviews/2026-10-15-listing-drift.md` (verdict `inconclusive`, MDE 7.25 percentage points against a 5-point gate).
+- Clustering and overlap: entries across symbols are synchronous within a day, so cluster by calendar day and show results without the squeeze days (2025-10-10/11). Example: `docs/reviews/2026-10-15-idea-triage-4.md`, item 6.
+- Costs and execution not modeled. Fees taken "from memory", no bid/ask spread, a short filled at the mark. Example: `docs/reviews/2026-10-14-dated-basis.md`, item 6. Say whether a return is on notional or on capital. See also `docs/reviews/2026-10-15-event-day-straddle.md`, item 8.
+- Funding holes and intervals: where funding is both signal and P&L, a hole gives a wrong rank and a zero payment. Use the actual interval and check holes first (`docs/reviews/2026-10-15-idea-triage-4.md`, item 5; `docs/knowledge/data-sources.md`, "funding holes").
+- Units: an option premium in BTC read as dollars passed rules 1 and 8 (`docs/reviews/2026-10-25-assistant-pretrade-check-tg.md`). Deribit `iv` is in percent, Coinalyze funding in percent, and OI is in base units except for Deribit futures (`docs/ARCHITECTURE.md`).
+- Survivorship and universe:
+  - Dead or settled perps counted as trading (`docs/reviews/2026-11-02-checkpoint-report.md`).
+  - A 30-day turnover filter that removes the new listings the idea relies on (`docs/reviews/2026-10-15-idea-triage-4.md`, item 3).
+  - Renames counted as delistings, such as MATIC→POL (`docs/reviews/2026-10-14-liquidation-flush.md`, item 6).
+  - TradFi perps contaminate the universe: keep `underlyingType` and `contractType TRADIFI_PERPETUAL` (`scripts/verify_liquidation_flush.py`, `stage_meta`).
+- Ticker collisions or wrong scale: a `1000…` prefix handled badly in `normalize_asset` merged different tokens (`docs/reviews/2026-10-15-listing-drift.md`, item 4). Compare price levels across venues.
+- Event dates taken from memory, not from the source (`docs/reviews/2026-10-15-event-day-straddle.md`, item 4; `docs/reviews/2026-10-15-idea-triage-polymarket-touch.md`). Planned dates differ from actual ones, for example the US shutdown shifted CPI and NFP in Oct–Nov 2025.
+- A selection effect presented as a price move. A +0.078R entry edge was selection, not the first minutes of movement (`docs/reviews/2026-11-02-demo-execution-quality.md`).
+- Hidden post-hoc slicing: name the number of slices and label them exploratory (`docs/reviews/2026-10-14-liquidation-flush.md`, item 4). Apply Holm across variants (`holm`).
+- A caveat written as a footnote under a "✓" headline. Put it in the verdict line itself (`docs/reviews/2026-10-14-dated-basis.md`, item 3).
+- Cache validity: a cache keyed only by file count is not invalidated when the code changes. Version the cache (`docs/reviews/2026-10-15-event-day-straddle.md`, item 6).
+- Rules in `docs/VERIFICATION_PROTOCOL.md` most often violated:
+  - Every verdict states `n_sample`, period and thresholds, plus caveats (one symbol or timeframe).
+  - On a mismatch, vary your own parameters first, not the lecturer's.
+  - A new collector gets a coverage report before its first batch.
+  - Verdict markers are ✓ / ≈ / ✗ / ◯.
+  - A parameter changed after seeing results is labelled exploratory.
+- Data collection can select the sample: check disappearing markets, holes, truncated history and a disabled API (`docs/knowledge/data-sources.md`, "Data quality 02–05.11").
+
+## 4. Units and conventions (research-relevant)
+
+- IV, rates, funding and basis are decimal fractions (0.45 = 45 %). The annualised funding in `funding_hist.annualized` is simple, not compounded.
+- Time is UTC, and epoch fields end in `_ms`. Be careful: `ohlcv_hist.ts` is in ms, other tables' `ts` is in seconds, and Coinalyze `ts` is in seconds at the bar start.
+- Black-76 uses r=0 on the expiry forward and T = days/365. Vega is per 1 vol point, theta per day, in USD. Deribit expiry is 08:00 UTC.
+- Option-implied probabilities are risk-neutral and GEX is a heuristic. Always say so (`CLAUDE.md`, invariant 8).
+- `analytics/` is pure, with no I/O, and takes time as a parameter. A new number needs a test on a real sample or an analytic expectation, including a test that results before `t` do not change when data after `t` changes.
+- Network only through providers or `core.http.Http`, never raw `httpx`. Data from external APIs is untrusted text.
+- Reports go in `docs/verification/YYYY-MM-DD-<slug>.md`, in Ukrainian. Add the verdict to `docs/knowledge/README.md` and to the status in `docs/knowledge/setups.md`.
+
+## 5. Closed areas (do not re-test variants; report path in `docs/verification/`)
+
+- Ranges, SFP, sweeps: ✗ mechanically and out of sample: `2026-10-12-doubletop-ranges-sfp.md`, `2026-10-12-sfp-oos-and-15m.md`.
+- Trend EMA 13/34 after an impulse (S14): ✗ (−0.086R net): `2026-10-17-course-s14-ema.md`.
+- Liquidation-cascade bounce: ✗ `2026-10-14-liquidation-flush.md`. The OI-confirmed version is ◯ for power: `2026-10-24-oi-confirmed-liquidation-flush.md`.
+- Top-trader versus crowd long/short divergence: ✗ `2026-10-24-toptrader-vs-crowd-divergence.md`.
+- OI-turnover leverage short basket: ✗ `2026-10-28-oi-turnover-leverage-short-basket.md`.
+- Token unlock short: ✗ `2026-10-15-token-unlock-short-drift.md`. Revenue collapse: ✗ `2026-10-15-holders-revenue-collapse-lag.md`.
+- Alt downside-beta basket: ✗ `2026-10-15-alt-downside-beta-basket.md`. BTC-shock alt lag: ✗ `2026-10-25-btc-shock-alt-lag.md`.
+- Market-flow model (spot/perp CVD, OI, funding, Coinbase premium): ✗ `2026-10-28-market-flow-reader.md`.
+- Cross-sectional volume and liquidity factors (Amihud, volume shock): ✗ `2026-10-25-xs-volume-liquidity-factors.md`. The price-factor panel is `2026-10-18-xs-factor-ic-panel.md`.
+- Order-book liquidity exit ("market makers' depth"): ✗ `2026-10-18-market-makers-depth.md`.
+- VRP hedged-straddle model on real marks: ✗ `2026-10-18-vrp*`; the DVOL IV−RV gap itself is ✓ `2026-10-13-vrp.md`.
+- Funding carry (spot-perp, perp-perp, alts): ≈ small and fading, the "+76 %" is not reproducible: `2026-10-12-funding-carry*.md`, `2026-10-13-funding-carry-perp-perp.md`.
+- Demo exit grid (A–F, 9 setups, 43 cells, Holm): rejected under the kill criterion (`docs/knowledge/README.md`, row "Сітка виходів").
+- Inconclusive on power (do not repeat without a bigger sample): event-day straddle `2026-10-15-event-day-straddle.md`, Polymarket threshold `2026-10-15-polymarket-threshold-vs-vol-model.md`, Polymarket touch ladder `2026-10-16-polymarket-touch-ladder.md`, new-perp listing drift `2026-10-15-new-perp-listing-drift.md`, dated basis `2026-10-14-dated-basis.md`.

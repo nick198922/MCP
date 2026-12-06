@@ -5,7 +5,8 @@
     uv run python scripts/verify_demo_vs_placebo.py --stage run [--now-ms MS]
 
 Closed demo trades are read over a ``mode=ro`` SQLite connection (no write). Candles come through the runtime providers
-(``rt.exchanges``: Bybit OHLCV and v5 daily klines, paged, rate-limited) into a per-file JSON cache under
+(``rt.exchanges``: Bybit OHLCV and v5 daily klines, paged, rate-limited; ``--pause-s`` between OHLCV fetches that
+miss the cache) into a per-file JSON cache under
 ``--cache-dir``. ``smoke`` prints counts and coverage only (no R, no Δ); ``run`` prints the registered tables and writes
 the rows to ``--out``. Read-only public data: nothing here places, changes or cancels an order.
 """
@@ -20,6 +21,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,9 @@ SEED, N_BOOT = 20261030, 10_000
 HOUR_MS, DAY_MS = 3_600_000, 86_400_000
 ATR_BARS = 60  # signal-timeframe bars fetched up to the signal bar (Wilder ATR14 seeds after 15)
 DEFAULT_CACHE = "~/.cache/tradedesk-agents/demo-vs-placebo"
+# Seconds between candle fetches that reach Bybit (cache hits never wait): on 2026-11-28 four placebo requests got
+# retCode 10006 'Too many visits' within ~7 s. Timing only: the draws, candles asked for and outcomes are unchanged.
+PAUSE_S = 0.25
 
 
 def iso(ms: int) -> str:
@@ -110,10 +115,33 @@ def counts(db: str, setups: tuple[str, ...], signal_before: int) -> int:
     return 0
 
 
-def open_sources(cache: Path) -> tuple[Runtime, Builder, dvb.Fetch, dvb.DayFetch]:
+def paced(
+    fetch: dvb.Fetch,
+    pause_s: float,
+    *,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dvb.Fetch:
+    """``fetch`` that waits until ``pause_s`` seconds have passed since the previous call ended (failed or not). Wrap
+    the uncached fetch, so that only requests reaching the venue wait; ``pause_s <= 0`` never sleeps."""
+    last: list[float | None] = [None]
+
+    async def f(symbol: str, tf: str, since_ms: int, until_ms: int) -> list[list[float]]:
+        if pause_s > 0 and last[0] is not None and (wait := last[0] + pause_s - clock()) > 0:
+            await sleep(wait)
+        try:
+            return await fetch(symbol, tf, since_ms, until_ms)
+        finally:
+            last[0] = clock()
+
+    return f
+
+
+def open_sources(cache: Path, pause_s: float = PAUSE_S) -> tuple[Runtime, Builder, dvb.Fetch, dvb.DayFetch]:
     rt = Runtime(dataclasses.replace(Settings.from_env(), db_path=""))
     b = Builder()
-    return rt, b, v12.cached(dvb.venue_fetch(rt, b, "bybit"), cache, "bybit"), v12.cached_day(dvb.bybit_day_fetch(rt, b), cache)
+    fetch = v12.cached(paced(dvb.venue_fetch(rt, b, "bybit"), pause_s), cache, "bybit")  # cache hits skip the pause
+    return rt, b, fetch, v12.cached_day(dvb.bybit_day_fetch(rt, b), cache)
 
 
 async def crypto_perps(rt: Runtime, b: Builder) -> list[tuple[str, str]]:
@@ -154,9 +182,22 @@ async def coin_bars(fetch: dvb.Fetch, sym: str, tf: str, sig: int, hold: int, no
     return bars, path
 
 
-async def evaluate(t: dict[str, Any], perps: list, turn: dict, fetch: dvb.Fetch, now: int, fees_k: tuple[float, ...]) -> dict[str, Any]:
+async def evaluate(
+    t: dict[str, Any],
+    perps: list,
+    turn: dict,
+    fetch: dvb.Fetch,
+    now: int,
+    fees_k: tuple[float, ...],
+    fails: Callable[[], int] = lambda: 0,
+) -> dict[str, Any]:
     """One demo trade: its ATR geometry, the pool, K_WIDE placebo outcomes (fees x each of ``fees_k``) and the signal
-    coin simulated with the placebo construction. R values stay in the returned row; ``smoke`` never prints them."""
+    coin simulated with the placebo construction. R values stay in the returned row; ``smoke`` never prints them.
+
+    ``fails()`` is the running count of failed provider requests (``len(b.missing)``); ``row['provider_failures']``
+    splits the requests this trade added: the signal coin's own fetches, the main draw, the no-gold draw (only coins
+    it fetched itself: a coin reused from the main draw is fetched once and counted under main), plus the number of
+    draw slots whose coin had a failed request (a reused coin counts in both draws). Bookkeeping only."""
     d = DemoTrade.from_row(t)
     tf = d.timeframe
     hold = hold_ms(d.setup, tf)
@@ -175,7 +216,10 @@ async def evaluate(t: dict[str, Any], perps: list, turn: dict, fetch: dvb.Fetch,
         "closed_ts_raw": t.get("closed_ts"),
         "be_rule": rule.name,
     }
+    f0 = fails()
     bars, path = await coin_bars(fetch, d.symbol, tf, sig, hold, now)
+    pf = {"signal": fails() - f0, "main": 0, "no_gold": 0, "main_slots": 0, "no_gold_slots": 0}
+    row["provider_failures"] = pf
     a = dp.atr_at(bars, sig)
     k = dp.stop_atr_mult(d.entry, d.stop, a) if a is not None else None
     row.update(atr=a, k_atr=k, status="ok")
@@ -191,10 +235,14 @@ async def evaluate(t: dict[str, Any], perps: list, turn: dict, fetch: dvb.Fetch,
     pool = pool_for(sig // DAY_MS * DAY_MS, perps, turn, d.symbol)
     row["pool_n"] = len(pool)
     seen: dict[str, dict[str, Any]] = {}  # coin -> outcomes: the no-gold draw reuses coins of the main draw
+    coin_fails: dict[str, int] = {}  # coin -> failed requests of its one fetch
 
-    async def one(c: str) -> dict[str, Any]:
+    async def one(c: str, draw: str) -> dict[str, Any]:
         if c not in seen:
+            f1 = fails()
             cb, cp = await coin_bars(fetch, c, tf, sig, hold, now)
+            coin_fails[c] = fails() - f1
+            pf[draw] += coin_fails[c]
             seen[c] = {
                 "coin": c,
                 **{
@@ -206,11 +254,15 @@ async def evaluate(t: dict[str, Any], perps: list, turn: dict, fetch: dvb.Fetch,
             }
         return seen[c]
 
-    row["placebo"] = [await one(c) for c in draw_coins(d.link_id, pool, K_WIDE)]
+    main = draw_coins(d.link_id, pool, K_WIDE)
+    row["placebo"] = [await one(c, "main") for c in main]
     # descriptive (amendment 2026-11-24): the same draw on the pool without tokenised gold
     pool_ng = [c for c in pool if not dp.is_gold(c)]
     row["pool_gold"] = len(pool) - len(pool_ng)
-    row["placebo_ng"] = [await one(c) for c in draw_coins(d.link_id, pool_ng, K_WIDE)] if row["pool_gold"] else row["placebo"]
+    ng = draw_coins(d.link_id, pool_ng, K_WIDE) if row["pool_gold"] else main
+    row["placebo_ng"] = [await one(c, "no_gold") for c in ng] if row["pool_gold"] else row["placebo"]
+    pf["main_slots"] = sum(coin_fails[c] > 0 for c in main)
+    pf["no_gold_slots"] = sum(coin_fails[c] > 0 for c in ng)
     return row
 
 
@@ -220,10 +272,48 @@ def day_span(rows: list[dict[str, Any]]) -> tuple[int, int]:
     return (days[0] - DAY_MS, days[-1]) if days else (0, -1)
 
 
+def failure_split(rows: list[dict[str, Any]], n_missing: int) -> dict[str, int]:
+    """``meta.missing_split``: failed provider requests by step (they add up to ``n_missing``) and the placebo draw
+    slots whose coin had a failed request, out of all slots of each draw."""
+    tot = {k: sum(int((r.get("provider_failures") or {}).get(k, 0)) for r in rows) for k in ("signal", "main", "no_gold")}
+    return {
+        "listing_turnover": n_missing - sum(tot.values()),
+        **tot,
+        "main_slots": sum(int((r.get("provider_failures") or {}).get("main_slots", 0)) for r in rows),
+        "main_slots_n": sum(len(r.get("placebo") or []) for r in rows),
+        "no_gold_slots": sum(int((r.get("provider_failures") or {}).get("no_gold_slots", 0)) for r in rows),
+        "no_gold_slots_n": sum(len(r.get("placebo_ng") or []) for r in rows),
+    }
+
+
+def failures_lines(meta: dict[str, Any]) -> list[str]:
+    """Report lines on provider failures; a meta written before ``missing_split`` existed gives the total only."""
+    n = meta.get("n_missing")
+    if n is None:
+        return ["provider failures — (not recorded in this run's meta)"]
+    sp = meta.get("missing_split")
+    if not isinstance(sp, dict):
+        return [f"provider failures {n} (main draw —, no-gold draw —: this run's meta has the total only) — failed provider requests"]
+    g = lambda k: sp.get(k, "—")  # noqa: E731
+    return [
+        f"provider failures {n} (main draw {g('main')}, no-gold draw {g('no_gold')}; signal coin {g('signal')}, "
+        f"listing + daily turnover {g('listing_turnover')})",
+        "  counted: failed provider requests; a coin the no-gold draw reuses from the main draw is fetched once and "
+        "counted under main; the signal coin's own fetches belong to neither draw",
+        f"  placebo draw slots whose coin had a failed request: main {g('main_slots')} of {g('main_slots_n')}, "
+        f"no-gold {g('no_gold_slots')} of {g('no_gold_slots_n')}",
+    ]
+
+
 async def collect(
-    rows: list[dict[str, Any]], cache: Path, now: int, fees_k: tuple[float, ...], span: tuple[int, int]
+    rows: list[dict[str, Any]],
+    cache: Path,
+    now: int,
+    fees_k: tuple[float, ...],
+    span: tuple[int, int],
+    pause_s: float = PAUSE_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    rt, b, fetch, fday = open_sources(cache)
+    rt, b, fetch, fday = open_sources(cache, pause_s)
     try:
         perps = await crypto_perps(rt, b)
         t0 = time.time()
@@ -238,10 +328,11 @@ async def collect(
         out = []
         t1 = time.time()
         for i, r in enumerate(rows):
-            out.append(await evaluate(r, perps, turn, fetch, now, fees_k))
+            out.append(await evaluate(r, perps, turn, fetch, now, fees_k, lambda: len(b.missing)))
             if (i + 1) % 10 == 0:
                 print(f"  trades {i + 1}/{len(rows)}  {time.time() - t1:.0f}s  peak RSS {cmn.rss_mb():.0f} MB", flush=True)
         meta.update(trades_s=round(time.time() - t1, 1), missing=[str(x) for x in b.missing][:20], n_missing=len(b.missing))
+        meta.update(missing_split=failure_split(out, len(b.missing)), pause_s=pause_s)
         return out, meta
     finally:
         await rt.aclose()
@@ -379,6 +470,7 @@ def report_v2(rows: list[dict[str, Any]], meta: dict[str, Any], now: int, label:
     for k in (K_WIDE, K_MAIN):
         pst = Counter(p["1.0"]["status"] for r in rows if r["status"] == "ok" for p in r["placebo"][:k])
         out.append(f"placebo statuses (K={k}): {dict(pst)}")
+    out += failures_lines(meta)
     out.append("\nОсновне (Δ = R демо − середнє R десяти плацебо; boot — кластерний бутстреп за днем; t — CR1, df G−1):")
     main: dict[str, tuple[dict, dict]] = {}
     for s in setups:
@@ -484,7 +576,7 @@ def cochran(groups: dict[str, list[float]]) -> tuple[float, int, float] | None:
 # ---------------------------------------------------------------- stages
 
 
-def smoke(db: str, cut: int, cache: Path, sample: int) -> int:
+def smoke(db: str, cut: int, cache: Path, sample: int, pause_s: float = PAUSE_S) -> int:
     rows, status = load_trades(db, cut)
     print(f"cutoff {CUTOFF} UTC; closed S38/S39/S40 rows: {len(rows)}")
     for s in SETUPS:
@@ -502,7 +594,7 @@ def smoke(db: str, cut: int, cache: Path, sample: int) -> int:
         pick += [r for r in rows if r["setup"] == s][-sample:]
     now = int(time.time() * 1000)
     t0 = time.time()
-    got, meta = asyncio.run(collect(pick, cache, now, (1.0,), day_span(rows)))
+    got, meta = asyncio.run(collect(pick, cache, now, (1.0,), day_span(rows), pause_s))
     dt = time.time() - t0
     print(
         f"sample: {len(pick)} trades, {dt:.0f}s (daily turnover {meta['turnover_s']}s for {meta['perps']} perps; trades {meta['trades_s']}s), "
@@ -520,10 +612,10 @@ def smoke(db: str, cut: int, cache: Path, sample: int) -> int:
     return 0
 
 
-def run(db: str, cut: int, cache: Path, now: int, out_dir: Path) -> int:
+def run(db: str, cut: int, cache: Path, now: int, out_dir: Path, pause_s: float = PAUSE_S) -> int:
     rows, _ = load_trades(db, cut)
     print(f"cutoff {CUTOFF}; closed rows {len(rows)}; now {iso(now)} ({now})", flush=True)
-    got, meta = asyncio.run(collect(rows, cache, now, (1.0, 1.5), day_span(rows)))
+    got, meta = asyncio.run(collect(rows, cache, now, (1.0, 1.5), day_span(rows), pause_s))
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "rows.json").write_text(
         json.dumps({"now_ms": now, "cutoff": CUTOFF, "meta": meta, "rows": got}, default=str), encoding="utf-8"
@@ -548,14 +640,14 @@ def window_rows(db: str, setups: tuple[str, ...], sb: int) -> list[dict[str, Any
     return closed
 
 
-def smoke_v2(db: str, setups: tuple[str, ...], sb: int, cache: Path, sample: int) -> int:
+def smoke_v2(db: str, setups: tuple[str, ...], sb: int, cache: Path, sample: int, pause_s: float = PAUSE_S) -> int:
     """Coverage only (no R, no Δ) on the last ``sample`` trades of the window."""
     rows = window_rows(db, setups, sb)
     if rows is None:
         return 2
     pick = rows[-sample:]
     t0 = time.time()
-    got, meta = asyncio.run(collect(pick, cache, int(time.time() * 1000), (1.0,), day_span(rows)))
+    got, meta = asyncio.run(collect(pick, cache, int(time.time() * 1000), (1.0,), day_span(rows), pause_s))
     print(
         f"sample {len(pick)} trades, {time.time() - t0:.0f}s, perps {meta['perps']}, failures {meta['n_missing']}, peak RSS {cmn.rss_mb():.0f} MB"
     )
@@ -569,7 +661,7 @@ def smoke_v2(db: str, setups: tuple[str, ...], sb: int, cache: Path, sample: int
     return 0
 
 
-def run_v2(db: str, setups: tuple[str, ...], sb: int, cache: Path, now: int, out_dir: Path) -> int:
+def run_v2(db: str, setups: tuple[str, ...], sb: int, cache: Path, now: int, out_dir: Path, pause_s: float = PAUSE_S) -> int:
     if now > int(time.time() * 1000):
         print(f"refused: --now-ms {iso(now)} UTC is in the future (the registered run waits for it)")
         return 2
@@ -582,7 +674,7 @@ def run_v2(db: str, setups: tuple[str, ...], sb: int, cache: Path, now: int, out
         return 2
     label = f"signal_ts < {iso(sb)} UTC"
     print(f"{label}; closed rows {len(rows)}; now {iso(now)} ({now})", flush=True)
-    got, meta = asyncio.run(collect(rows, cache, now, (1.0, 1.5), day_span(rows)))
+    got, meta = asyncio.run(collect(rows, cache, now, (1.0, 1.5), day_span(rows), pause_s))
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "rows.json").write_text(
         json.dumps({"now_ms": now, "signal_before": iso(sb), "protocol": "v2", "meta": meta, "rows": got}, default=str), encoding="utf-8"
@@ -605,6 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=DEFAULT_CACHE + "/run")
     ap.add_argument("--now-ms", type=int, default=None)
     ap.add_argument("--sample", type=int, default=2, help="smoke: the last N closed trades of each setup")
+    ap.add_argument("--pause-s", type=float, default=PAUSE_S, help="seconds between candle fetches that reach Bybit (0 = none)")
     a = ap.parse_args(argv)
     cut = cutoff_ms(a.cutoff)
     cache = Path(a.cache_dir).expanduser()
@@ -614,13 +707,13 @@ def main(argv: list[str] | None = None) -> int:
     if a.signal_before:  # protocol v2 (registration 2026-11-25)
         sb = cutoff_ms(a.signal_before)
         if a.stage == "smoke":
-            return smoke_v2(a.db, setups, sb, cache, a.sample)
+            return smoke_v2(a.db, setups, sb, cache, a.sample, a.pause_s)
         now = a.now_ms if a.now_ms is not None else int(time.time() * 1000)
-        return run_v2(a.db, setups, sb, cache, now, Path(a.out).expanduser())
+        return run_v2(a.db, setups, sb, cache, now, Path(a.out).expanduser(), a.pause_s)
     if a.stage == "smoke":
-        return smoke(a.db, cut, cache, a.sample)
+        return smoke(a.db, cut, cache, a.sample, a.pause_s)
     now = a.now_ms if a.now_ms is not None else int(time.time() * 1000)
-    return run(a.db, cut, cache, now, Path(a.out).expanduser())
+    return run(a.db, cut, cache, now, Path(a.out).expanduser(), a.pause_s)
 
 
 if __name__ == "__main__":

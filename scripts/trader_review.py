@@ -380,9 +380,14 @@ def fix(
     save: Callable[[], None] = lambda: None,
 ) -> list[str]:
     """At most one automatic fix round (one Claude run per tick) for a PR whose reviewed head got `changes` and has
-    rounds left; the round is counted and ``save``d before the fixer starts, so a killed run is never repeated."""
+    rounds left; the round is counted and ``save``d before the fixer starts. A round still marked `running` was cut off
+    (the unit is a oneshot, ticks never overlap): it is tried again, and MAX_FIXES bounds the repeats."""
     lines: list[str] = []
-    todo = [(k, v) for k, v in state.items() if k.isdigit() and v.get("verdict") == "changes" and v.get("review") and not v.get("fix")]
+    todo = [
+        (k, v)
+        for k, v in state.items()
+        if k.isdigit() and v.get("verdict") == "changes" and v.get("review") and v.get("fix") in (None, "running")
+    ]
     for key, seen in todo:
         if fixes_done(state, key) >= MAX_FIXES:
             continue
@@ -424,7 +429,16 @@ def fix(
     return lines
 
 
+def add_uv_to_path() -> None:
+    """The systemd user manager's PATH has no ~/.local/bin, where uv lives (06.12: every automatic fix died on it)."""
+    local = str(Path.home() / ".local" / "bin")
+    path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    if local not in path.split(os.pathsep):
+        os.environ["PATH"] = local + os.pathsep + path
+
+
 def main(argv: list[str] | None = None) -> int:
+    add_uv_to_path()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default="nick198922/MCP")
     ap.add_argument("--dry-run", action="store_true", help="list the PRs that would be reviewed; no Claude, no state")

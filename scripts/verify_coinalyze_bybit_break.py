@@ -110,6 +110,9 @@ def print_coverage(cov: list[dict]) -> bool:
 
 
 def load(con: sqlite3.Connection, symbol: str) -> tuple[dict[int, float], dict[int, float]]:
+    # This script found the level breaks itself (2026-11-28 report): '.6' liq_usd rows before 2025-03-07 are not
+    # comparable with later ones nor with each other across ~2024-10-31, '.A' levels across ~2026-04-13 may not be
+    # (schema 45 comment). The registered test compares levels across 2025-02-20 on purpose; reuse elsewhere must not.
     liq = {
         lb.day_of(ts): float(a) + float(b)
         for ts, a, b in con.execute(
@@ -231,7 +234,8 @@ async def tool_rows(url: str, coin: str, venue: str) -> list[dict[str, Any]]:
 
 
 def tool_check(con: sqlite3.Connection, url: str, now: int) -> dict[str, Any]:
-    """Stored liq_usd rows vs the tool, per coin x venue, closed days only."""
+    """Stored liq_usd rows vs the tool, per coin x venue, closed days only (an equality check of values, not of levels:
+    the level breaks of the schema 45 comment do not matter here)."""
     today = now // lb.DAY * lb.DAY
     out: dict[str, Any] = {"now": now, "closed_before": iso(today // lb.DAY), "days": TOOL_DAYS, "pairs": {}}
     for coin, syms in COINS.items():

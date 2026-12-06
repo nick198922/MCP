@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import json
 import sqlite3
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -746,7 +746,10 @@ class Store:
         return None if row is None or row[0] is None else int(row[0])
 
     async def coinalyze_history_rows(self, symbol: str, metric: str, since_ts: int = 0) -> list[dict[str, Any]]:
-        """Stored bars of one series with ts >= ``since_ts``, oldest first."""
+        """Stored bars of one series with ts >= ``since_ts``, oldest first.
+
+        ``liq_usd`` rows have level breaks (schema 45 comment): ``.6`` rows before 2025-03-07 are not comparable with
+        later ones nor with each other across ~2024-10-31; ``.A`` levels across ~2026-04-13 may not be comparable."""
         cur = await self.conn.execute(
             "SELECT * FROM coinalyze_history WHERE symbol = ? AND metric = ? AND ts >= ? ORDER BY ts", (symbol, metric, since_ts)
         )
@@ -1803,7 +1806,9 @@ class Store:
                 float(r["qty"]),
                 float(r["price"]),
                 float(r["notional_usd"]),
-                r.get("qty_src"),  # Binance: 'z' / 'q'; NULL = not marked (other venues, Binance rows of the old parser)
+                # Binance: 'z' / 'q' (COIN-M: 'z:coinm' / 'q:coinm', converted from contracts); NULL = not marked
+                # (other venues, Binance rows of the old parser)
+                r.get("qty_src"),
             )
             for r in rows
         ]
@@ -1973,6 +1978,53 @@ class Store:
         cur = await self.conn.execute(sql, params)
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def liquidations_last_ts(self, *, until_ts: int, venue: str | None = None) -> Any:
+        """``ts`` (unix s) of the newest stored liquidation in 0 .. ``until_ts``, for one venue or all (any symbol), or
+        None when there is none. Rows stamped after ``until_ts`` (clock skew, another writer) are not counted; a text or
+        blob ts sorts above every number in SQLite and fails ``<=``, so the result is a number or None."""
+        where = ["ts >= 0", "ts <= ?"]
+        params: list[Any] = [until_ts]
+        if venue:
+            where.append("venue = ?")
+            params.append(venue)
+        cur = await self.conn.execute("SELECT MAX(ts) FROM liquidations WHERE " + " AND ".join(where), params)
+        row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def liquidation_stream_last_hour(self, *, until_ts: int, exchanges: Sequence[str] | None = None) -> Any:
+        """Start (unix s) of the newest UTC hour in 0 .. ``until_ts`` in which ``liquidation_stream_hour`` shows an open
+        connection (connected_s > 0) for ``exchanges`` (None = any; () = none, nothing is read), or None."""
+        if exchanges is not None and not exchanges:
+            return None
+        where = ["hour_ts >= 0", "hour_ts <= ?", "typeof(connected_s) IN ('integer', 'real')", "connected_s > 0"]
+        params: list[Any] = [until_ts]
+        if exchanges:
+            where.append(f"exchange IN ({','.join('?' * len(exchanges))})")
+            params.extend(exchanges)
+        cur = await self.conn.execute("SELECT MAX(hour_ts) FROM liquidation_stream_hour WHERE " + " AND ".join(where), params)
+        row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def liquidation_stream_window(self, *, since_ts: int, until_ts: int, exchanges: Sequence[str]) -> dict[str, Any]:
+        """The connection journal of ``exchanges`` for a window (analytics.liquidation_feed.link_coverage): ``first`` =
+        exchange -> its oldest hour in 0 .. ``until_ts`` (any row: where its journal starts); ``hours`` = (exchange,
+        hour_ts, connected_s) of the hours that may overlap [``since_ts``, ``until_ts``] with a numeric connected_s."""
+        if not exchanges:
+            return {"first": {}, "hours": []}
+        marks = ",".join("?" * len(exchanges))
+        cur = await self.conn.execute(
+            f"SELECT exchange, MIN(hour_ts) FROM liquidation_stream_hour WHERE hour_ts >= 0 AND hour_ts <= ?"
+            f" AND exchange IN ({marks}) GROUP BY exchange",
+            [until_ts, *exchanges],
+        )
+        first = {r[0]: r[1] for r in await cur.fetchall()}
+        cur = await self.conn.execute(
+            "SELECT exchange, hour_ts, connected_s FROM liquidation_stream_hour WHERE hour_ts > ? AND hour_ts <= ?"
+            f" AND typeof(connected_s) IN ('integer', 'real') AND exchange IN ({marks}) ORDER BY exchange, hour_ts",
+            [since_ts - 3600, until_ts, *exchanges],
+        )
+        return {"first": first, "hours": [tuple(r) for r in await cur.fetchall()]}
 
     # ---------- positions ----------
 

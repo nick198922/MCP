@@ -96,13 +96,14 @@ class FakeVenue(BybitDemo):
         if self.prepare_fail is not None:
             raise self.prepare_fail
 
-    def _fill(self, symbol, side, qty, link_id, px=None, status="Filled"):
+    def _fill(self, symbol, side, qty, link_id, px=None, status="Filled", stop=None):
         px = px or self.last[symbol]
+        stop = stop or (self.by_link.get(link_id) or {}).get("stop")
         old = self.pos.get(symbol)
         q0, e0 = (old["contracts"], old["entryPrice"]) if old else (0.0, 0.0)
         q = round(q0 + qty, 9)
         self.pos[symbol] = {
-            "symbol": symbol, "contracts": q, "entryPrice": (q0 * e0 + qty * px) / q, "markPrice": px, "stopLossPrice": None,
+            "symbol": symbol, "contracts": q, "entryPrice": (q0 * e0 + qty * px) / q, "markPrice": px, "stopLossPrice": stop or (old or {}).get("stopLossPrice"),
             "maintenanceMargin": q * px * 0.005,
         }  # fmt: skip
         o = self.by_link.setdefault(link_id, {"orderId": "o-" + link_id, "qty": str(qty), "cumExecQty": "0"})
@@ -119,14 +120,14 @@ class FakeVenue(BybitDemo):
         self.orders.append(("limit" if price else "bracket", symbol, side, qty, stop, target, link_id, price))
         if self.fail is not None:
             if self.place_lands:
-                self._fill(symbol, side, qty, link_id, price)
+                self._fill(symbol, side, qty, link_id, price, stop=stop)
             raise self.fail
         if price is None:
-            self._fill(symbol, side, qty, link_id)
+            self._fill(symbol, side, qty, link_id, stop=stop)
         else:
             self.by_link[link_id] = {
                 "orderId": "o-" + link_id, "orderStatus": "New", "qty": str(qty), "cumExecQty": "0", "price": price,
-                "symbol": symbol, "side": side,
+                "symbol": symbol, "side": side, "stop": stop,
             }  # fmt: skip
         return {"id": "o-" + link_id}
 
@@ -1256,3 +1257,170 @@ def test_capacity_limits_follow_adr_0007_addition_10_11():
 
     assert DEFAULT.max_open_positions == 25 and DEFAULT.max_open_risk_usd == 25 * DEFAULT.risk_usd == 2500.0
     assert DEFAULT.max_trades_per_day == 21 and DEFAULT.daily_max_loss_usd == 2100.0  # the day's limits are unchanged
+
+
+async def test_fill_closed_before_the_next_step_is_booked_with_its_pnl(world):
+    """Review 2026-12-05, finding 1 (S12 HYPE 22.11): the limit fills and the stop hits before the minute job looks. It
+    was 'missed' with no P&L; now the trade is booked from the order's fill and settled from closed-pnl at once."""
+    w = world
+    await w.run()
+    t = (await w.store.demo_trade_list())[0]
+    w.venue.fill_limit(t["link_id"])
+    w.venue.pos.pop(BTC)  # the stop took it before the next step
+    loss = -t["risk_usd"]
+    w.venue.pnl_rows = [
+        {"closedPnl": str(loss), "avgEntryPrice": "99990", "avgExitPrice": str(t["stop"]), "updatedTime": str(w.now + 90_000)}
+    ]
+    await w.manage(w.now + 120_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "closed" and t["pnl_usd"] == pytest.approx(loss) and t["r_multiple"] == pytest.approx(-1.0, abs=0.01)
+    assert t["exit_reason"] == "stop" and t["fill"] == 99_990.0 and "no position at the next step" in t["note"]
+    assert t["closed_ts"] == w.now + 90_000  # the venue's close time, not the step's (finding 6)
+    assert t["journal_id"] and (await w.store.journal_get(t["journal_id"]))["status"] == "closed"
+    assert not w.venue.kinds("reduce")  # no target for a position that is gone
+    assert any("закрито S14" in m and "стоп" in m for m in w.msgs)
+
+
+async def test_fill_with_no_position_and_no_close_yet_waits_instead_of_missed(world):
+    w = world
+    await w.run()
+    t = (await w.store.demo_trade_list())[0]
+    w.venue.fill_limit(t["link_id"])
+    w.venue.pos.pop(BTC)  # the venue shows the position late, or the close is not reported yet
+    await w.manage(w.now + 120_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "open" and t["gone_ts"] and t["qty"] > 0  # not 'missed': the hourly cycle settles it later
+
+
+async def test_kill_switch_cancels_a_working_maker_entry(world):
+    """Review 2026-12-05, finding 2: the kill-switch stopped the resting S12 limit, but a maker entry in its 10-minute
+    window still re-quoted and went to the market."""
+    w = world
+    await w.run()
+    lid = (await w.store.demo_trade_list())[0]["link_id"]
+    (w.tmp / "demo.halt").write_text("stop")
+    w.venue.book[BTC] = (100_190.0, 100_210.0)  # would re-quote without the switch
+    await w.manage(w.now + orders.ENTRY_WAIT_MS + 60_000)  # and would go to the market after the window
+    t = (await w.store.demo_trade_list())[0]
+    assert ("cancel", BTC, lid) in w.venue.orders and not w.venue.kinds("amend", "bracket")
+    assert t["status"] == "missed" and t["note"].startswith("kill-switch")
+    assert any("зупинку нових входів" in m for m in w.msgs)
+
+
+async def test_kill_switch_keeps_the_filled_part_of_an_entry(world):
+    w = world
+    await w.run()
+    t = (await w.store.demo_trade_list())[0]
+    w.venue.fill_limit(t["link_id"], qty=0.01)
+    (w.tmp / "demo.halt").write_text("stop")
+    await w.manage(w.now + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "open" and t["qty"] == pytest.approx(0.01) and not w.venue.kinds("bracket")
+
+
+async def test_lost_answer_is_resolved_by_the_minute_job(world):
+    """Review 2026-12-05, finding 4: 'unknown' waited for the hourly cycle."""
+    w = world
+    w.venue.fail, w.venue.place_lands = ccxt.RequestTimeout("timeout"), True
+    await w.run()
+    w.venue.fail = None
+    await w.manage(w.now + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "open" and t["fill"] == 99_990.0
+
+
+async def test_hourly_cycle_puts_back_a_lost_target_and_stop(world):
+    """Review 2026-12-05, finding 3: nobody checked the target and the stop after the entry."""
+    w = world
+    await w.enter()
+    t = (await w.store.demo_trade_list())[0]
+    await w.store.demo_trade_update(t["link_id"], tp_link=None)  # e.g. the process died between 'open' and the target
+    w.venue.pos[BTC]["stopLossPrice"] = None  # the venue dropped the stop
+    w.signals["4h"] = []
+    n_reduce = len(w.venue.kinds("reduce"))
+    await w.run(w.now + 3_600_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert len(w.venue.kinds("reduce")) == n_reduce + 1 and t["tp_link"]
+    assert w.venue.pos[BTC]["stopLossPrice"] == t["stop"]
+    assert await w.store.exec_audit_list(kinds=("restored",))
+    assert any("бракувало" in m for m in w.msgs)
+    await w.run(w.now + 7_200_000)  # all in place: nothing more
+    assert len(w.venue.kinds("reduce")) == n_reduce + 1
+
+
+async def test_position_without_a_row_is_reported_once_a_day(world):
+    """Review 2026-12-05, finding 5: a position the book does not explain only blocked its coin, silently."""
+    w = world
+    w.signals["4h"] = []
+    w.venue.pos[ETH] = {"symbol": ETH, "contracts": 1.0, "entryPrice": 3_000.0, "markPrice": 3_000.0, "side": "short"}
+    await w.run()
+    await w.run(w.now + 3_600_000)
+    rows = await w.store.exec_audit_list(kinds=("untracked",))
+    assert len(rows) == 1 and rows[0]["symbol"] == ETH
+    assert sum("трейдер її не веде" in m for m in w.msgs) == 1
+    assert not w.venue.kinds("close", "reduce")  # it is reported, never touched
+
+
+async def _chase_to_market(w, maker_qty=0.0, fail=None, lands=False):
+    """Re-quote once, optionally fill part of the limit, then let the window run out: the rest goes to the market."""
+    await w.run()
+    t = (await w.store.demo_trade_list())[0]
+    w.venue.book[BTC] = (100_190.0, 100_210.0)
+    await w.manage(w.now + 60_000)
+    if maker_qty:
+        w.venue.fill_limit(t["link_id"], qty=maker_qty)
+    w.venue.fail, w.venue.place_lands = fail, lands
+    await w.manage(w.now + orders.ENTRY_WAIT_MS + 60_000)
+    w.venue.fail, w.venue.place_lands = None, False
+    assert w.venue.kinds("bracket"), "the rest should have gone to the market"
+    return t["link_id"], orders.ENTRY_WAIT_MS + 60_000
+
+
+async def test_refused_market_rest_with_nothing_filled_is_missed_not_a_phantom_trade(world):
+    """Trader review of PR #1870: a market rest the venue refused (10001, BILL / BEAT / HUMA) was booked 'open' with the
+    planned size. Now nothing filled → 'pending' within the grace, then 'missed', no journal, the coin is free."""
+    w = world
+    lid, at = await _chase_to_market(w, fail=ccxt.InvalidOrder("10001 max_qty"))
+    await w.manage(w.now + at + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "pending" and not t["journal_id"]  # the venue may still show it within the grace
+    await w.manage(w.now + at + demo_trader.UNKNOWN_GRACE_MS + 120_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "missed" and "refused the market rest" in t["note"] and not t["journal_id"]
+    assert not await w.store.exec_audit_list(kinds=("filled",))
+    assert any("ринковий добір" in m and "нічого не куплено" in m for m in w.msgs)
+
+
+async def test_refused_market_rest_after_a_maker_part_books_only_the_part(world):
+    w = world
+    lid, at = await _chase_to_market(w, maker_qty=0.004, fail=ccxt.InvalidOrder("10001 max_qty"))
+    w.venue.pos.pop(BTC)  # the stop took the part before the next step
+    await w.manage(w.now + at + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert t["status"] == "open" and t["qty"] == pytest.approx(0.004) and t["fill"] == pytest.approx(100_190.0)
+
+
+async def test_filled_market_rest_after_a_maker_part_books_the_sum(world):
+    w = world
+    # the rest filled, its answer was lost
+    lid, at = await _chase_to_market(w, maker_qty=0.004, fail=ccxt.RequestTimeout("timeout"), lands=True)
+    em = next(o for o in w.venue.kinds("bracket"))[6]
+    rest = float(w.venue.by_link[em]["cumExecQty"])
+    w.venue.pos.pop(BTC)
+    await w.manage(w.now + at + 60_000)
+    t = (await w.store.demo_trade_list())[0]
+    assert rest > 0 and t["status"] == "open" and t["qty"] == pytest.approx(0.004 + rest)
+    px_m = float(w.venue.by_link[em]["avgPrice"])
+    assert t["fill"] == pytest.approx((0.004 * 100_190.0 + rest * px_m) / (0.004 + rest))
+
+
+async def test_brackets_are_not_restored_on_a_position_of_the_other_side(world):
+    """Trader review of PR #1870 (non-blocking): a position on the other side is not the trade's; ``_untracked`` reports it."""
+    w = world
+    await w.enter()
+    t = (await w.store.demo_trade_list(("open",)))[0]
+    other = {"buy": "sell", "sell": "buy", "Buy": "Sell", "Sell": "Buy", "long": "short", "short": "long"}[t["side"]]
+    w.venue.pos[BTC].update(side=other, stopLossPrice=None)
+    w.venue.stops.clear()
+    await w.run(w.now + 3_600_000)
+    assert not w.venue.stops

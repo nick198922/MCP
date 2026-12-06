@@ -20,12 +20,13 @@ BTC / ETH (perps and spot) for a run window, keeps a local L2 book per symbol an
 The job object (books, open walls, connection counters) lives as long as the process: a run ends every
 ``collect_book_walls_window_seconds`` and the next one reconnects, which the walls see as a feed break (``gaps``).
 Breaks are logged (``tradedesk.collector``), counted per connection in ``system_health`` (``collector[].stream``),
-per hour in ``book_stream_hour`` and per minute in ``book_depth_minute.gaps``. Walls still open when the process stops
-are lost. No key, read-only.
+per hour in ``book_stream_hour`` (written with every batch of minute rows and at the end of the run) and per minute in
+``book_depth_minute.gaps``. Walls still open when the process stops are lost. No key, read-only.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -123,9 +124,13 @@ class BookWallsJob:
                 if dr is not None:
                     depth.append(dr)
                 if depth or len(events) >= FLUSH_EVENTS:  # a minute row is due: write what we have
-                    stored += events
-                    written += await self._flush(rt, events, depth)
-                    events, depth = [], []
+                    had_depth = bool(depth)
+                    written += await self._flush(rt, events, depth, stored)  # empties both buffers
+                    if had_depth:
+                        # The hourly journal goes with the minute rows: a process killed mid-window (SIGKILL, OOM)
+                        # loses at most a minute of it, not the window (item 534). take_hours moves the tallies out,
+                        # so nothing is counted twice.
+                        await self._journal(rt)
                 if self.restart:
                     break
         finally:
@@ -133,25 +138,40 @@ class BookWallsJob:
                 await stream.aclose()
             except Exception as e:  # noqa: BLE001 - the last write below must still happen
                 log.warning("book walls %s: closing the stream failed: %s", self.venue, e)
-            stored += events
-            written += await self._flush(rt, events, depth)
+            written += await self._flush(rt, events, depth, stored)
             await self._journal(rt)
         if stored:
             log.info("book walls %s: %d walls stored %s", self.venue, len(stored), walls_summary(stored))
         return written
 
-    async def _flush(self, rt: "Runtime", events: list[dict[str, Any]], depth: list[dict[str, Any]]) -> int:
+    async def _flush(self, rt: "Runtime", events: list[dict[str, Any]], depth: list[dict[str, Any]], stored: list[dict[str, Any]]) -> int:
+        """Walls, then minute rows. Each buffer is emptied in place as soon as its insert returns (the walls move to
+        ``stored``), so a cancel or an error in the depth write, or in any later await, never makes the run's finally
+        insert the same walls again (book_wall_event has no unique key, item 537); walls whose insert failed stay
+        buffered for that retry. Minute rows are keyed (venue, symbol, ts) and written with REPLACE, so retrying them
+        cannot duplicate. A cancel landing in the walls' commit itself could still store them twice (rare, shutdown only).
+        """
         assert rt.store is not None
-        return await rt.store.insert_book_wall_events(events) + await rt.store.insert_book_depth(depth)
+        n = await rt.store.insert_book_wall_events(events)
+        stored.extend(events)
+        events.clear()
+        n += await rt.store.insert_book_depth(depth)
+        depth.clear()
+        return n
 
     async def _journal(self, rt: "Runtime") -> None:
-        """Hourly connection tallies of each feed into ``book_stream_hour``; kept for the next run if the write fails."""
+        """Hourly connection tallies of each feed into ``book_stream_hour``; kept for the next write if this one fails."""
         for feed, st in self.stats.feeds.items():
             hours = st.take_hours()
             if not hours or rt.store is None:
                 continue
             try:
                 await rt.store.add_book_stream_hours(f"{self.venue}:{feed}", hours)
+            except asyncio.CancelledError:
+                # Stopped mid-write: _write rolls back, so the run's finally writes these tallies (a cancel landing in
+                # the commit itself could count them twice; rare, and only on shutdown).
+                st.put_back_hours(hours)
+                raise
             except Exception as e:  # noqa: BLE001
                 st.put_back_hours(hours)
                 log.warning("book stream journal %s:%s not written: %s", self.venue, feed, e)

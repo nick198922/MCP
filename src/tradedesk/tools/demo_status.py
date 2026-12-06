@@ -22,7 +22,7 @@ from ._util import READ_ONLY, STORE_ERRORS, drop_corrupt_rows, r, store_failed, 
 COMPACT_OPEN = 10  # open positions listed in full by default (newest fills first); the rest only counted
 RECENT_CLOSED = 50  # closed trades listed with include_details (newest closes first)
 MAX_ROWS = 100_000  # demo_trade rows read (newest first); a read that fills it may leave the oldest trades out
-NOTE_CHARS = 600  # a demo note longer than this (a long list of stuck / orphaned / P&L-mismatch trades) is cut by default
+NOTE_CHARS = 600  # a demo note longer than this (a long list of stuck / orphaned / no-target trades...) is cut by default
 # demo_trade columns the analytics or the views read as numbers (a string / inf there drops the row with a warning)
 NUMERIC = (
     "signal_ts", "entry", "stop", "target", "qty", "leverage", "risk_usd", "fill", "opened_ts", "exit", "closed_ts",
@@ -84,9 +84,8 @@ def _setup_rows(rows: list[dict[str, Any]], details: bool) -> list[dict[str, Any
                 "wilson95": _pair(fill["band"]["wilson"], 4),
                 "verdict": fill["verdict"],
                 "side": fill["side"],
+                "notes": fill["notes"],  # short; also compact: an n of 0 needs its «still within the deadline» note
             }
-            if details:
-                f["notes"] = fill["notes"]
             item["fill"] = f
         out.append(item)
     return out
@@ -111,17 +110,20 @@ def _s12(block: dict[str, Any]) -> dict[str, Any]:
 
 
 def _open_view(t: dict[str, Any], details: bool) -> dict[str, Any]:
-    out = {
+    at_be = t.get("be_stop") is not None
+    out: dict[str, Any] = {
         "setup": t.get("setup"),
         "symbol": t.get("symbol"),
         "side": t.get("side"),
         "timeframe": t.get("timeframe"),
         "opened": _iso(t.get("opened_ts")),
         "fill": t.get("fill"),
-        "stop": t.get("be_stop") if t.get("be_stop") is not None else t.get("stop"),
+        "stop": t.get("be_stop") if at_be else t.get("stop"),
         "target": t.get("target"),
         "risk_usd": r(t.get("risk_usd"), 2),
     }
+    if at_be:  # the key only when set: a short's stop below its fill (a long's above) is the moved stop, not a bad row
+        out["stop_at_breakeven"] = True
     if details:
         out |= {
             "link_id": t.get("link_id"), "status": t.get("status"), "version": t.get("version"), "qty": t.get("qty"),
@@ -176,15 +178,31 @@ def register(server: MCPServer, rt: Runtime) -> None:
             f"{MIN_DEMO} closed trades), consistent (inside the decision band) or no (outside it; `side` says below or "
             "above, also in Ukrainian). Limit setups (S28, S17) "
             "also have `fill`: share of placements past their deadline that filled (decimal) against the passport share "
-            "with a 95 % Wilson CI. `s12_stop_rule`: the owner's S12 stop rule (v9: n >= 30 and mean below -0.827 -> stop "
+            "with a 95 % Wilson CI, and its Ukrainian `notes` (also in the compact answer): how many placements are still "
+            "within their deadline (not in the share yet, how many of them already filled, the nearest deadline date; S17 "
+            "rests 90 days, so its `fill.n` stays 0 for a while although trades close), stale pending ones and fills "
+            "that left no position. S28 counts only trades whose signal bar is from 2026-11-10 00:00 UTC (the score >= 1 "
+            "selection, with its own band and first-30 drop threshold -0.501R) in `n`, `mean_r` and `fill`; earlier "
+            "(score >= 2) trades and ones without a signal time are left out and named in its notes "
+            "(include_details=true). `s12_stop_rule`: the owner's S12 stop rule (v9: n >= 30 and mean below -0.827 -> stop "
             "and review the execution; v4 entry: n >= 100 and below -0.524 -> drop) with a 95 % CI clustered by signal day. "
-            "`notes` (Ukrainian): stuck, orphaned and P&L-mismatch trades, 'no' verdicts on 3+ setups; by default a note "
+            "`notes` (Ukrainian): stuck, orphaned and P&L-mismatch trades, 'no' verdicts on 3+ setups, open trades "
+            "with no target order in the journal (empty tp_link, no time exit, filled over 10 min ago; the venue may "
+            "still hold a position-level take-profit, check there) and 'unknown' entries (order reply lost or not "
+            "recorded; the venue may hold no order) placed over 10 min ago, each with its link id in brackets, which "
+            "the demo trader resolves only hourly (older than an hour: check the trader log); by default a note "
             f"longer than {NOTE_CHARS} characters is cut to that length: the trade list at its last ', ' that fits, so "
             "trade ids stay whole (by characters if no ', ' is in the second half), ' …' where it was cut, the "
             "explanatory tail after the list (from the last '; ', up to a third of the limit) kept; a warning says so. "
             "`open`: filled positions not "
-            f"closed yet (stop = break-even stop once moved; prices in USDT), newest {COMPACT_OPEN} by default with counts per "
-            "setup. include_details=true adds every open position with more fields, each setup's name, passport source and "
+            f"closed yet (prices in USDT), newest {COMPACT_OPEN} by default with counts per setup. Their `stop` is the "
+            "effective stop: once the demo trader moved it to break-even (half the way to the target), the break-even stop, "
+            "and the item has `stop_at_breakeven: true` (the key is absent otherwise). That stop is the fill moved by both "
+            "taker fees in the trade's favour, rounded to the tick grid away from the fill, so it sits above a long's fill and below "
+            "a short's: an exit exactly there nets about zero, but the trade can still lose (stop-market slippage, a gap "
+            "through the stop, funding). `risk_usd` is the risk at entry (fill to the initial stop, fees included; the R "
+            "denominator), not the current risk. include_details=true adds every open position with more fields "
+            "(`initial_stop`, `break_even_at`), each setup's name, passport source and "
             f"notes (clustered CI, fees vs the backtest model, orphan scenarios), the full text of every demo note, and the "
             f"{RECENT_CLOSED} most recent closed "
             "trades. Consistent is not evidence of an edge (see `warnings`). Needs the store the demo trader writes "

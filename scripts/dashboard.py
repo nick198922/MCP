@@ -1154,7 +1154,8 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "«Невідомо» — порушень не видно, але даних не вистачає (в імпорті з бірж немає стопу й цілі): це не «за правилами», "
         "у частку не входить. Угоди, де єдине порушення — денний стоп за часом закриття (наближено), теж окремо. "
         "Угода без стопу потрапляє в перевірені лише тоді, коли щось точно порушила, тож поки стопів у журналі мало, "
-        "частка занижена. Менше 30 перевірених — «замало для висновку».",
+        "частка занижена. Менше 30 перевірених — «замало для висновку». Правила 6 і 7 сюди не входять: вони окремо "
+        "в тижневому звіті.",
         "Записуй стоп і ціль у journal_add чи /trade: тоді угода стає перевіреною, а частка — чесною. Розбивка за тижнями "
         "й правилами — у тижневому звіті порушень нижче.",
     ),
@@ -1165,7 +1166,14 @@ HELP: dict[str, tuple[str, str, str, str]] = {
         "в імпорті з бірж немає, Bybit не дає часу відкриття). «P&L цих угод» — результат угод, що точно порушили хоч "
         "одне правило; «наближено» — угоди, де єдине порушення — денний стоп, оцінений за часом закриття (окремо). "
         "Правило 8: «< 24 год» — куплено в останню добу до експірації; «1–3 доби без умов» — без тези й цілі (імпорт "
-        "з бірж їх не має).",
+        "з бірж їх не має). Окремо, поза «Порушили»: 6 — лонги в альтах без записаної тези (попередження, не порушення; "
+        "опціони й HIP-3 не враховано); 7 — доливка в збиткову позицію того ж активу й боку («порушено» лише для рядків "
+        "/trade і journal_add з часом відкриття; імпорт — «невідомо»). Відкрита для правила 7 — не закрита в журналі "
+        "(/close): забутий рядок дає хибне «порушено», тож у клітинці — id рядків «#доливка у #рядок» (до 5 пар). "
+        "Пізнє /close минулих «порушено» не знімає: часом закриття стає мить команди. Справжній час закриття задає лише "
+        "journal_close з closed_ts, поки рядок ще відкритий. «P&L доливок» — P&L лише рядків-доливок, не всієї позиції. "
+        "«Стоп відсунуто» — лише за переносами, записаними /movestop (будь-яке послаблення, навіть стопу в плюсі); "
+        "без запису — «невідомо», не «виконано».",
         "Ефект правил міряє журнал: через 4–8 тижнів порівняй P&L угод з порушеннями і без. Правила змінює лише власник.",
     ),
     "rec_n": (
@@ -8060,7 +8068,9 @@ def flows_page(query: str = "", now: float | None = None) -> str:
 #
 # Stdlib copies of analytics.rules_check (pre_trade_option, trade_checks, weekly_violations, compliance_summary; tests compare each pair on
 # the same inputs): rules 1 and 8 before an option trade («Опціони»), rules 1, 2, 3 (alt-notional half), 4, 5 and 8 week by week on the
-# owner's real trades («Журнал»). Statuses: ok / violated / unknown (the data cannot tell) / na (does not apply).
+# owner's real trades («Журнал»), plus rule 6 (a warning: alt longs without a recorded thesis) and rule 7's averaging half
+# in columns of their own, outside «Порушили» and «За правилами». Statuses: ok / violated / unknown (the data cannot tell) /
+# na (does not apply).
 
 RULES_DEPOSIT = 10_000.0  # the card: deposit ≈ $10 000, 1 % = $100 (the journal has no deposit column)
 RULES_RISK_PCT = 1.0  # rule 1, % of the deposit
@@ -8102,6 +8112,8 @@ RULES_WEEK_HEAD = (
     (5, "5 · R:R ≥ 2"),
     (8, "8 · опціони"),
 )
+RULES_7_PAIRS_SHOWN = 5  # «#add у #row» pairs shown in a week's rule 7 cell; the rest as «ще N»
+RULES_7_INTO_SHOWN = 3  # journal rows named within one pair (oldest first); the rest as «+N»
 RULES_WEEK_NOTE = (
     "Правила власника, затверджені 18.10 (база знань «Торгова стратегія»). Тиждень — ISO-тиждень відкриття угоди (UTC), "
     "нові зверху; у клітинці «порушено з перевірених», «невідомо» — правило стосується угоди, але даних не вистачає. "
@@ -8129,8 +8141,30 @@ RULES_WEEK_NOTE = (
     "8 — куплений опціон: премія > 1 % депозиту; менше 24 год до експірації (08:00 UTC) — порушено завжди; за 1–3 доби — "
     "лише з тезою й ціллю, беззбитком у межах 1σ руху за реалізованою волою і IV ≤ 1.2 × RV: в імпорті з бірж тези й цілі "
     "немає, тож такі купівлі — «порушено», а спота й IV на час відкриття журнал не має (ці дві умови — «невідомо»). "
-    "Депозит — сьогоднішні $10 000 для всіх тижнів. 6, 7 і ліквідаційна половина 3 з журналу не перевіряються."
+    "Депозит — сьогоднішні $10 000 для всіх тижнів. Ліквідаційна половина 3 з журналу не перевіряється. "
+    "6 і 7 — окремими колонками, поза «Порушили», «P&L цих угод» і плиткою «За правилами». "
+    "6 — лише попередження: скільки лонгів в альтах відкрито без записаної тези; опціони й символи HIP-3 не враховано, "
+    "тож число не повне; чи теза — причина поза графіком, код "
+    "не оцінює, тож «виконано» тут не буває, а угода без тези — не порушення (в імпорті з бірж тези немає ніколи). "
+    "7 — лише половина про усереднення: угода, відкрита, коли в журналі вже була відкрита угода того ж активу й боку з "
+    "входом, гіршим за новий (у лонга — вищим, у шорта — нижчим: та позиція була в збитку), тобто доливка в збиткову "
+    "позицію. Відкритою вважається угода, не закрита в журналі (/close): рядок, який забули закрити, хоч позицію на "
+    "біржі давно закрито, дає хибне «порушено», тож у клітинці видно id рядків журналу («#доливка у #рядок»; лише "
+    f"перші {RULES_7_PAIRS_SHOWN} пар тижня і до {RULES_7_INTO_SHOWN} рядків у парі, решта — «ще N» і «+N»). Пізнє /close "
+    "такого рядка минулих «порушено» не знімає: часом закриття стає мить команди, тож на час доливки рядок лишається "
+    "відкритим. Справжній час закриття задає лише journal_close з closed_ts, поки рядок ще відкритий. "
+    "«P&L доливок» — закритий P&L лише рядків-доливок, а не позиції, в яку доливали. «Порушено» — лише коли в обох рядків є "
+    "справжній час відкриття й вхід — ціна на момент відкриття (рядки /trade і journal_add); вхід імпорту з бірж — "
+    "середній за всі його fill, зокрема пізніші, а рядок Bybit без часу відкриття міг бути тоді відкритим — це "
+    "«невідомо». Доливки всередині однієї імпортованої угоди не видно взагалі. «Стоп не відсувати» — лише за "
+    "переносами, які власник записав командою /movestop у Telegram: перенос, що збільшив ризик (у лонга стоп нижче, у "
+    "шорта — вище), — «стоп відсунуто», будь-яке послаблення, навіть стопу, що вже в зоні прибутку; угода без жодного "
+    "записаного переносу — «невідомо», бо перенос на біржі без запису журнал не бачить; перенос від стопу, якого в "
+    "журналі не було, і перший перенос, коли стоп у журналі не на збитковому боці від входу (одруківка або стоп, уже "
+    "перенесений на біржі), оцінити не можна. Переноси, скасовані /movestop ID undo, не враховано. Рахується в тижні "
+    "відкриття угоди."
 )
+RULES_WEEK_EXTRA_HEAD = ("6 · лонг в альті без тези (попередження)", "7 · усереднення збиткової, стоп (окремо)")
 
 
 def rules_option_expiry_ts(symbol: object) -> float | None:
@@ -8398,13 +8432,50 @@ def _rules_normalize(rows: list[dict]) -> list[dict]:
                 "entry": entry,
                 "notional": abs(size) * entry if coins and size is not None and entry is not None and entry > 0 else None,
                 "notional_upper": "import" in tags and ("binance" in tags or "hyperliquid" in tags),  # size = all opened
+                "imported": "import" in tags,  # a venue import: no thesis, entry = average of the opening fills
                 "stop": _num(t.get("stop")),
                 "target": _num(t.get("target")),
                 "thesis": rules_owner_thesis(t.get("thesis"), tags),
                 "pnl": _num(t.get("pnl")) if status == "closed" else None,
+                "stop_moves": t.get("stop_moves"),
             }
         )
     return out
+
+
+def rules_stop_move_status(side: object, old_stop: object, new_stop: object) -> str:
+    """Copy of analytics.rules_check.stop_move_status: rule 7, one recorded stop move: violated when it adds risk (a
+    long's stop lowered, a short's raised; any loosening, even of a stop in profit), ok for a tightening or the same
+    price, unknown without a stop before."""
+    sign = 1.0 if side == "long" else -1.0 if side == "short" else None
+    o, n = _num(old_stop), _num(new_stop)
+    if sign is None or o is None or n is None or o <= 0 or n <= 0:
+        return "unknown"
+    return "violated" if sign * (o - n) > 0 else "ok"
+
+
+def rules_stop_move_statuses(side: object, moves: list[dict], entry: object) -> list[str]:
+    """Copy of analytics.rules_check.stop_move_statuses: each move's status, in recording order; the first one is
+    unknown when the journal's stop it starts from is not on the loss side of the entry (or the entry is unknown)."""
+    st = [rules_stop_move_status(side, m.get("old_stop"), m.get("new_stop")) for m in moves]
+    if st and st[0] != "unknown":
+        sign = 1.0 if side == "long" else -1.0
+        e, o = _num(entry), _num(moves[0].get("old_stop"))
+        if e is None or e <= 0 or o is None or sign * (e - o) <= 0:
+            st[0] = "unknown"
+    return st
+
+
+def rules_stop_moves_status(side: object, moves: object, entry: object = None, option: bool = False) -> tuple[str, int]:
+    """Copy of analytics.rules_check.stop_moves_status: (status, moves that added risk); unknown with no recorded move."""
+    if option or side not in ("long", "short"):
+        return "na", 0
+    ms = [m for m in moves if isinstance(m, dict)] if isinstance(moves, list) else []
+    if not ms:
+        return "unknown", 0
+    st = rules_stop_move_statuses(side, ms, entry)
+    away = st.count("violated")
+    return ("violated" if away else "unknown" if "unknown" in st else "ok"), away
 
 
 def _rules_day_stops(xs: list[dict], day_loss: float, streak: int = RULES_STREAK) -> dict[str, dict]:
@@ -8511,12 +8582,15 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
     alt_n = _rules_alt_counts(xs, now_ts)
     notional_cap = dep * RULES_ALT_NOTIONAL_DEPOSITS
     alt_usd = _rules_alt_notionals(xs, now_ts)
+    avg = _rules_averaging_at_open(xs, now_ts)
     out = []
     for x in xs:
         r: dict[int, str] = {}
         long_opt = x["option"] and x["side"] == "long"
         premium = x["size"] * x["entry"] if long_opt and x["size"] is not None and x["entry"] is not None else None
         side_why = None if x["option"] else rules_wrong_side(x["side"], x["entry"], x["stop"], x["target"])
+        th = x["thesis"]
+        alt_thesis = isinstance(th, str) and bool(th.strip()) if _rules_is_alt(x) and x["side"] == "long" else None
         if long_opt:
             r[1] = "unknown" if premium is None else "ok" if premium <= risk_cap * (1 + 1e-9) else "violated"
         elif x["option"] or None in (x["stop"], x["size"], x["entry"]) or rules_wrong_side(x["side"], x["entry"], x["stop"], None):
@@ -8563,6 +8637,7 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
             r[8] = "violated" if late or big else "unknown" if late is None or big is None else "ok"
         else:
             r[8] = "na"
+        moved, n_away = rules_stop_moves_status(x["side"], x["stop_moves"], x["entry"], x["option"])
         out.append(
             {
                 "id": x["id"],
@@ -8584,8 +8659,55 @@ def rules_trade_checks(rows: list[dict], now_ts: float, dep: float = RULES_DEPOS
                 "big_premium": big,
                 "wrong_side": side_why,
                 "pause": pause,
+                "alt_long_thesis": alt_thesis,
+                "imported": x["imported"],
+                "averaging": avg[x["i"]][0],
+                "averaging_into": avg[x["i"]][1],
+                "stop_moved": moved,
+                "stop_moves_away": n_away,
             }
         )
+    return out
+
+
+def _rules_averaging_at_open(xs: list[dict], now_ts: float) -> dict[int, tuple[str, list]]:
+    """Copy of analytics.rules_check._averaging_at_open: rule 7's averaging half at each opening, {row index: (status,
+    ids averaged into)}; violated only with real opening times and entries that are prices at the opening (no import)."""
+    groups: dict[tuple[str, bool, str], list[dict]] = {}
+    for x in xs:
+        if not x["option"] and x["base"] and x["side"] in ("long", "short"):
+            groups.setdefault((x["base"], x["hip3"], x["side"]), []).append(x)
+    out: dict[int, tuple[str, list]] = {x["i"]: ("na", []) for x in xs}
+    for g in groups.values():
+        g = sorted(g, key=lambda x: (x["opened"], x["i"]))
+        for x in g:
+            sign = 1.0 if x["side"] == "long" else -1.0
+            new = x["entry"] if x["entry"] is not None and x["entry"] > 0 else None
+            worse: list = []
+            n_unknown = n_better = 0
+            for y in g:
+                if y is x:
+                    continue
+                if not x["open_known"]:  # opened at some time before its close: any row not opened after it may overlap
+                    if not (y["open_known"] and y["opened"] >= x["closed"]):
+                        n_unknown += 1
+                    continue
+                t = x["opened"]
+                if not y["open_known"]:  # opened at some time before its close: maybe open at t
+                    n_unknown += 1 if y["closed"] > t else 0
+                    continue
+                held = y["closed"] > t if y["closed"] is not None else t <= max(float(now_ts), y["opened"])
+                if y["opened"] > t or not held:
+                    continue
+                e = y["entry"] if y["entry"] is not None and y["entry"] > 0 else None
+                if y["opened"] == t or x["imported"] or y["imported"] or e is None or new is None:
+                    n_unknown += 1
+                elif sign * (e - new) > 0:
+                    worse.append(y["id"])
+                else:
+                    n_better += 1
+            st = "violated" if worse else "unknown" if n_unknown else "ok" if n_better else "na"
+            out[x["i"]] = (st, worse)
     return out
 
 
@@ -8614,6 +8736,14 @@ def rules_weekly(rows: list[dict], now_ts: float, dep: float = RULES_DEPOSIT) ->
         pnls = [c["pnl"] for c in bad if c["pnl"] is not None]
         pnls_approx = [c["pnl"] for c in bad_approx if c["pnl"] is not None]
         alts = [c["alt_longs"] for c in cs if c["alt_longs"] is not None]
+        r6 = [c for c in cs if c["alt_long_thesis"] is not None]
+        r6_no = [c for c in r6 if not c["alt_long_thesis"]]
+        avg = [c["averaging"] for c in cs]
+        v7, u7 = avg.count("violated"), avg.count("unknown")
+        pnls7 = [c["pnl"] for c in cs if c["averaging"] == "violated" and c["pnl"] is not None]
+        sm = [c["stop_moved"] for c in cs]
+        vs, ks = sm.count("violated"), sm.count("violated") + sm.count("ok")
+        pnls_s = [c["pnl"] for c in cs if c["stop_moved"] == "violated" and c["pnl"] is not None]
         out.append(
             {
                 "week": wk,
@@ -8632,6 +8762,23 @@ def rules_weekly(rows: list[dict], now_ts: float, dep: float = RULES_DEPOSIT) ->
                 "pnl_violating": sum(pnls) if pnls else None,
                 "n_violating_approx": len(bad_approx),
                 "pnl_violating_approx": sum(pnls_approx) if pnls_approx else None,
+                "r6_alt_longs": len(r6),
+                "r6_no_thesis": len(r6_no),
+                "r6_no_thesis_import": sum(1 for c in r6_no if c["imported"]),
+                "r7_averaging": {
+                    "status": _rules_status(v7, v7 + avg.count("ok"), u7),
+                    "violated": v7,
+                    "checked": v7 + avg.count("ok"),
+                    "unknown": u7,
+                },
+                "pnl_averaging": sum(pnls7) if pnls7 else None,
+                "r7_stop": {
+                    "status": _rules_status(vs, ks, sm.count("unknown")),
+                    "violated": vs,
+                    "checked": ks,
+                    "unknown": sm.count("unknown"),
+                },
+                "pnl_stop_moved": sum(pnls_s) if pnls_s else None,
             }
         )
     return out
@@ -8824,15 +8971,51 @@ def block_rules_pre(
     return f"<section>{_h2('Правила власника перед угодою', 'rules_pre')}{''.join(rows)}<p class='note'>{_e(note)}</p></section>"
 
 
-def _rule_cell(w: dict, n: int) -> str:
-    r = w["rules"][n]
+def _rule_counts(r: dict) -> str:
+    """«v з k · невідомо u» of one rule's weekly counts {status, violated, checked, unknown}."""
     st, v, k, u = r["status"], r["violated"], r["checked"], r["unknown"]
     if st == "na":
-        main = "<span class='mut'>—</span>"
-    elif st == "unknown":
-        main = f"<span class='mut'>невідомо ({u})</span>"
-    else:
-        main = f"<span class='{'bad' if v else 'ok'}'>{v} з {k}</span>" + (f" <span class='mut'>· невідомо {u}</span>" if u else "")
+        return "<span class='mut'>—</span>"
+    if st == "unknown":
+        return f"<span class='mut'>невідомо ({u})</span>"
+    return f"<span class='{'bad' if v else 'ok'}'>{v} з {k}</span>" + (f" <span class='mut'>· невідомо {u}</span>" if u else "")
+
+
+def _rule7_into(rows: list[dict], now: float) -> dict[str, list[str]]:
+    """Rule 7's proven averaging by week: '#add у #row, #row' (journal ids), oldest opening first; within a pair at most
+    RULES_7_INTO_SHOWN rows (oldest first, so a forgotten row stays visible), the rest as «+N». «Open» means not closed
+    in the journal, so a forgotten row shows here; a late /close does not clear it (closed_ts is the command's time)."""
+    out: dict[str, list[str]] = {}
+    bad = [c for c in rules_trade_checks(rows, now) if c["averaging"] == "violated"]
+    for c in sorted(bad, key=lambda c: (c["opened_ts"], str(c["id"]))):
+        ids, more = c["averaging_into"], len(c["averaging_into"]) - RULES_7_INTO_SHOWN
+        into = ", ".join(f"#{i}" for i in ids[:RULES_7_INTO_SHOWN]) + (f" +{more}" if more > 0 else "")
+        out.setdefault(c["week"], []).append(f"#{c['id']} у {into}")
+    return out
+
+
+def _rule67_cells(w: dict, into: list[str] | None = None) -> str:
+    """Rule 6 (alt longs without a recorded thesis: a warning, never «виконано») and rule 7's averaging half (with the
+    P&L of the add-on rows only and the journal ids of the rows averaged into), outside «Порушили»."""
+    n, no, imp = w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]
+    six = "<span class='mut'>—</span>" if not n else f"{no} з {n}" + (f"<br><span class='mut'>з них імпорт {imp}</span>" if imp else "")
+    r7, pnl = w["r7_averaging"], w["pnl_averaging"]
+    seven = _rule_counts(r7) + (
+        f"<br><span class='mut'>P&amp;L доливок {_e(_usd(pnl, True))}</span>" if r7["violated"] and pnl is not None else ""
+    )
+    if into:
+        more = len(into) - RULES_7_PAIRS_SHOWN
+        seven += f"<br><span class='mut'>{_e('; '.join(into[:RULES_7_PAIRS_SHOWN]) + (f'; ще {more}' if more > 0 else ''))}</span>"
+    rs, pnl_s = w["r7_stop"], w["pnl_stop_moved"]
+    if rs["checked"]:  # only trades with a recorded /movestop; the rest are unknown and not shown here
+        seven += f"<br><span class='{'bad' if rs['violated'] else 'mut'}'>стоп відсунуто {rs['violated']} з {rs['checked']}</span>" + (
+            f" <span class='mut'>· P&amp;L {_e(_usd(pnl_s, True))}</span>" if rs["violated"] and pnl_s is not None else ""
+        )
+    return f"<td class='num'>{six}</td><td class='num'>{seven}</td>"
+
+
+def _rule_cell(w: dict, n: int) -> str:
+    main = _rule_counts(w["rules"][n])
     extra = []
     if n == 2 and w.get("max_alt_longs") is not None:
         extra.append(f"макс. одночасно {w['max_alt_longs']}")
@@ -8860,11 +9043,12 @@ def block_rules_week(rows: list[dict] | None, now: float) -> str:
     weeks = rules_weekly(rows, now)
     if not weeks:
         return _empty("Відкритих чи закритих угод з часом відкриття немає: перевіряти нема що.")
-    head = "".join(f"<th>{_e(t)}</th>" for _, t in RULES_WEEK_HEAD)
+    head = "".join(f"<th>{_e(t)}</th>" for _, t in RULES_WEEK_HEAD) + "".join(f"<th>{_e(t)}</th>" for t in RULES_WEEK_EXTRA_HEAD)
     out = [f"<div class='scroll'><table><tr><th>Тиждень</th><th>Угод</th>{head}<th>Порушили</th><th>P&amp;L цих угод</th></tr>"]
+    into7 = _rule7_into(rows, now)
     for w in weeks[:RULES_WEEKS]:
         pnl, n_ax, pnl_ax = w["pnl_violating"], w["n_violating_approx"], w["pnl_violating_approx"]
-        cells = "".join(f"<td class='num'>{_rule_cell(w, n)}</td>" for n, _ in RULES_WEEK_HEAD)
+        cells = "".join(f"<td class='num'>{_rule_cell(w, n)}</td>" for n, _ in RULES_WEEK_HEAD) + _rule67_cells(w, into7.get(w["week"]))
         ax_n = f"<br><span class='mut'>+ наближено {n_ax}</span>" if n_ax else ""
         ax_pnl = f"<br><span class='mut'>наближені {_usd(pnl_ax, True)}</span>" if n_ax and pnl_ax is not None else ""
         out.append(
@@ -8890,6 +9074,18 @@ def block_rules_week(rows: list[dict] | None, now: float) -> str:
             else ""
         )
         + (f" Показано {RULES_WEEKS} останніх тижнів з {len(weeks)}." if len(weeks) > RULES_WEEKS else "")
+    )
+    r6_n, r6_no = sum(w["r6_alt_longs"] for w in weeks), sum(w["r6_no_thesis"] for w in weeks)
+    r7 = [w["r7_averaging"] for w in weeks]
+    total += (
+        f" Окремо (не в «Порушили»): правило 7, усереднення — порушили {sum(r['violated'] for r in r7)} з "
+        f"{sum(r['checked'] for r in r7)} перевірених, невідомо {sum(r['unknown'] for r in r7)}; правило 6 — лонгів в альтах "
+        f"без записаної тези {r6_no} з {r6_n} (попередження, не порушення)."
+    )
+    rs = [w["r7_stop"] for w in weeks]
+    total += (
+        f" Правило 7, стоп не відсувати — відсунули в {sum(r['violated'] for r in rs)} з {sum(r['checked'] for r in rs)} угод "
+        f"із записаним /movestop, невідомо (без записаних переносів або не оцінити) {sum(r['unknown'] for r in rs)}."
     )
     out.append(f"<p class='note'>{_e(total)}</p><p class='note'>{_e(RULES_WEEK_NOTE)}</p>")
     return "".join(out)
@@ -9529,6 +9725,23 @@ def fc_weekly(rows: list[dict]) -> list[dict]:
     return out
 
 
+def journal_with_stop_moves(con: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """``rows`` (journal rows with their ids) with ``stop_moves`` = [{ts, old_stop, new_stop}, ...] (in recording
+    order: by id, not ts, which a clock step back could reorder) set on the rows that have recorded stop moves (table
+    journal_stop_moves, schema v47: /movestop; rule 7). Moves voided by "/movestop ID undo" are left out. A store
+    before v47 or a row without moves gets no key: rules_trade_checks reads it as no move recorded (unknown)."""
+    if not rows or not cmn.has_table(con, "journal_stop_moves"):
+        return rows
+    moves: dict[object, list[dict]] = {}
+    sql = "SELECT journal_id, ts, old_stop, new_stop FROM journal_stop_moves WHERE void = 0 ORDER BY journal_id, id"
+    for r in con.execute(sql):
+        moves.setdefault(r[0], []).append({"ts": r[1], "old_stop": r[2], "new_stop": r[3]})
+    for t in rows:
+        if t.get("id") in moves:
+            t["stop_moves"] = moves[t["id"]]
+    return rows
+
+
 def load_journal(path: Path) -> tuple[dict | None, str | None]:
     """{'journal': rows | None, 'rec_paper': rows | None, 'trade_plan': rows | None, 'plan_shadow': int,
     'forecast_log': rows | None} (None = no such table; trade_plan without the demo trader's shadow plans, which are
@@ -9540,12 +9753,15 @@ def load_journal(path: Path) -> tuple[dict | None, str | None]:
         con.row_factory = sqlite3.Row
         out: dict = {"journal": None, "rec_paper": None, "trade_plan": None, "plan_shadow": 0, "forecast_log": None}
         if cmn.has_table(con, "journal"):
-            out["journal"] = [
-                dict(r)
-                for r in con.execute(
-                    "SELECT * FROM journal ORDER BY COALESCE(closed_ts, opened_ts) DESC, id DESC LIMIT ?", (JOURNAL_MAX_ROWS,)
-                )
-            ]
+            out["journal"] = journal_with_stop_moves(
+                con,
+                [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT * FROM journal ORDER BY COALESCE(closed_ts, opened_ts) DESC, id DESC LIMIT ?", (JOURNAL_MAX_ROWS,)
+                    )
+                ],
+            )
         if cmn.has_table(con, "rec_paper"):
             out["rec_paper"] = [
                 dict(r) for r in con.execute("SELECT * FROM rec_paper ORDER BY opened_ts DESC, id DESC LIMIT ?", (REC_MAX_ROWS,))
@@ -11893,6 +12109,7 @@ _DEMO_REASONS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         (r"^reward/risk at the market .* < ([\d.]+)$", "R:R за ринком нижче {0}"),
         (r"^the venue has no such order$", "біржа не знає ордера"),
         (r"no position after the fill$", "після заповнення позиції немає"),
+        (r"filled, no position at the next step$", "заповнено, позицію закрито до наступної перевірки"),
     )
 )
 
@@ -12934,7 +13151,7 @@ def demo_page(now: float | None = None) -> str:
 
 # The link with a key (owner 22.10: a permanent link instead of the Tailscale app): requests that came through a proxy
 # (tailscale serve / funnel add X-Forwarded-For) need the key once in the link (?k=…), which becomes a year-long cookie;
-# direct loopback requests (the server's own scripts, the Mac's SSH tunnel) pass as before.
+# direct loopback requests (the server's own scripts, the Mac's SSH tunnel) pass as before, if their Host is the loopback.
 KEY_FILE = Path.home() / ".config" / "tradedesk" / "dashboard.env"  # DASHBOARD_KEY=…, 0600, made on the first start
 KEY_COOKIE = "td_key"
 PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "tailscale-funnel-request", "tailscale-user-login")
@@ -12959,12 +13176,47 @@ def dashboard_key(path: Path | None = None, create: bool = False) -> str | None:
     return key
 
 
-def access(client: str, headers: list[tuple[str, str]], query: str, key: str | None) -> str:
-    """'ok', 'set' (the right key in the link: set the cookie and redirect without it) or 'deny'."""
+# The Host names a direct loopback request may carry (any port, case-insensitive): 127.0.0.1, localhost, [::1].
+LOOPBACK_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?")
+
+
+def loopback_peer_uid(client_port: int, server_port: int, tables: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")) -> int | None:
+    """The uid owning the client end of a loopback TCP connection (local port ``client_port``, remote port
+    ``server_port``), read from /proc/net/tcp*; None when not found or unreadable (Linux only)."""
+    want_local, want_remote = f"{client_port:04X}", f"{server_port:04X}"
+    for table in tables:
+        try:
+            lines = Path(table).read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) > 7 and f[1].rsplit(":", 1)[-1] == want_local and f[2].rsplit(":", 1)[-1] == want_remote:
+                try:
+                    return int(f[7])
+                except ValueError:
+                    return None
+    return None
+
+
+def access(client: str, headers: list[tuple[str, str]], query: str, key: str | None, same_user: bool = True) -> str:
+    """'ok', 'set' (the right key in the link: set the cookie and redirect without it) or 'deny'.
+
+    A direct loopback request (no proxy headers) passes without the key only when every Host header names the
+    loopback (LOOPBACK_HOST) or there is no Host at all (HTTP/1.0 local scripts; no browser omits it). Any other Host
+    is DNS rebinding (a foreign page whose name resolves to 127.0.0.1, standing improvements, item 575) and goes the
+    key/cookie path like a proxied request. ``same_user`` False (the connection belongs to another OS user, e.g. the
+    agents' ``tdagent``; break-in test 06.12) also takes away the keyless loopback pass."""
     h: dict[str, str] = {}
     for k, v in headers:
         h.setdefault(k.lower(), v)
-    if client in ("127.0.0.1", "::1") and not any(x in h for x in PROXY_HEADERS):
+    hosts = [v.strip().lower() for k, v in headers if k.lower() == "host"]
+    if (
+        same_user
+        and client in ("127.0.0.1", "::1")
+        and not any(x in h for x in PROXY_HEADERS)
+        and all(LOOPBACK_HOST.fullmatch(v) for v in hosts)
+    ):
         return "ok"
     if not key:
         return "deny"
@@ -12975,6 +13227,30 @@ def access(client: str, headers: list[tuple[str, str]], query: str, key: str | N
     except CookieError:
         morsel = None
     return "ok" if morsel is not None and hmac.compare_digest(morsel.value.encode(), key.encode()) else "deny"
+
+
+def same_origin(headers: list[tuple[str, str]]) -> bool:
+    """Defence in depth for a state-changing POST, on top of the SameSite=Lax cookie (standing improvements, item 574):
+    False when the browser says the request came from another site. When present, Sec-Fetch-Site (set by the browser,
+    a page cannot change it) must be same-origin or none, and Origin (fallback Referer) must name the request's Host
+    (or X-Forwarded-Host). Our pages are served with Referrer-Policy: no-referrer, so a browser posts our own form with
+    `Origin: null` and no Referer: «null» counts as absent (Sec-Fetch-Site still catches a cross-site page that does
+    the same). A request with none of these headers passes: local scripts and curl over loopback send none, and
+    access() has already admitted the caller (for loopback no cookie is needed, so there this is the only CSRF check)."""
+    h: dict[str, str] = {}
+    for k, v in headers:
+        h.setdefault(k.lower(), v.strip())
+    if h.get("sec-fetch-site", "").lower() not in ("", "same-origin", "none"):
+        return False
+    origin = h.get("origin", "")
+    src = origin if origin and origin != "null" else h.get("referer", "")
+    if not src:
+        return True
+    try:
+        host = urllib.parse.urlsplit(src).netloc.lower()
+    except ValueError:
+        return False
+    return bool(host) and host in {h.get("host", "").lower(), h.get("x-forwarded-host", "").lower()}
 
 
 BRAND = Path(__file__).resolve().parent.parent / "docs" / "brand"
@@ -13029,6 +13305,12 @@ def _refresh_loop() -> None:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    server_version, sys_version = "tradedesk", ""  # no Python/BaseHTTP version in the Server header (break-in test 06.12)
+
+    def _same_user(self) -> bool:
+        """The connection's client end belongs to this process's OS user (fails closed when it cannot be read)."""
+        return loopback_peer_uid(self.client_address[1], self.server.server_address[1]) == os.getuid()
+
     def do_GET(self) -> None:  # noqa: N802
         with _State.lock:
             snap, page = _State.snap, _State.page
@@ -13039,14 +13321,14 @@ class _Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(404)
             return
-        verdict = access(self.client_address[0], list(self.headers.items()), query, _State.key)
+        verdict = access(self.client_address[0], list(self.headers.items()), query, _State.key, self._same_user())
         if verdict == "deny":
             self._send(401, DENIED_PAGE.encode(), "text/html; charset=utf-8")
             return
         if verdict == "set":
             rest = urllib.parse.urlencode([(k, v) for k, v in urllib.parse.parse_qsl(query) if k != "k"])
             self.send_response(302)
-            self.send_header("Location", path + (f"?{rest}" if rest else ""))
+            self.send_header("Location", "/" + path.lstrip("/\\") + (f"?{rest}" if rest else ""))  # never //host
             self.send_header("Set-Cookie", f"{KEY_COOKIE}={_State.key}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", "0")
@@ -13080,12 +13362,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path, _, _query = self.path.partition("?")
-        # the cookie (SameSite=Lax) or loopback only: a key in the link is not accepted for a POST
-        if access(self.client_address[0], list(self.headers.items()), "", _State.key) != "ok":
+        # the cookie (SameSite=Lax) or loopback with a loopback Host only: a key in the link is not accepted for a POST
+        if access(self.client_address[0], list(self.headers.items()), "", _State.key, self._same_user()) != "ok":
             self._send(401, DENIED_PAGE.encode(), "text/html; charset=utf-8")
             return
         if path != "/journal/refresh":
             self.send_error(404)
+            return
+        if not same_origin(list(self.headers.items())):
+            self._send(403, b'{"error": "cross-origin request rejected"}', "application/json; charset=utf-8")
             return
         try:
             start_journal_refresh()
@@ -13101,6 +13386,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

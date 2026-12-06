@@ -1,5 +1,6 @@
 [Unit]
 Description=tradedesk: weekly descriptive report of the Polymarket vs options paper test (read-only DB, Telegram)
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

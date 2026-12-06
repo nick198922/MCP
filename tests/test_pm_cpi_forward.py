@@ -13,7 +13,9 @@ import json
 import math
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -820,6 +822,128 @@ def test_result_with_an_unreadable_stage_file_is_written_and_says_so(tmp_path, s
         assert rec["markets_from"] == "database row of day T-3" and rec["signals"] == [] and rec["brier_t3"] is None
 
 
+# ------------------------------------------------------- a release BLS moved after the entry (amendment of 04.12, R2)
+ACTUAL = "2026-12-18"  # synthetic: the scheduled 10.12 published on 18.12 instead
+AT_T1_MOVED = datetime(2026, 12, 17, 21, 30, tzinfo=UTC)
+AT_RESULT_MOVED = datetime(2026, 12, 18, 15, 30, tzinfo=UTC)
+
+
+def test_actual_goes_only_with_t1_result_and_proof_and_a_later_day():
+    for stage in ("T-7", "T-3", "T-1", "result", "proof", "vrows"):
+        assert f.actual_why(stage, R, None) is None and f.anchor(stage, R, None) == R  # without it: as before
+    assert [f.anchor(s, R, ACTUAL) for s in ("T-7", "T-3", "T-1", "result", "proof")] == [R, R, ACTUAL, ACTUAL, R]
+    assert all(f.actual_why(s, R, ACTUAL) is None for s in ("T-1", "result", "proof"))
+    assert "only with --stage T-1, result, proof, not T-3" in f.actual_why("T-3", R, ACTUAL)
+    assert "only with" in f.actual_why("T-7", R, ACTUAL)
+    for bad in (R, "2026-12-07", "2026-12-01", "20261218", "2026-12-32", ""):
+        assert f.actual_why("T-1", R, bad) is not None, bad
+    assert f.actual_why("result", R, "2026-12-08") is None  # after day T-3 (the entry): p. 5 holds for any such day
+
+
+def _moved_db(tmp_path):
+    """Rows of day T-3 (07.12), of the scheduled T-1 (09.12) and of the day before the actual release (17.12)."""
+    return make_db(tmp_path / "db.sqlite", synth_row("2026-12-07"), synth_row("2026-12-09", asks={"3.8%": 0.15, "3.7%": 0.09}),
+                   synth_row("2026-12-17", asks={"3.8%": 0.30, "3.7%": 0.05}))  # fmt: skip
+
+
+def write_moved(stage, at, tmp_path, db, actual=ACTUAL, **kw):
+    kw = {"rt_factory": gamma_rt(down=True), "code_sha": "HEAD", **kw}
+    with mock.patch.object(f, "t3_journal_why", lambda *a: None):
+        return f.write_stage(stage, R, at, db=db, root=tmp_path / "state", docs=tmp_path / "docs", repo=REPO_ROOT, m0=None,
+                             tree=REPO_ROOT, actual=actual, **kw)  # fmt: skip
+
+
+def test_t1_and_result_of_a_release_moved_after_the_entry_count_from_the_actual_day(tmp_path, capsys):
+    # registration п. 5: the entry stays, the close is the row of the day before the actual release; п. 7 (amendment of
+    # 04.12): T-1 and the result take --actual, the path, the journal key and the target month stay at --release
+    db = _moved_db(tmp_path)
+    assert write("T-3", AT_T3, tmp_path, db, gamma_rt()) == 0
+    assert write_moved("T-3", AT_T3, tmp_path, db) == 1 and "--actual goes only with" in capsys.readouterr().out
+    t3 = rec_of(tmp_path, "T-3")
+    assert "actual" not in t3 and {x["title"] for x in t3["decision"]["fills"]} == {"3.8%", "3.7%"}
+    # T-1: the scheduled day's window is too early, the day before the actual release is the one
+    assert write_moved("T-1", AT_T1, tmp_path, db) == 1 and "outside its window (early)" in capsys.readouterr().out
+    assert write_moved("T-1", AT_T1_MOVED, tmp_path, db) == 0
+    out = capsys.readouterr().out.splitlines()
+    rec = rec_of(tmp_path, "T-1")
+    assert rec["release"] == R and rec["actual"] == ACTUAL and rec["source"]["day"] == "2026-12-17"
+    assert rec["window"] == ["2026-12-17 21:05:00+00:00", None]
+    b38 = next(c for c in rec["clv"] if c["title"] == "3.8%")
+    assert (b38["bid"], b38["ask"]) == (0.29, 0.30)  # the row of 17.12, not of 09.12 (0.14 / 0.15)
+    line = out[out.index(f.JOURNAL_NOTE) + 1]
+    assert line.startswith(f"{R} T−1 · фактичний реліз {ACTUAL} · D {AT_T1_MOVED.isoformat()} · джерело рядок 2026-12-17/")
+    t1_sha = hashlib.sha256((tmp_path / "state" / R / "T-1.json").read_bytes()).hexdigest()
+    assert f.journal_sha(CARD_TEXT.format(lines=line + "\n"), R, "T-1") == (t1_sha, None)
+    # the result: its window and cutoff from the actual day, CLV from the row of 17.12, the target month of --release
+    assert write_moved("result", AT_RESULT, tmp_path, db, rt_factory=gamma_rt(resolved()), fred_factory=fred(), r="HEAD") == 1
+    assert "outside its window (early)" in capsys.readouterr().out
+    assert write_moved("result", AT_RESULT_MOVED, tmp_path, db, rt_factory=gamma_rt(resolved()), fred_factory=fred(), r="HEAD") == 0
+    out = capsys.readouterr().out.splitlines()
+    res = rec_of(tmp_path, "result")
+    assert res["actual"] == ACTUAL and res["window"] == ["2026-12-18 15:00:00+00:00", None]
+    assert res["cutoff"] == "2027-01-17T15:00:00+00:00" and res["cpi"]["target"] == "2026-11" and res["cpi"]["value"] == 3.7
+    assert res["t1_source"]["day"] == "2026-12-17" and res["t1_row_digest"] == row_digest(f.read_row(db, "2026-12-17"))
+    assert res["t1_check"] == {"row_digest_db": True, "quotes": True}
+    s38 = next(s for s in res["signals"] if s["title"] == "3.8%")
+    assert (s38["bid_t1"], s38["ask_t1"]) == (0.29, 0.30)
+    assert s38["clv"]["usd"] == pytest.approx(s38["shares"] * ((0.29 + 0.30) / 2 - s38["p_in"]))
+    line = out[out.index(f.JOURNAL_NOTE) + 1]
+    assert line.startswith(f"{R} result · D {AT_RESULT_MOVED.isoformat()} · R HEAD · фактичний реліз {ACTUAL} · CPI 2026-11 3.7 %")
+
+
+def test_a_t1_json_of_the_scheduled_day_stays_and_the_result_takes_the_row_before_the_actual_day(tmp_path):
+    # T-1 was written for 09.12 before BLS moved the release: the file is written once and stays (descriptive); the
+    # result reads CLV from the row of the day before the actual release, and t1_check says the file is another row
+    db = _moved_db(tmp_path)
+    assert write("T-3", AT_T3, tmp_path, db, gamma_rt()) == 0 and write("T-1", AT_T1, tmp_path, db) == 0
+    assert write_moved("T-1", AT_T1_MOVED, tmp_path, db) == 1  # exists
+    assert "actual" not in rec_of(tmp_path, "T-1") and rec_of(tmp_path, "T-1")["source"]["day"] == "2026-12-09"
+    assert write_moved("result", AT_RESULT_MOVED, tmp_path, db, rt_factory=gamma_rt(resolved()), fred_factory=fred(), r="HEAD") == 0
+    res = rec_of(tmp_path, "result")
+    assert res["t1_source"]["day"] == "2026-12-17" and res["t1_check"] == {"row_digest_db": False, "quotes": False}
+    assert next(s for s in res["signals"] if s["title"] == "3.8%")["bid_t1"] == 0.29
+
+
+def test_main_passes_actual_to_t1_result_and_proof_only(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(f, "launch", lambda stage, release, now, **kw: calls.append((stage, release, kw.get("actual"))) or 0)
+    monkeypatch.setattr(f, "proof", lambda release, **kw: calls.append(("proof", release, kw.get("actual"))) or True)
+    monkeypatch.setattr(f, "_OUT", None)
+
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["pm_cpi_forward.py", *args])
+        with pytest.raises(SystemExit) as e:
+            f.main()
+        return e.value.code
+
+    for bad in (("T-3", ACTUAL), ("T-7", ACTUAL), ("T-1", R), ("result", "2026-12-07")):
+        assert run("--stage", bad[0], "--release", R, "--actual", bad[1]) == 2
+    assert run("--stage", "vrows", "--line", "V1", "--actual", ACTUAL) == 2 and calls == []
+    for stage in ("T-1", "result", "proof"):
+        assert run("--stage", stage, "--release", R, "--actual", ACTUAL) == 0
+    assert run("--stage", "T-3", "--release", R) == 0
+    assert calls == [("T-1", R, ACTUAL), ("result", R, ACTUAL), ("proof", R, ACTUAL), ("T-3", R, None)]
+
+
+def test_a_release_not_moved_writes_the_same_files_as_before(tmp_path, capsys):
+    # the HARD constraint of the amendment of 04.12: without --actual nothing changes (no `actual` key, the scheduled
+    # T-1 row, the cutoff of 10.12); actual=None is what every run of 10.12 passes
+    db = _moved_db(tmp_path)
+    assert write("T-3", AT_T3, tmp_path, db, gamma_rt()) == 0
+    capsys.readouterr()
+    assert write_moved("T-1", AT_T1, tmp_path, db, actual=None) == 0
+    rec = rec_of(tmp_path, "T-1")
+    assert "actual" not in rec and rec["source"]["day"] == "2026-12-09" and rec["window"] == ["2026-12-09 21:05:00+00:00", None]
+    out = capsys.readouterr().out.splitlines()
+    assert out[out.index(f.JOURNAL_NOTE) + 1].startswith(f"{R} T−1 · D {AT_T1.isoformat()} · джерело рядок 2026-12-09/")
+    assert write_moved("result", AT_RESULT, tmp_path, db, actual=None, rt_factory=gamma_rt(resolved()), fred_factory=fred(), r="HEAD") == 0
+    res = rec_of(tmp_path, "result")
+    assert "actual" not in res and res["cutoff"] == "2027-01-09T15:00:00+00:00" and res["t1_source"]["day"] == "2026-12-09"
+    assert res["window"] == ["2026-12-10 15:00:00+00:00", None]
+    out = capsys.readouterr().out.splitlines()
+    assert out[out.index(f.JOURNAL_NOTE) + 1].startswith(f"{R} result · D {AT_RESULT.isoformat()} · R HEAD · CPI 2026-11 3.7 %")
+
+
 # ------------------------------------------------------------------------------------------------------ subprocesses
 
 
@@ -1209,12 +1333,105 @@ def _vfile(charts):
     return zlib.compress(json.dumps(charts).encode())
 
 
+_RUN_TREE = f.run_tree  # the real one: cold `python -I -B` per command
+# item 577: a cold run of the step-0 script costs about 1 s (interpreter, numpy, pydantic, the tree compiled with no
+# bytecode), and the vw tests run over a hundred commands. The fork server imports the step-0 script of the tree once, as
+# VBOOT does (`-I -B`, the tree first in sys.path, the same environment), and runs each command in a fork of that
+# clean state: its own process with VBOOT's sys.argv, the cwd and environment of the call, stdin /dev/null, stdout and
+# stderr to files, the exit code as Python's (SystemExit, a traceback = 1, a signal = -N). Equivalence with the cold
+# run: test_vrows_check_reruns_the_registered_commands compares the outputs of both.
+_FORK_SERVER = r"""
+import json, os, sys, traceback, warnings
+t = sys.argv[1]; sys.path[:0] = [t + '/src', t + '/scripts']; import verify_pm_cpi_step0 as v
+for req in sys.stdin:
+    q = json.loads(req)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)  # fork with the threads of numpy's BLAS
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.chdir(q['cwd']); os.environ.clear(); os.environ.update(q['env'])
+            for fd, path, flags in ((0, os.devnull, os.O_RDONLY), (1, q['stdout'], os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
+                                    (2, q['stderr'], os.O_WRONLY | os.O_CREAT | os.O_TRUNC)):
+                os.dup2(os.open(path, flags, 0o600), fd)
+            sys.argv = ['verify_pm_cpi_step0.py', *q['args']]
+            try:
+                v.main()
+                code = 0
+            except SystemExit as e:
+                code = 0 if e.code is None else e.code if isinstance(e.code, int) else (print(e.code, file=sys.stderr), 1)[1]
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            sys.stdout.flush(); sys.stderr.flush()
+            os._exit(code & 0xFF)
+    print(json.dumps(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])), flush=True)
+"""
+
+
+class _Forks:
+    """``run_tree`` by the fork server of ``tree``, started with the environment of its first call; any other call
+    (another boot, tree or environment) runs cold."""
+
+    def __init__(self, tree, log):
+        self.tree, self.log, self.p, self.env = tree, log, None, None
+
+    @staticmethod
+    def _base(env):
+        """The environment but pytest's PYTEST_CURRENT_TEST, which changes with every test and phase."""
+        return {k: x for k, x in env.items() if k != "PYTEST_CURRENT_TEST"}
+
+    def run(self, tree, args, repo, env=None, boot=f.BOOT, timeout=None):
+        cmd = [sys.executable, "-I", "-B", "-c", boot, str(tree), *args]
+        e = dict(os.environ if env is None else env)
+        if boot != f.VBOOT or tree != self.tree or (self.p is not None and self._base(e) != self._base(self.env)):
+            return _RUN_TREE(tree, args, repo, env, boot, timeout)
+        if self.p is None:
+            self.env = e
+            with self.log.open("a") as err:
+                self.p = subprocess.Popen([sys.executable, "-I", "-B", "-c", _FORK_SERVER, str(tree)], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=err, text=True, env=e, start_new_session=True)  # fmt: skip
+        with tempfile.TemporaryDirectory() as d:
+            out, err = Path(d) / "stdout", Path(d) / "stderr"
+            q = {"args": list(args), "cwd": str(repo), "env": e, "stdout": str(out), "stderr": str(err)}
+            self.p.stdin.write(json.dumps(q) + "\n")
+            self.p.stdin.flush()
+            if not select.select([self.p.stdout], [], [], timeout)[0]:
+                self.close()  # the server and the command still running in its session
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            line = self.p.stdout.readline()
+            assert line, f"the fork server ended: {self.log.read_text()[-2000:]}"
+            return subprocess.CompletedProcess(cmd, json.loads(line), out.read_text(), err.read_text())
+
+    def close(self):
+        if self.p is None:
+            return
+        if self.p.poll() is None:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        self.p.wait()
+        self.p.stdin.close()
+        self.p.stdout.close()
+        self.p = None
+
+
+@pytest.fixture(scope="module")
+def vtree(world, tmp_path_factory):
+    """The tree of M0 (read only by the vw tests) and the fork server of its step-0 script."""
+    tmp = tmp_path_factory.mktemp("vtree")
+    tree = f.extract(world.repo, world.m0, f.CODE_PATHS, tmp)
+    forks = _Forks(tree, tmp / "fork_server.log")
+    yield SimpleNamespace(tree=tree, forks=forks)
+    forks.close()
+
+
 @pytest.fixture
-def vw(world, tmp_path, monkeypatch):
+def vw(world, vtree, tmp_path, monkeypatch):
     """item 492: the commands of п. 10 (row export, vcheck, sigma) by the step-0 script of the tree of M0 on synthetic
     copies of the fixture's files: S (registered by its sha256 here) and rows 03.12, 09.12, 11.12 on which V1 (with
     the step of 2026-11) and V2 pass. ``w.fred``: the FRED CSV put into the cache of each run (None: none, so FRED is
-    asked through an unreachable proxy). ``w.check(used, db=...)``: :func:`f.vrows_check`. No network."""
+    asked through an unreachable proxy). ``w.check(used, db=...)``: :func:`f.vrows_check`. The commands run by the fork
+    server of the tree (``w.cold = True``: cold, as the proof runs them; item 577). No network."""
     from tradedesk.analytics.pm_cpi import archive_errors, fred_levels, sigma_archive, yoy_published
 
     sample = json.loads(FIXTURE.read_text())
@@ -1244,7 +1461,15 @@ def vw(world, tmp_path, monkeypatch):
         return str(d)
 
     monkeypatch.setattr(f, "tempfile", SimpleNamespace(mkdtemp=mkdtemp))
-    w.tree = tree = f.extract(world.repo, world.m0, f.CODE_PATHS, tmp_path)
+    w.tree = tree = vtree.tree
+    w.cold, w.ends = False, []
+
+    def run(*a, **kw):
+        res = (_RUN_TREE if w.cold else vtree.forks.run)(*a, **kw)
+        w.ends.append((a[1], res.returncode))  # (the arguments, the exit code) of each command
+        return res
+
+    monkeypatch.setattr(f, "run_tree", run)
     # review C 492, N2: the CSVs of sigma_A lines in a ref of main: the 11.12 one has the level of 2026-11, the 12.12
     # one (a FRED late with it) has not; the vw tests use the first unless a line names another
     w.csvs = {"20261211": CSV_NOV.encode(), "20261212": FRED_TAIL.encode()}
@@ -1277,11 +1502,29 @@ def vw(world, tmp_path, monkeypatch):
 NOT_RE = "not recomputed (V / sigma_A lines: "
 
 
+def _masked(run, text):
+    """``text`` with the run's own directory and the time of each stage line masked."""
+    return re.sub(r"^# stage (\w+) at \S+$", r"# stage \1", text.replace(str(run), "<run>"), flags=re.M)
+
+
 def test_vrows_check_reruns_the_registered_commands(vw, capsys):
     sd, check = vw.sd, vw.check
     used = {"V1": "pass", "V2": "pass", "sigma_A": sd}
+    vw.cold = True  # each command a cold `python -I -B`, as the proof runs it
     assert check(used) == []
-    assert f"V1 pass → pass · V2 pass → pass · sigma_A {sd} → {sd}" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"V1 pass → pass · V2 pass → pass · sigma_A {sd} → {sd}" in out
+    # item 577: the fork server the other vw tests use gives the same commands, exit codes, output files and verdict
+    cold, ends = vw.runs[-1], vw.ends[:]
+    vw.cold = False
+    vw.ends.clear()
+    assert check(used) == []
+    fork = vw.runs[-1]
+    assert _masked(fork, capsys.readouterr().out) == _masked(cold, out)
+    assert [(_masked(fork, " ".join(a)), rc) for a, rc in vw.ends] == [(_masked(cold, " ".join(a)), rc) for a, rc in ends]
+    assert len(ends) == 8 and {rc for _, rc in ends} == {0}, ends
+    outs = lambda run: {p.name: _masked(run, p.read_text()) for p in sorted(run.glob("out_*.txt"))}  # noqa: E731
+    assert outs(fork) == outs(cold) and len(outs(cold)) == 8
     assert check({"sigma_A": sd + 0.001}) == ["mismatch (V / sigma_A lines: sigma_A)"]
     # review C 492, finding 8: sigma_for takes the line as it is, so a line of more than 4 decimals is no 4-place
     # number the command prints, even when it rounds to it
@@ -1923,6 +2166,87 @@ def test_result_t3_check_stays_in_launch_for_an_r_older_than_item_497(world, tmp
         assert ") extracted to" not in out and not list(tmp_path.glob("pm_cpi_code_*")) and not (root / R).exists()
     finally:
         _restore(world)
+
+
+def test_launch_of_a_moved_release_passes_actual_and_takes_r_before_the_actual_publication(world, tmp_path, capsys, monkeypatch):
+    # amendment of 04.12 (R2 of review C of item 491): T-1 gates at 22:00 of the day before the actual release, R is
+    # main before the actual publication; T-7 / T-3 refuse --actual; without it the tree gets the same arguments
+    ran: list = []
+
+    def run(tree, args, repo, env=None):
+        ran.append(dict(zip(args[::2], args[1::2], strict=True)))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(f, "run_tree", run)
+    kw = {"repo": world.repo, "ref": "origin/main", "db": world.db, "root": tmp_path / "s", "docs": tmp_path / "d", "tmp": tmp_path,
+          "default_db": world.db}  # fmt: skip
+    capsys.readouterr()
+    for stage, at in (("T-7", datetime(2026, 12, 3, 22, tzinfo=UTC)), ("T-3", AT_T3)):
+        assert f.launch(stage, R, at, actual=ACTUAL, **kw) == 1
+        assert f"--actual goes only with --stage T-1, result, proof, not {stage}" in capsys.readouterr().out
+    for early in (datetime(2026, 12, 9, 22, tzinfo=UTC), datetime(2026, 12, 17, 21, 59, tzinfo=UTC)):
+        assert f.launch("T-1", R, early, actual=ACTUAL, **kw) == 1
+        assert "is before 2026-12-17T22:00:00+00:00" in capsys.readouterr().out and ran == []
+    assert f.launch("T-1", R, datetime(2026, 12, 17, 22, tzinfo=UTC), actual=ACTUAL, **kw) == 0
+    assert f.launch("T-1", R, datetime(2026, 12, 9, 22, tzinfo=UTC), **kw) == 0
+    assert ran[0]["--release"] == R and ran[0]["--actual"] == ACTUAL and "--actual" not in ran[1]
+
+    def between(repo):
+        p = repo / "src/tradedesk/analytics/pm_cpi.py"
+        p.write_text(p.read_text() + "\n# merged after the scheduled publication, before the actual one\n")
+
+    try:
+        r = _main_with(world, "moved", "2026-12-14T10:00:00Z", between)
+        assert f.r_of(world.repo, "origin/main", R) == world.after and f.r_of(world.repo, "origin/main", ACTUAL) == r
+        capsys.readouterr()
+        assert f.launch("result", R, AT_RESULT, actual=ACTUAL, **kw) == 1
+        assert "outside its window (early)" in capsys.readouterr().out
+        assert f.launch("result", R, AT_RESULT_MOVED, actual=ACTUAL, **kw) == 1  # the fetch of 10.12 is before 18.12 13:30
+        assert "is before 2026-12-18T13:30:00+00:00" in capsys.readouterr().out
+        fetched(world.repo, "2026-12-18T14:00:00+00:00")
+        assert f.launch("result", R, AT_RESULT_MOVED, actual=ACTUAL, **kw) == 0
+        assert ran[-1]["--r"] == ran[-1]["--code-sha"] == r and ran[-1]["--actual"] == ACTUAL and ran[-1]["--release"] == R
+    finally:
+        fetched(world.repo, "2026-12-10T15:30:00+00:00")
+        _restore(world)
+
+
+def test_proof_of_a_moved_release_checks_t1_against_the_row_before_the_actual_day(world, tmp_path, capsys):
+    # the proof of T-3 stays at --release; only the descriptive T-1 check (4) moves with --actual
+    db = make_db(tmp_path / "db.sqlite", synth_row("2026-12-07"), synth_row("2026-12-09"), synth_row("2026-12-17"))
+    ref = _case(world, "moved", world.raw)
+    assert f.write_stage("T-1", R, AT_T1_MOVED, db=db, root=tmp_path / "s", docs=tmp_path / "d", repo=world.repo,
+                         code_sha=world.after, m0=None, tree=world.repo, rt_factory=gamma_rt(), actual=ACTUAL) == 0  # fmt: skip
+    capsys.readouterr()
+    assert prove(world, ref, db=db, root=tmp_path / "s", tmp=tmp_path, actual=ACTUAL) is True
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].endswith(f" · actual {ACTUAL}") and out[-1] == "proof pass"
+    assert any("T-1 (local): row_digest = БД так · close quotes = recomputed так" in x for x in out), out
+    assert prove(world, ref, db=db, root=tmp_path / "s", tmp=tmp_path) is True  # without it: the row of 09.12, descriptive
+    assert "T-1 (local): row_digest = БД ні" in capsys.readouterr().out
+    assert prove(world, ref, db=db, root=tmp_path / "s", tmp=tmp_path, actual=R) is False
+    assert f"proof fail: args (--actual {R} must be an ISO day other than {R}" in capsys.readouterr().out
+
+
+def test_proof_of_a_release_moved_earlier_takes_the_actual_publication_as_the_merge_deadline(world, tmp_path, capsys):
+    # review C of 04.12, finding 1: BLS moved 10.12 to 08.12 after the entry; CPI is out 08.12 13:30 UTC, so a T-3
+    # record merged after that is «пропуск T−3 (not merged)» even inside the scheduled deadline (09.12 12:00 UTC)
+    early = "2026-12-08"
+    assert f.t3_deadline(R, None) == f.t3_deadline(R, ACTUAL) == datetime(2026, 12, 9, 12, tzinfo=UTC)  # as before
+    assert f.t3_deadline(R, early) == datetime(2026, 12, 8, 13, 30, tzinfo=UTC)
+    assert f.t3_deadline(R, "2026-12-09") == datetime(2026, 12, 9, 12, tzinfo=UTC)  # 09.12 13:30 comes after 12:00
+    late = _case(world, "early14", world.raw, merge_at="2026-12-08T14:00:00Z")
+    capsys.readouterr()
+    assert prove(world, late, db=world.db, root=tmp_path, tmp=tmp_path, actual=early) is False
+    out = capsys.readouterr().out.splitlines()
+    assert "  merge deadline of T-3.json 2026-12-08T13:30:00+00:00 (registration п. 7, amendment of 04.12)" in out
+    assert out[-1] == "proof fail: not merged (late)", out
+    # the same merge passes without --actual: the proof counts only when run with the true actual day (registration п. 7)
+    assert prove(world, late, db=world.db, root=tmp_path, tmp=tmp_path) is True
+    assert "merge deadline" not in capsys.readouterr().out
+    on_time = _case(world, "early12", world.raw, merge_at="2026-12-08T12:00:00Z")
+    assert prove(world, on_time, db=world.db, root=tmp_path, tmp=tmp_path, actual=early) is True
+    assert capsys.readouterr().out.splitlines()[-1] == "proof pass"
 
 
 def test_code_dirty_lists_changed_missing_and_foreign_files(world, tmp_path):

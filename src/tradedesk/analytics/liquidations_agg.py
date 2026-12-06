@@ -25,6 +25,34 @@ TS_MAX = 4_102_444_800  # 2100-01-01T00:00:00Z
 # Everything a malformed untrusted row can raise while being parsed (int(inf) -> OverflowError, fromtimestamp -> OSError).
 ROW_ERRORS = (KeyError, TypeError, ValueError, OverflowError, OSError)
 
+# Level steps in Coinalyze daily liquidations (docs/verification/2026-11-28-coinalyze-bybit-break.md; card
+# IDEA-20261017-doubletop-to-ours, items 4c / 4e / 4f). Bybit '.6': rows before 2025-03-07 are not comparable with later
+# ones (registered break at 2025-02-20) nor with each other across ~2024-10-31 (post hoc). Binance '.A': a step up at
+# ~2026-04-13 (post hoc, cause not verified, item 4e), so levels before and after it may not be comparable. Only the
+# Binance step is checked here: liquidations_history reaches at most 365 days back, so since 2026-03-07 it never
+# returns a Bybit day before 2025-03-07.
+BINANCE_LIQ_STEP = int(datetime(2026, 4, 13, tzinfo=UTC).timestamp())
+
+
+def binance_step_warning(exchanges: Sequence[str], start: int, end: int) -> str | None:
+    """Warning when Binance is among the exchanges whose data is in the answer and the window [start, end) (unix
+    seconds) has time on both sides of BINANCE_LIQ_STEP; None otherwise (a window starting at the step or ending at it
+    lies wholly on one side). Pure: the window is passed in. The boundary date is approximate (read off 5-day
+    medians), so a window starting a few days after it gets no warning although the step may lie later; research item
+    4e is to refine the date. The step was measured on BTC and ETH only, so the text says other symbols were not
+    checked (it is shown for any symbol)."""
+    if "binance" not in exchanges or not start < BINANCE_LIQ_STEP < end:
+        return None
+    text = (
+        "Binance ('.A') liquidation levels before and after ~2026-04-13 may not be comparable: Coinalyze's Binance "
+        "series steps up there (5-day medians of liquidations per unit of OI about 3.4-3.5x higher; measured on BTC "
+        "and ETH only, other symbols were not checked), found post hoc and not verified (research item 4e); do not "
+        "compare days, peaks or totals across that date."
+    )
+    if len(exchanges) > 1:
+        text += f" The {' + '.join(exchanges)} sums include the Binance part, so they shift at that date too."
+    return text
+
 
 def parse_ts(x: Any) -> tuple[int, str]:
     """Untrusted unix-seconds value -> (ts, ISO-8601 UTC). Raises one of ROW_ERRORS when it is not a number, not

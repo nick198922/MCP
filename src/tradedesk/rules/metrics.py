@@ -13,7 +13,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..analytics.liquidation_rows import binance_understated, binance_understated_note
+from ..analytics.liquidation_rows import (
+    CoinmFix,
+    binance_coinm_note,
+    binance_understated,
+    binance_understated_note,
+    correct_binance_coinm,
+)
 
 if TYPE_CHECKING:
     from ..store import Store
@@ -128,17 +134,25 @@ def build_metrics(ctx: MetricContext) -> dict[str, Callable[..., Any]]:
         if binance_understated(rows):
             notes.append(f"{name}{args!r}: {binance_understated_note()}")
 
-    async def liquidations_total(window_minutes: float, venue: str | None = None, symbol: str | None = None) -> float | None:
+    async def _liq_rows(name: str, window_minutes: float, venue: str | None, symbol: str | None) -> CoinmFix:
         since = ctx.now_ts - int(window_minutes * 60)
         rows = await ctx.store.liquidations_in_window(since_ts=since, until_ts=ctx.now_ts, venue=venue, symbol=symbol)
+        # Binance COIN-M rows stored in contracts before the 2026-12-05 parser fix: converted (or left out) here.
+        fix = correct_binance_coinm(rows)
+        if fix.corrected or fix.dropped:
+            notes.append(f"{name}{(window_minutes, venue, symbol)!r}: {binance_coinm_note()}")
+        return fix
+
+    async def liquidations_total(window_minutes: float, venue: str | None = None, symbol: str | None = None) -> float | None:
+        fix = await _liq_rows("liquidations_total", window_minutes, venue, symbol)
+        rows = fix.rows
         if not rows:
-            return 0.0
+            return None if fix.dropped else 0.0  # only rows of an unknown size: no value, not "no liquidations"
         _note_understated("liquidations_total", (window_minutes, venue, symbol), rows)
         return sum(float(r["notional_usd"]) for r in rows)
 
     async def liquidations_imbalance(window_minutes: float, venue: str | None = None, symbol: str | None = None) -> float | None:
-        since = ctx.now_ts - int(window_minutes * 60)
-        rows = await ctx.store.liquidations_in_window(since_ts=since, until_ts=ctx.now_ts, venue=venue, symbol=symbol)
+        rows = (await _liq_rows("liquidations_imbalance", window_minutes, venue, symbol)).rows
         _note_understated("liquidations_imbalance", (window_minutes, venue, symbol), rows)
         if not rows:
             return None

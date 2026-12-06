@@ -831,3 +831,377 @@ def test_an_option_row_without_a_dated_symbol_may_give_its_expiry():
     # without the 'option' tag the field means nothing: a linear BTC row, as a journal row with such a key would be
     lin = _by_id(rc.trade_checks([row([], 12)], now_ts=D))["p"]
     assert lin["buy_zone"] is None and lin["rules"][8] == rc.NA
+
+
+# ---------------------------------------------------------------- rules 6 and 7, before a trade only
+
+
+def _new(symbol, side, entry, thesis=None, tags=None):
+    """A planned row as analytics.check_command.as_journal_row gives it (id 'check', open at D)."""
+    return {**_t("check", symbol, side, D, None, None, tags=tags or [], entry=entry, status="open"), "thesis": thesis}
+
+
+def test_rule_6_applies_to_an_alt_long_only_and_never_has_a_status():
+    assert rc.alt_long_reason(_new("SOLUSDT", "long", 180.0)) == {"applies": True, "thesis": False}
+    assert rc.alt_long_reason(_new("kPEPE", "long", 0.01, thesis="листинг на Binance"))["thesis"] is True
+    assert rc.alt_long_reason(_new("SOL", "long", 180.0, thesis="   "))["thesis"] is False  # blank is no thesis
+    # an import's placeholder is no thesis (owner_thesis)
+    assert rc.alt_long_reason(_new("SOL", "long", 1.0, thesis="імпорт з Bybit: теза не записана", tags=["import"]))["thesis"] is False
+    for sym, side, tags in (
+        ("SOL", "short", []),
+        ("BTCUSDT", "long", []),
+        ("ETH", "long", []),
+        ("xyz:TSLA", "long", []),  # HIP-3: not a crypto alt, as in rules 2 and 3
+        ("SOL-27NOV26-200-C", "long", []),
+        ("SOL", "long", ["option"]),
+    ):
+        assert rc.alt_long_reason(_new(sym, side, 1.0, tags=tags))["applies"] is False, sym
+    assert set(rc.alt_long_reason(_new("SOL", "long", 1.0))) == {"applies", "thesis"}  # no status: never a pass
+
+
+def test_rule_7_averaging_half_long_and_short():
+    sol = _t(1, "SOLUSDT", "long", D - 5 * H, None, None, tags=BYBIT, entry=185.0, status="open")
+    # a long: a new entry below the open one adds to a losing position; at or above it is not averaging a loser
+    a = rc.averaging_check([sol], _new("SOL", "long", 180.0))
+    assert a["status"] == rc.VIOLATED and a["worse"] == [{"id": 1, "symbol": "SOLUSDT", "entry": 185.0}] and a["better"] == []
+    assert rc.averaging_check([sol], _new("SOL/USDT:USDT", "long", 185.0))["status"] == rc.OK  # the same price: not worse
+    assert rc.averaging_check([sol], _new("SOL", "long", 190.0))["status"] == rc.OK
+    # a short: mirrored
+    short = {**sol, "side": "short"}
+    assert rc.averaging_check([short], _new("SOL", "short", 190.0))["status"] == rc.VIOLATED
+    assert rc.averaging_check([short], _new("SOL", "short", 180.0))["status"] == rc.OK
+    # one worse among several is enough; better ones are listed apart
+    two = [sol, {**sol, "id": 2, "entry": 170.0}]
+    a = rc.averaging_check(two, _new("SOL", "long", 180.0))
+    assert a["status"] == rc.VIOLATED and [x["id"] for x in a["worse"]] == [1] and [x["id"] for x in a["better"]] == [2]
+
+
+def test_rule_7_applies_only_to_open_linear_rows_on_the_same_asset_and_side():
+    sol = _t(1, "SOLUSDT", "long", D - 5 * H, None, None, tags=BYBIT, entry=185.0, status="open")
+    new = _new("SOL", "long", 180.0)
+    others = [
+        {**sol, "status": "closed", "closed_ts": int(D - H), "pnl": -5.0},  # closed: no position to average into
+        {**sol, "side": "short"},  # the other side: not averaging
+        {**sol, "symbol": "AVAXUSDT"},  # another asset
+        {**sol, "symbol": "SOL-27NOV26-200-C", "tags": '["telegram", "option"]'},  # an option
+        {**sol, "symbol": "xyz:SOL"},  # a HIP-3 symbol is not the crypto asset
+        {**sol, "status": "cancelled"},
+    ]
+    assert rc.averaging_check(others, new) == {"status": rc.NA, "worse": [], "better": [], "unknown": []}
+    # 1000PEPE on a CEX and kPEPE on Hyperliquid are one asset (base_asset)
+    pepe = _t(2, "1000PEPEUSDT", "long", D - H, None, None, entry=0.012, status="open")
+    assert rc.averaging_check([pepe], _new("kPEPE", "long", 0.011))["status"] == rc.VIOLATED
+    # the new row itself, if passed, is not compared with itself
+    assert rc.averaging_check([{**sol, "id": "check", "entry": 190.0}], new)["status"] == rc.NA
+    # an option or a row without a side: rule 7 is not checked here
+    assert rc.averaging_check([sol], _new("SOL-27NOV26-200-C", "long", 5.0))["status"] == rc.NA
+    assert rc.averaging_check([sol], _new("SOL", None, 180.0))["status"] == rc.NA
+
+
+def test_rule_7_unknown_is_never_ok():
+    sol = _t(1, "SOLUSDT", "long", D - 5 * H, None, None, tags=BYBIT, entry=185.0, status="open")
+    no_entry = {**sol, "id": 2, "entry": None}
+    # an open row without an entry cannot be compared: unknown, unless another proves a violation
+    assert rc.averaging_check([no_entry], _new("SOL", "long", 190.0))["status"] == rc.UNKNOWN
+    assert rc.averaging_check([no_entry, {**sol, "entry": 170.0}], _new("SOL", "long", 190.0))["status"] == rc.UNKNOWN
+    assert rc.averaging_check([no_entry, sol], _new("SOL", "long", 180.0))["status"] == rc.VIOLATED
+    # the journal not read: unknown for a linear trade, still na for an option
+    assert rc.averaging_check(None, _new("SOL", "long", 180.0))["status"] == rc.UNKNOWN
+    assert rc.averaging_check(None, _new("SOL-27NOV26-200-C", "long", 5.0))["status"] == rc.NA
+
+
+def test_rules_6_and_7_stay_out_of_the_journal_checks():
+    # the weekly report and the compliance tile count rules 1, 2, 3, 4, 5 and 8 only
+    assert rc.RULES == (1, 2, 3, 4, 5, 8)
+    rows = [
+        _t(1, "SOLUSDT", "long", D - 5 * H, None, None, entry=185.0, status="open"),
+        _t(2, "SOLUSDT", "long", D - H, None, None, entry=180.0, status="open"),  # an add below the first: averaging
+    ]
+    assert all(set(c["rules"]) == set(rc.RULES) for c in rc.trade_checks(rows, now_ts=D))
+
+
+# ---------------------------------------------------------------- rules 6 and 7 on the journal, apart from RULES
+
+TG = '["telegram"]'  # a /trade row: its entry is the price at the opening
+
+
+def _averaging_rows():
+    """Rule 7's averaging half judged at each opening; /trade rows unless tagged otherwise. Expectations in the test."""
+    return [
+        _t(1, "SOLUSDT", "long", D, D + 10 * H, -50.0, TG, entry=185.0),
+        _t(2, "SOL", "long", D + 2 * H, D + 10 * H, -20.0, TG, entry=180.0),  # SOL 1 open at 185: averaging
+        _t(3, "SOLUSDT", "long", D + 3 * H, D + 4 * H, 5.0, TG, entry=190.0),  # above both open entries: not averaging
+        _t(4, "SOLUSDT", "long", D + 10 * H, D + 11 * H, 1.0, TG, entry=170.0),  # 1 and 2 closed at that second: nothing open
+        _t(5, "AVAXUSDT", "short", D, None, None, TG, entry=20.0, status="open"),
+        _t(6, "AVAX", "short", D + H, D + 2 * H, -3.0, TG, entry=21.0),  # a short: above the open entry is averaging
+        _t(7, "DOGEUSDT", "long", D, D + 5 * H, -9.0, HL, entry=0.2),  # an import: its entry averages later fills
+        _t(8, "DOGE", "long", D + H, D + 2 * H, -1.0, TG, entry=0.1),  # below it, but the import's entry is no price: unknown
+        _t(9, "XRPUSDT", "long", D + 6 * H, D + 6 * H, -4.0, BYBIT, entry=3.0),  # Bybit: no opening time, closed at 06:00
+        _t(10, "XRP", "long", D + 5 * H, D + 7 * H, -2.0, TG, entry=2.0),  # XRP 9 may have been open at 05:00: unknown
+        _t(11, "XRP", "long", D + 8 * H, D + 9 * H, 1.0, TG, entry=1.0),  # 9 closed before 08:00; 10 closed at 07:00: na
+        _t(12, "ETHUSDT", "long", D, D + 3 * H, -5.0, TG, entry=4000.0),
+        _t(13, "ETH", "long", D, D + H, -1.0, TG, entry=3900.0),  # the same second: the order cannot be told
+        _t(14, "BTCUSDT", "long", D + 2 * H, D + 2 * H, -6.0, BYBIT, entry=90000.0),  # no opening time, BTC 15 opened before its close
+        _t(15, "BTCUSDT", "long", D + H, D + 3 * H, 2.0, TG, entry=91000.0),
+        _t(16, "SOL-17OCT25-200-C", "long", D + 2 * H, D + 3 * H, -1.0, '["option"]', entry=1.0, size=0.1),  # an option
+    ]
+
+
+def test_rule_7_on_the_journal_judged_at_each_opening():
+    c = _by_id(rc.trade_checks(_averaging_rows(), now_ts=D + 20 * H))
+    st = {i: c[i]["averaging"] for i in c}
+    assert st == {
+        1: rc.NA,  # nothing of SOL long open before it (no lookahead: 2 and 3 opened later)
+        2: rc.VIOLATED,
+        3: rc.OK,
+        4: rc.NA,
+        5: rc.NA,
+        6: rc.VIOLATED,
+        7: rc.NA,
+        8: rc.UNKNOWN,
+        9: rc.UNKNOWN,  # its opening is some time before 06:00: XRP 10 (opened 05:00) may have been open then
+        10: rc.UNKNOWN,
+        11: rc.NA,
+        12: rc.UNKNOWN,
+        13: rc.UNKNOWN,
+        14: rc.UNKNOWN,
+        15: rc.UNKNOWN,  # BTC 14 has no opening time and closed after 01:00: maybe open
+        16: rc.NA,
+    }
+    assert c[2]["averaging_into"] == [1] and c[6]["averaging_into"] == [5] and c[8]["averaging_into"] == []
+    # a short at or below the open entry, a long at or above it: not averaging a loser (this half only)
+    rows = _averaging_rows()[:6]
+    rows[5] = {**rows[5], "entry": 20.0}
+    assert _by_id(rc.trade_checks(rows, now_ts=D + 20 * H))[6]["averaging"] == rc.OK
+    # an open row is held up to now_ts inclusive: a row opened after now is not compared with it
+    late = _t(17, "AVAX", "short", D + 30 * H, D + 31 * H, 1.0, TG, entry=25.0)
+    assert _by_id(rc.trade_checks([*_averaging_rows()[4:5], late], now_ts=D + 30 * H))[17]["averaging"] == rc.VIOLATED
+    assert _by_id(rc.trade_checks([*_averaging_rows()[4:5], late], now_ts=D + 29 * H))[17]["averaging"] == rc.NA
+
+
+def test_rule_7_a_late_close_keeps_a_past_averaging_violated():
+    # a /trade row forgotten open (the position long closed on the venue) and a cheaper add-on a month later
+    forgotten = _t(41, "SOLUSDT", "long", D - 30 * 24 * H, None, None, TG, entry=200.0, status="open")
+    add = _t(42, "SOL", "long", D, D + H, -4.0, TG, entry=150.0)
+    assert _by_id(rc.trade_checks([forgotten, add], now_ts=D + 2 * H))[42]["averaging"] == rc.VIOLATED
+    # /close stamps closed_ts with the command's time, after the add-on: the row was still open then, so it stays
+    late = {**forgotten, "status": "closed", "closed_ts": int(D + 10 * 24 * H), "exit": 160.0, "pnl": -40.0}
+    c = _by_id(rc.trade_checks([late, add], now_ts=D + 10 * 24 * H))[42]
+    assert c["averaging"] == rc.VIOLATED and c["averaging_into"] == [41]
+    # only the real close time (journal_close with closed_ts, before the add-on) takes the past violation away
+    real = {**late, "closed_ts": int(D - 20 * 24 * H)}
+    assert _by_id(rc.trade_checks([real, add], now_ts=D + 10 * 24 * H))[42]["averaging"] == rc.NA
+
+
+def test_rules_6_and_7_in_the_weekly_report_apart_from_the_violation_counts():
+    rows = _averaging_rows() + [
+        {**_t(20, "PEPE", "long", D + 4 * H, D + 5 * H, 3.0, TG), "thesis": "листинг на Upbit"},
+        {**_t(21, "WIF", "long", D + 4 * H, D + 5 * H, 3.0, BYBIT), "thesis": "імпорт з Bybit: теза не записана"},
+        {**_t(22, "SUI", "long", D + 4 * H, D + 5 * H, 3.0, TG), "thesis": "  "},
+        {**_t(23, "xyz:TSLA", "long", D + 4 * H, D + 5 * H, 3.0, TG)},  # HIP-3: not a crypto alt
+    ]
+    now = D + 20 * H
+    c = _by_id(rc.trade_checks(rows, now_ts=now))
+    assert {i: c[i]["alt_long_thesis"] for i in (1, 5, 7, 12, 16, 20, 21, 22, 23)} == {
+        1: False,
+        5: None,  # a short
+        7: False,
+        12: None,  # a major
+        16: None,  # an option
+        20: True,
+        21: False,  # an import's placeholder is no thesis
+        22: False,
+        23: None,
+    }
+    (w,) = rc.weekly_violations(rows, now_ts=now)
+    # alt longs: SOL 1-4, DOGE 7-8, XRP 9-11, PEPE, WIF, SUI = 12; with a thesis only PEPE; imports DOGE 7, XRP 9, WIF
+    assert (w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]) == (12, 11, 3)
+    assert w["r7_averaging"] == {"status": rc.VIOLATED, "violated": 2, "checked": 3, "unknown": 7}
+    assert w["pnl_averaging"] == pytest.approx(-23.0)
+    # rules 6 and 7 move nothing in the existing counts or in the share «by the rules»: the two trades that averaged
+    # (2, 6) break none of RULES, so they are neither in n_violating nor in the tile's «violated»
+    assert all(set(x["rules"]) == set(rc.RULES) for x in c.values())
+    assert not any(st == rc.VIOLATED for i in (2, 6) for st in c[i]["rules"].values())
+    exact = {i for i in c if any(st == rc.VIOLATED and not (n == 4 and c[i]["approx"]) for n, st in c[i]["rules"].items())}
+    assert w["n_violating"] == len(exact) and 2 not in exact and 6 not in exact
+    assert rc.compliance_summary(rows, now_ts=now)["n_violated"] == len(exact)
+    # the thesis column changes rule 6 only
+    plain = rc.weekly_violations([{k: v for k, v in r.items() if k != "thesis"} for r in rows], now_ts=now)[0]
+    assert plain["r6_no_thesis"] == 12 and {k: v for k, v in plain.items() if k != "r6_no_thesis"} == {
+        k: v for k, v in w.items() if k != "r6_no_thesis"
+    }
+
+
+def _mv(old, new, ts=D + H):
+    return {"ts": int(ts), "old_stop": old, "new_stop": new}
+
+
+@pytest.mark.parametrize(
+    ("side", "old", "new", "status"),
+    [
+        ("long", 170.0, 165.0, rc.VIOLATED),  # a long's stop lowered: more risk
+        ("long", 170.0, 175.0, rc.OK),  # tightened
+        ("long", 170.0, 185.0, rc.OK),  # past the entry (a profit lock): still a tightening
+        ("long", 170.0, 170.0, rc.OK),  # the same price adds no risk
+        ("short", 190.0, 195.0, rc.VIOLATED),  # a short's stop raised: more risk
+        ("short", 190.0, 185.0, rc.OK),
+        ("long", None, 165.0, rc.UNKNOWN),  # no stop recorded before: the exchange's stop is not known
+        ("long", 170.0, None, rc.UNKNOWN),
+        ("long", 0.0, 165.0, rc.UNKNOWN),
+        ("long", float("nan"), 165.0, rc.UNKNOWN),
+        ("long", True, 165.0, rc.UNKNOWN),
+        (None, 170.0, 165.0, rc.UNKNOWN),
+        ("buy", 170.0, 165.0, rc.UNKNOWN),
+    ],
+)
+def test_rule_7_one_stop_move(side, old, new, status):
+    assert rc.stop_move_status(side, old, new) == status
+
+
+def test_rule_7_stop_moves_of_a_trade():
+    e = 180.0
+    assert rc.stop_moves_status("long", None, entry=e) == (rc.UNKNOWN, 0)  # nothing recorded is never ok
+    assert rc.stop_moves_status("long", [], entry=e) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("long", "[]", entry=e) == (rc.UNKNOWN, 0)  # not a list: none recorded
+    assert rc.stop_moves_status("long", [_mv(170.0, 175.0), _mv(175.0, 180.0)], entry=e) == (rc.OK, 0)
+    # one move away among tightenings violates; the count is of the moves that added risk
+    assert rc.stop_moves_status("long", [_mv(170.0, 175.0), _mv(175.0, 168.0), _mv(168.0, 160.0)], entry=e) == (rc.VIOLATED, 2)
+    assert rc.stop_moves_status("short", [_mv(190.0, 195.0)], entry=e) == (rc.VIOLATED, 1)
+    # a trade without a stop at the opening: the first move cannot be judged, later ones can
+    assert rc.stop_moves_status("long", [_mv(None, 170.0), _mv(170.0, 175.0)], entry=e) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("long", [_mv(None, 170.0), _mv(170.0, 160.0)], entry=e) == (rc.VIOLATED, 1)
+    # options and rows without a side: the rule is checked for linear trades only
+    assert rc.stop_moves_status("long", [_mv(170.0, 160.0)], entry=e, option=True) == (rc.NA, 0)
+    assert rc.stop_moves_status(None, [_mv(170.0, 160.0)], entry=e) == (rc.NA, 0)
+
+
+def test_rule_7_first_move_from_a_journal_stop_on_the_wrong_side_is_unknown():
+    # a long at 180 with 190 in the journal (rule 1: «stop above the entry», unknown): 190 -> 175 is most likely
+    # 170 -> 175 with a typo, so no proven violation; the same for a stop at the entry and for a short
+    assert rc.stop_moves_status("long", [_mv(190.0, 175.0)], entry=180.0) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("long", [_mv(180.0, 175.0)], entry=180.0) == (rc.UNKNOWN, 0)
+    assert rc.stop_moves_status("short", [_mv(170.0, 185.0)], entry=180.0) == (rc.UNKNOWN, 0)
+    assert rc.stop_move_statuses("long", [_mv(190.0, 175.0)], 180.0) == [rc.UNKNOWN]
+    # only the first move: later moves start from a stop the owner recorded, so a loosening there is proven
+    assert rc.stop_move_statuses("long", [_mv(190.0, 175.0), _mv(175.0, 165.0)], 180.0) == [rc.UNKNOWN, rc.VIOLATED]
+    assert rc.stop_moves_status("long", [_mv(190.0, 175.0), _mv(175.0, 165.0)], entry=180.0) == (rc.VIOLATED, 1)
+    # no entry to compare with: the first move is not proven either
+    for entry in (None, 0.0, float("nan"), True):
+        assert rc.stop_moves_status("long", [_mv(170.0, 160.0)], entry=entry) == (rc.UNKNOWN, 0), entry
+    # a journal stop on the loss side keeps the first move judged
+    assert rc.stop_move_statuses("long", [_mv(170.0, 160.0)], 180.0) == [rc.VIOLATED]
+    assert rc.stop_move_statuses("short", [_mv(190.0, 185.0)], 180.0) == [rc.OK]
+
+
+def test_rule_7_any_loosening_counts_even_of_a_stop_in_profit():
+    # the owner's rule as worded: a stop locked past the entry and then given back is a move away (finding 3:
+    # documented, not changed)
+    assert rc.stop_move_statuses("long", [_mv(170.0, 190.0), _mv(190.0, 185.0)], 180.0) == [rc.OK, rc.VIOLATED]
+    assert rc.stop_moves_status("short", [_mv(190.0, 170.0), _mv(170.0, 175.0)], entry=180.0) == (rc.VIOLATED, 1)
+
+
+def _stop_move_rows():
+    """Rule 7's stop half: rows with the moves /movestop recorded (as dashboard.journal_with_stop_moves attaches them)."""
+    return [
+        {**_t(31, "SOL", "long", D, D + 5 * H, -40.0, TG, entry=180.0, stop=170.0), "stop_moves": [_mv(170.0, 160.0)]},
+        {**_t(32, "SOL", "short", D + H, D + 6 * H, 12.0, TG, entry=190.0, stop=195.0), "stop_moves": [_mv(195.0, 188.0)]},
+        {**_t(33, "ETH", "long", D + H, None, None, TG, entry=4000.0, stop=3900.0, status="open"), "stop_moves": [_mv(3900.0, 3850.0)]},
+        _t(34, "BTC", "long", D + 2 * H, D + 3 * H, -5.0, TG, entry=90000.0, stop=89000.0),  # no move recorded
+        {**_t(35, "AVAX", "long", D + 2 * H, D + 3 * H, 2.0, TG, entry=20.0), "stop_moves": [_mv(None, 19.0)]},  # no stop before
+        {**_t(36, "SOL-17OCT25-200-C", "long", D, D + H, -1.0, '["option"]', size=0.1), "stop_moves": [_mv(2.0, 1.0)]},
+        # a journal stop above a long's entry (a typo, rule 1 unknown): its first move is unknown, not «moved away»
+        {**_t(37, "SOL", "long", D + 3 * H, D + 4 * H, 3.0, TG, entry=180.0, stop=190.0), "stop_moves": [_mv(190.0, 175.0)]},
+    ]
+
+
+def test_rule_7_stop_half_on_the_journal_and_in_the_weekly_report():
+    rows = _stop_move_rows()
+    now = D + 20 * H
+    c = _by_id(rc.trade_checks(rows, now_ts=now))
+    assert {i: (c[i]["stop_moved"], c[i]["stop_moves_away"]) for i in c} == {
+        31: (rc.VIOLATED, 1),
+        32: (rc.OK, 0),
+        33: (rc.VIOLATED, 1),
+        34: (rc.UNKNOWN, 0),
+        35: (rc.UNKNOWN, 0),
+        36: (rc.NA, 0),
+        37: (rc.UNKNOWN, 0),
+    }
+    assert c[37]["rules"][1] == rc.UNKNOWN and c[37]["wrong_side"] == "stop above the entry of a long"
+    (w,) = rc.weekly_violations(rows, now_ts=now)
+    assert w["r7_stop"] == {"status": rc.VIOLATED, "violated": 2, "checked": 3, "unknown": 3}
+    assert w["pnl_stop_moved"] == pytest.approx(-40.0)  # 33 is still open: no P&L
+    # the stop half moves nothing in RULES, «точно порушили» or the share «by the rules»
+    plain = [{k: v for k, v in r.items() if k != "stop_moves"} for r in rows]
+    for a, b in zip(rc.trade_checks(rows, now_ts=now), rc.trade_checks(plain, now_ts=now), strict=True):
+        assert a["rules"] == b["rules"]
+    (p,) = rc.weekly_violations(plain, now_ts=now)
+    assert {k: v for k, v in p.items() if k not in ("r7_stop", "pnl_stop_moved")} == {
+        k: v for k, v in w.items() if k not in ("r7_stop", "pnl_stop_moved")
+    }
+    assert p["r7_stop"] == {"status": rc.UNKNOWN, "violated": 0, "checked": 0, "unknown": 6} and p["pnl_stop_moved"] is None
+    assert rc.compliance_summary(rows, now_ts=now) == rc.compliance_summary(plain, now_ts=now)
+    # the journal's own stop stays the one at the opening: rule 1 is judged on it (180 - 170 = $10 risk), not on 160
+    assert c[31]["rules"][1] == rc.OK
+
+
+# ---------------------------------------------------------------- rule 3, the liquidation half (before a trade only)
+
+
+@pytest.mark.parametrize(
+    ("side", "entry", "stop", "liq", "status", "multiple"),
+    [
+        ("long", 180.0, 170.0, 150.0, rc.OK, 3.0),
+        ("long", 180.0, 170.0, 160.0, rc.OK, 2.0),  # exactly 2x passes
+        ("long", 180.0, 170.0, 160.01, rc.VIOLATED, 1.999),
+        ("long", 180.0, 170.0, 165.0, rc.VIOLATED, 1.5),  # liquidated before the stop is even reached
+        ("short", 84000.0, 85000.0, 86000.0, rc.OK, 2.0),
+        ("short", 84000.0, 85000.0, 85500.0, rc.VIOLATED, 1.5),
+        # typed decimals: (1.1 - 0.9) / (1.1 - 1.0) is 1.999999999999999 in floats, still the 2x boundary
+        ("long", 1.1, 1.0, 0.9, rc.OK, 2.0),
+        ("short", 0.1, 0.2, 0.3, rc.OK, 2.0),
+    ],
+)
+def test_liquidation_half_of_rule_3(side, entry, stop, liq, status, multiple):
+    r = rc.liquidation_check(side, entry, stop, liq)
+    assert r["status"] == status and r["multiple"] == pytest.approx(multiple, rel=1e-9) and r["liq"] == liq and r["why"] is None
+
+
+def test_liquidation_half_is_never_ok_without_the_data():
+    assert rc.liquidation_check("long", 180.0, 170.0, None) == {"status": rc.UNKNOWN, "multiple": None, "liq": None, "why": "no_liq"}
+    assert rc.liquidation_check("long", 180.0, None, 150.0)["why"] == "no_stop"
+    assert rc.liquidation_check("long", 180.0, 170.0, 150.0, option=True)["status"] == rc.NA
+    for args in (
+        ("long", 180.0, 170.0, 190.0),  # a long is liquidated below the entry
+        ("short", 180.0, 190.0, 170.0),
+        ("long", 180.0, 170.0, 180.0),  # at the entry
+        ("long", 180.0, 190.0, 150.0),  # the stop on the wrong side
+        ("long", 180.0, 170.0, float("nan")),
+        ("long", 180.0, 170.0, float("inf")),
+        ("long", 180.0, 170.0, -150.0),
+        ("long", 180.0, 170.0, 0.0),
+        ("long", None, 170.0, 150.0),
+        (None, 180.0, 170.0, 150.0),
+        ("long", 180.0, 170.0, "150"),
+        ("long", 180.0, 170.0, True),
+    ):
+        r = rc.liquidation_check(*args)
+        assert r["status"] == rc.UNKNOWN and r["multiple"] is None and r["why"] == "bad_input", args
+
+
+@pytest.mark.parametrize(
+    ("notional", "liq", "status"),
+    [
+        (rc.OK, rc.OK, rc.OK),
+        (rc.NA, rc.OK, rc.OK),  # BTC / ETH: the notional half does not apply
+        (rc.UNKNOWN, rc.OK, rc.UNKNOWN),  # a liquidation pass alone is no pass on rule 3
+        (rc.VIOLATED, rc.OK, rc.VIOLATED),
+        (rc.OK, rc.UNKNOWN, rc.UNKNOWN),  # no liq given: never ok
+        (rc.NA, rc.UNKNOWN, rc.UNKNOWN),
+        (rc.OK, rc.VIOLATED, rc.VIOLATED),
+        (rc.UNKNOWN, rc.VIOLATED, rc.VIOLATED),
+        (rc.NA, rc.NA, rc.NA),  # an option
+    ],
+)
+def test_rule3_pretrade_status_joins_the_halves(notional, liq, status):
+    assert rc.rule3_pretrade_status(notional, liq) == status

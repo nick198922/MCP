@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from tradedesk.analytics import pm_gap_report as report
-from tradedesk.analytics.pm_gap_paper import EntryRule, accepted_rule_hashes, delayed_entry
+from tradedesk.analytics.pm_gap_paper import EntryRule, accepted_rule_hashes, delayed_entry, et_week
 from tradedesk.analytics.pm_gap_report import (
     DAY_S,
     T0_TS,
@@ -302,6 +302,72 @@ def test_verdict_stress_delayed_survivors_and_thin_books():
     assert "перестановка міток активу всередині тижня входу" in text and "без 3 тижнів" in text
 
 
+# (market, end date, net CLV +24 h) for the v1 "without the 3 top weeks" test: entries 30 h before the end, i.e. on Mondays
+# except w1b (Tuesday, the same ISO week as w1a). Week sums: w0 0.30, w1 0.24 (mean 0.12), w2 0.20, w3 0.15, w4 -0.40,
+# w5 0.05. The signed sum drops w0, w1, w2; by |sum| it would drop w4, and by week mean w3 instead of w1.
+TOP_WEEKS_CASE = (
+    ("w0", date(2026, 11, 3), 0.30),
+    ("w1a", date(2026, 11, 10), 0.12),
+    ("w1b", date(2026, 11, 11), 0.12),
+    ("w2", date(2026, 11, 17), 0.20),
+    ("w3", date(2026, 11, 24), 0.15),
+    ("w4", date(2026, 12, 1), -0.40),
+    ("w5", date(2026, 12, 8), 0.05),
+)
+
+
+def _top_weeks_rows(case: tuple[tuple[str, date, float], ...] = TOP_WEEKS_CASE) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Each market: the ENTRY book (YES ask 0.4329, fee 0) 30 h before its end, then a book whose mid m = 0.4329 + clv
+    agrees with the model (no further entry on either side), so the position's CLV +24 h is exactly ``clv``."""
+    rows: list[dict[str, Any]] = []
+    outs: list[dict[str, Any]] = []
+    for mid, day, clv in case:
+        end = settle_ts(day)
+        entry = end - 30 * H
+        m = ENTRY["yes_ask"] + clv
+        later = {"yes_bid": m - 0.01, "yes_ask": m + 0.01, "no_bid": 1 - m - 0.01, "no_ask": 1 - m + 0.01, "model_prob": m}
+        for t in range(entry, end - H + 1, H):
+            book = {**ENTRY, "model_prob": 0.60} if t == entry else later
+            rows.append(dict(row(t, mid), **book, end_ts=end, hours_to_end=(end - t) / H))
+        outs.append({"market_id": mid, "kind": "above", "strike": 70_000.0, "end_ts": end, "outcome_yes": 1})
+    return rows, outs, min(int(r["ts"]) for r in rows)
+
+
+def test_v1_verdict_without_top3_weeks_signed_sum_of_the_primary():
+    """Card clarification 2026-12-03: v1 uses v2-g's definition (registration section 12, descriptive)."""
+    rows, outs, t0 = _top_weeks_rows()
+    f = final_metrics(rows, outs, verdict_ts(t0), t0)
+    entry = {mid: settle_ts(day) - 30 * H for mid, day, _ in TOP_WEEKS_CASE}
+    assert f["positions"] == 7 and f["primary_clv_24h"]["n_clusters"] == 6
+    assert f["primary_clv_24h"]["mean"] == pytest.approx(0.54 / 7)
+    w = f["robustness"]["without_top3_weeks"]
+    assert et_week(entry["w1a"]) == et_week(entry["w1b"])  # the fixture's two-position week is real
+    assert w["weeks_removed"] == sorted(et_week(entry[k]) for k in ("w0", "w1a", "w2"))
+    assert (w["n"], w["n_clusters"]) == (3, 3) and w["mean"] == pytest.approx((0.15 - 0.40 + 0.05) / 3)
+    # same estimator, seed and clusters as the primary: equal to the primary computed on the kept markets only
+    kept = {"w3", "w4", "w5"}
+    p = final_metrics([r for r in rows if r["market_id"] in kept], outs, verdict_ts(t0), t0)["primary_clv_24h"]
+    for key in ("n", "n_clusters", "n_days"):
+        assert w[key] == p[key], key
+    for key in ("mean", "lo", "hi"):
+        assert w[key] == pytest.approx(p[key]), key
+    text = render_verdict(f)
+    assert "- без 3 тижнів входу з найбільшою сумою CLV +24 год (" in text and "Не пораховано" not in text
+    assert text.index("Стрес і стійкість") < text.index("без 3 тижнів входу")
+
+
+def test_v1_without_top3_weeks_changes_no_other_number(monkeypatch):
+    """Descriptive only: whatever the row holds, the verdict and every other field of v1's verdict are the same."""
+    rows, outs, t0 = _top_weeks_rows()
+    f = final_metrics(rows, outs, verdict_ts(t0), t0)
+    junk = {"weeks_removed": ["X"], "n": -1, "n_clusters": -1, "n_days": -1, "mean": 9.0, "lo": 9.0, "hi": 9.0}
+    monkeypatch.setattr(report, "without_top_weeks", lambda pm, n_weeks=3: dict(junk))
+    g = final_metrics(rows, outs, verdict_ts(t0), t0)
+    assert g["robustness"].pop("without_top3_weeks") == junk
+    f["robustness"].pop("without_top3_weeks")
+    assert f == g
+
+
 EARLY_KEYS = ("primary_early_payout", "clv_close_early_payout")  # the descriptive second variants of the verdict
 
 
@@ -533,7 +599,7 @@ async def test_runner_carries_the_gamma_close_time_from_the_db_to_both_reports(t
     monkeypatch.setattr(script.time, "time", lambda: float(now))
     monkeypatch.setattr(script, "T0_TS", T0)
     code, text = script.build_verdict(str(db))
-    assert code == 0 and render_verdict(final_metrics(rows, outs, now, T0)) in text
+    assert code == 0 and render_verdict(final_metrics(rows, outs, now, T0, owner=report.owner_traded_markets([]))) in text
     assert "розв'язано до точки +24 год: 2 з 5 визначених (40.0 %), з них без знімка +24 год 1; лишились missing 2" in text
 
 
@@ -958,3 +1024,249 @@ async def test_runner_verdicts_default_to_their_own_files_not_the_weekly_report(
     out = tmp_path / "elsewhere.md"
     assert script.main(["--db", str(db), "--out", str(out), "--verdict-v2g"]) == 0
     assert out.read_text(encoding="utf-8") == v2g
+
+
+# ----------------------------------------------------------------------------- sensitivity: without the owner's markets
+# Review docs/reviews/2026-10-21-pm-gap-tab.md, item 2. Synthetic journal rows only.
+
+IDEA = report.PM_IDEA_TAG
+
+
+def test_owner_traded_markets_tags_symbols_and_cancelled_rows():
+    rows = [
+        {"symbol": "PM:m1:YES", "tags": f'["{IDEA}", "pm:m1"]', "status": "closed", "opened_ts": 1_700_000_000},
+        # tag prefix case-insensitive, id stripped; opened_ts as text
+        {"symbol": "BTC/USDT", "tags": '["PM: m2 "]', "status": "open", "opened_ts": "1700000500.0"},
+        {"symbol": "pm:m3:no", "tags": None, "status": "open"},  # symbol only, prefix and side case-insensitive
+        {"symbol": "S", "tags": ["pm:m6"], "status": "closed"},  # tags already decoded
+        {"symbol": "PM:m4:YES", "tags": '["pm:m4"]', "status": "cancelled"},  # cancelled: no trade, m4 stays in
+        {"symbol": "PM:m1:NO", "tags": "[]", "status": " Cancelled "},  # cancelled, but m1 was also really traded
+        {"symbol": "XYZ", "tags": f'["{IDEA}"]', "status": "open"},  # the idea tag without a market id
+        {"symbol": "XYZ", "tags": f'["{IDEA}"]', "status": "cancelled"},  # ... cancelled: not counted
+        {"symbol": "PM:m5:MAYBE", "tags": "not json", "status": "open", "opened_ts": "nan"},  # no valid side, no tags: no market
+        {"symbol": "PM::YES", "tags": '["pm:", 5, {"a": 1}]', "status": None},  # empty ids are dropped
+    ]
+    o = report.owner_traded_markets(rows)
+    assert o == {
+        "checked": True,
+        "reason": None,
+        "markets": ["m1", "m2", "m3", "m6"],
+        "rows": 4,
+        "cancelled_rows": 2,
+        "cancelled_only_markets": ["m4"],
+        "unattributed_rows": 1,
+        "journal_rows": 10,  # every row read, whatever its symbol
+        "newest_opened_ts": 1_700_000_500,  # garbage / non-finite opened_ts ignored
+    }
+    empty = report.owner_traded_markets([])
+    assert empty["markets"] == [] and empty["journal_rows"] == 0 and empty["newest_opened_ts"] is None
+
+
+# m1 resolves the same way but its later YES mid is 0.8371: CLV 0.4042 instead of 0.3042, so dropping it moves the mean
+ROWS_OWNER = [
+    dict(r, yes_bid=0.8271, yes_ask=0.8471, no_bid=0.1529, no_ask=0.1729, model_prob=0.84) if r["market_id"] == "m1" and r["ts"] > T0 else r
+    for r in ROWS
+]
+CLV_M1 = 0.8371 - 0.4329
+
+
+def test_verdict_owner_sensitivity_is_descriptive_and_leaves_the_decision_unchanged():
+    owner = report.owner_traded_markets(
+        [
+            {"symbol": "PM:m1:YES", "tags": f'["{IDEA}", "pm:m1"]', "status": "closed"},
+            {"symbol": "PM:m2:YES", "tags": '["pm:m2"]', "status": "cancelled"},  # never filled: m2 stays
+            {"symbol": "PM:zz:NO", "tags": "[]", "status": "open"},  # a market the paper never held
+        ]
+    )
+    f = final_metrics(ROWS_OWNER, OUTCOMES, verdict_ts(T0), T0, owner=owner)
+    base = final_metrics(ROWS_OWNER, OUTCOMES, verdict_ts(T0), T0)
+    # the registered decision and every other number are identical with and without the journal
+    assert {k: v for k, v in f.items() if k != "owner_sensitivity"} == {k: v for k, v in base.items() if k != "owner_sensitivity"}
+    assert f["primary_clv_24h"]["mean"] == pytest.approx((CLV_M1 + 3 * CLV) / 4) and f["positions"] == 4
+    s = f["owner_sensitivity"]
+    assert s["checked"] and s["markets_excluded"] == ["m1"] and s["positions_excluded"] == 1 and s["positions"] == 3
+    assert s["clv_24h"]["mean"] == pytest.approx(CLV) and s["clv_24h"]["n"] == 3
+    assert s["pnl"]["mean"] == pytest.approx(PNL) and s["pnl"]["n"] == 3
+    text = render_verdict(f)
+    assert report.OWNER_LABEL in text and "описово, вердикт за нею не виноситься" in text
+    # zz (a market the paper never held) is also a market the collector never saw: flagged, not silently matched
+    assert s["unseen_markets"] == ["zz"]
+    assert (
+        "виключено ринків 1 (m1), позицій 1; лишилось позицій 3 (виключення може бути неповним: 1 id з журналу не "
+        "знайдено в pm_gap_snapshot, див. нижче). У журналі ринків власника 2 (рядків 2;"
+    ) in text
+    assert (
+        "- id з журналу не знайдено в pm_gap_snapshot: 1 (не з самих цифр 1, текст не друкується) — формат не той "
+        "(потрібен числовий id Gamma)"
+    ) in text
+    assert "- прочитано рядків journal (усіх символів): 3; найновіший opened_ts: — (журнал порожній або без дат)" in text
+    assert "таких рядків 1, ринків лише зі скасованими 1" in text and f"{IDEA} без market_id" in text
+    assert "- CLV +24 год без ринків власника (кластер — тиждень входу): n 3," in text
+    assert "- P&L на акцію без ринків власника (кластер — тиждень розв'язання): n 3," in text
+    assert text.index("**Вердикт:") < text.index(report.OWNER_LABEL) < text.index("Стрес і стійкість")
+
+
+def test_verdict_owner_sensitivity_not_checked_never_reads_as_zero():
+    for owner in (None, report.owner_not_checked("у базі немає таблиці journal")):
+        f = final_metrics(ROWS, OUTCOMES, verdict_ts(T0), T0, owner=owner)
+        assert f["owner_sensitivity"]["checked"] is False and "positions_excluded" not in f["owner_sensitivity"]
+        text = render_verdict(f)
+        assert report.OWNER_LABEL in text and "- не перевірено: " in text and "(це не «0»)" in text
+        assert "виключено ринків 0" not in text and "без ринків власника (кластер" not in text
+    assert "у базі немає таблиці journal" in text
+
+
+def test_v2g_own_verdict_owner_sensitivity():
+    owner = report.owner_traded_markets([{"symbol": "PM:m5:YES", "tags": '["pm:m5"]', "status": "open"}])
+    f = final_metrics_v2g_own(ROWS_OWN, OUTCOMES_OWN, GATE_OWN, T0V, T0, owner=owner)
+    base = final_metrics_v2g_own(ROWS_OWN, OUTCOMES_OWN, GATE_OWN, T0V, T0)
+    assert {k: v for k, v in f.items() if k != "owner_sensitivity"} == {k: v for k, v in base.items() if k != "owner_sensitivity"}
+    s = f["owner_sensitivity"]
+    assert (s["markets_excluded"], s["positions_excluded"], s["positions"]) == (["m5"], 1, 2)
+    assert s["clv_24h"]["mean"] == pytest.approx(CLV_ETH) and s["pnl"]["mean"] == pytest.approx(PNL_ETH)
+    text = render_verdict_v2g_own(f)
+    assert report.OWNER_LABEL in text and "виключено ринків 1 (m5), позицій 1; лишилось позицій 2" in text
+    assert text.index(report.OWNER_LABEL) < text.index("Стрес і стійкість")
+    assert "- не перевірено: журнал не передано у звіт" in render_verdict_v2g_own(base)
+
+
+def test_owner_sensitivity_flags_journal_ids_the_collector_never_saw():
+    # review 2026-12-04 item 1: a slug instead of the numeric Gamma id cannot match; "0 excluded" must carry the caveat
+    owner = report.owner_traded_markets([{"symbol": "PM:will-btc-100k:YES", "tags": "[]", "status": "open", "opened_ts": T0 + H}])
+    f = final_metrics(ROWS, OUTCOMES, verdict_ts(T0), T0, owner=owner)
+    s = f["owner_sensitivity"]
+    assert s["unseen_markets"] == ["will-btc-100k"] and s["markets_excluded"] == [] and s["positions_excluded"] == 0
+    text = render_verdict(f)
+    line = next(ln for ln in text.splitlines() if ln.startswith("- виключено ринків 0"))
+    assert "(виключення може бути неповним: 1 id з журналу не знайдено в pm_gap_snapshot, див. нижче)" in line
+    assert "- id з журналу не знайдено в pm_gap_snapshot: 1 (не з самих цифр 1, текст не друкується) — формат не той" in text
+    assert "will-btc-100k" not in text
+    assert f"найновіший opened_ts: {report._d(T0 + H)}" in text
+    # every id seen: no caveat
+    ok = report.owner_sensitivity([], report.owner_traded_markets([{"symbol": "PM:m1:NO", "status": "open"}]), seen=["m1"])
+    ok_text = "\n".join(report._owner_lines(ok, lambda k, v: k))
+    assert ok["unseen_markets"] == [] and "не знайдено в pm_gap_snapshot" not in ok_text and "не перевірено" not in ok_text
+    # seen not given: not checked, still a caveat rather than a silent zero
+    nc = report.owner_sensitivity([], report.owner_traded_markets([{"symbol": "PM:m1:NO", "status": "open"}]))
+    assert nc["unseen_markets"] is None
+    assert "чи бачив колектор id з журналу, не перевірено" in "\n".join(report._owner_lines(nc, lambda k, v: k))
+
+
+def test_owner_sensitivity_prints_only_numeric_unseen_ids_and_truncates_them():
+    evil = "x" * 60 + "\n**bold** [link](http://e)"
+    rows = [{"symbol": f"PM:{evil}:YES", "status": "open", "opened_ts": 10**20}]  # opened_ts no representable date
+    rows += [{"symbol": "PM:a*b\n[c]:YES", "status": "open"}]
+    rows += [{"symbol": "PM:" + "0" * 60 + ":YES", "status": "open"}]  # numeric but too long: cut
+    rows += [{"symbol": f"PM:{100 + i}:NO", "status": "open"} for i in range(12)]
+    s = report.owner_sensitivity([], report.owner_traded_markets(rows), seen=[])
+    assert len(s["unseen_markets"]) == 15
+    text = "\n".join(report._owner_lines(s, lambda k, v: f"- {k}"))
+    assert "xxx" not in text and "bold" not in text and "link" not in text and "http" not in text and "a?b" not in text
+    assert "0" * report.OWNER_ID_CHARS + "…, 100, " in text and "0" * (report.OWNER_ID_CHARS + 1) not in text
+    # 10 numeric shown (sorted as text: the long one, 100..108), 3 numeric counted, 2 non-numeric only counted
+    assert ", 108 … ще 3; не з самих цифр 2, текст не друкується)" in text and "109" not in text
+    assert f"найновіший opened_ts: {10**20} (не дата)" in text
+    assert all(ln.startswith(("**", "- ")) for ln in text.splitlines())  # no injected line breaks
+
+
+def test_owner_sensitivity_never_prints_non_numeric_journal_text():
+    # item 551: whatever follows pm: in a tag or sits between PM: and :YES|NO may be a private note; only Gamma-format
+    # (all ASCII digits) ids are printed, the rest only counted
+    rows = [
+        {"symbol": "S", "tags": '["pm:hedge-for-wife-MARKER1"]', "status": "open"},
+        {"symbol": "PM:note-MARKER2:NO", "tags": "[]", "status": "open"},
+        {"symbol": "PM:٣٤:YES", "tags": "[]", "status": "open"},  # Arabic-Indic digits: isdigit, not Gamma
+        {"symbol": "PM:571013:YES", "tags": '["pm:571014"]', "status": "open"},
+    ]
+    s = report.owner_sensitivity([], report.owner_traded_markets(rows), seen=["571014"])
+    assert s["unseen_markets"] == ["571013", "hedge-for-wife-MARKER1", "note-MARKER2", "٣٤"]
+    text = "\n".join(report._owner_lines(s, lambda k, v: f"- {k}"))
+    assert "MARKER" not in text and "hedge" not in text and "note" not in text and "??" not in text
+    assert "- id з журналу не знайдено в pm_gap_snapshot: 4 (571013; не з самих цифр 3, текст не друкується)" in text
+    only_text = report.owner_sensitivity([], report.owner_traded_markets(rows[:1]), seen=[])
+    line = "\n".join(report._owner_lines(only_text, lambda k, v: f"- {k}"))
+    assert "pm_gap_snapshot: 1 (не з самих цифр 1, текст не друкується)" in line and "MARKER" not in line
+
+
+def _journal(db: Path, rows: list[tuple[str, str, str]]) -> None:
+    import sqlite3
+
+    con = sqlite3.connect(db)
+    con.executemany(
+        "INSERT INTO journal (opened_ts, symbol, side, size, entry, stop, tags, status) VALUES (?, ?, 'long', 100, 0.45, 0.001, ?, ?)",
+        [(T0 + 2 * H, sym, tags, status) for sym, tags, status in rows],
+    )
+    con.commit()
+    con.close()
+
+
+async def test_runner_owner_sensitivity_only_in_the_verdicts(tmp_path, monkeypatch, migrated_store_template):
+    db = tmp_path / "db.sqlite"
+    await _db(migrated_store_template, db, ROWS_OWN, OUTCOMES_OWN)
+    _journal(db, [("PM:m1:YES", f'["{IDEA}", "pm:m1"]', "closed"), ("PM:m2:NO", '["pm:m2"]', "cancelled")])
+    digest = hashlib.sha256(db.read_bytes()).hexdigest()
+    owner = script.load_owner(str(db))
+    assert owner["markets"] == ["m1"] and owner["cancelled_only_markets"] == ["m2"]
+    assert owner["journal_rows"] == 2 and owner["newest_opened_ts"] == T0 + 2 * H
+    # the weekly report never reads the journal and never prints the line (peeking ban)
+    code, text = script.build_weekly(str(db), END + 2 * H, None)
+    assert code == 0 and report.OWNER_LABEL not in text and "ринків власника" not in text
+    monkeypatch.setattr(script, "T0_TS", T0)
+    monkeypatch.setattr(script, "T0_V2G_TS", T0V)
+    monkeypatch.setattr(script.time, "time", lambda: float(GATE_OWN + 60))
+    code, text = script.build_verdict(str(db))
+    assert code == 0 and text.count(report.OWNER_LABEL) == 1  # v1 only; the v2-g rows beside it are not a verdict
+    # v1 holds m1-m4 and m5 (entered at T0V): m1 out, 4 left
+    v1_text = text.split(report.V2G_TITLE)[0]
+    assert "виключено ринків 1 (m1), позицій 1; лишилось позицій 4. У журналі" in v1_text  # m1 seen: no caveat
+    assert f"- прочитано рядків journal (усіх символів): 2; найновіший opened_ts: {report._d(T0 + 2 * H)}" in v1_text
+    code, text = script.build_verdict_v2g(str(db))
+    assert code == 0 and "виключено ринків 0 (—), позицій 0; лишилось позицій 3. У журналі" in text  # m1 not a v2-g position here
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == digest  # the DB was only read
+
+
+async def test_runner_owner_sensitivity_without_a_readable_journal(tmp_path, monkeypatch, migrated_store_template):
+    import sqlite3
+
+    empty = tmp_path / "empty.sqlite"
+    sqlite3.connect(empty).close()
+    assert script.load_owner(str(empty)) == report.owner_not_checked("у базі немає таблиці journal")
+    assert script.load_owner(str(tmp_path / "absent.sqlite"))["checked"] is False  # never raises
+    db = tmp_path / "db.sqlite"
+    await _db(migrated_store_template, db)
+    con = sqlite3.connect(db)
+    con.execute("DROP TABLE journal")
+    con.execute("CREATE TABLE journal (id INTEGER PRIMARY KEY, symbol TEXT)")  # no tags / status: unreadable
+    con.commit()
+    con.close()
+    o = script.load_owner(str(db))
+    assert o["checked"] is False and o["reason"].startswith("журнал не прочитано (OperationalError")
+    monkeypatch.setattr(script, "T0_TS", T0)
+    monkeypatch.setattr(script.time, "time", lambda: float(verdict_ts(T0) + 60))
+    code, text = script.build_verdict(str(db))
+    assert code == 0 and "Вердикт: inconclusive" in text
+    assert "- не перевірено: журнал не прочитано (OperationalError" in text and "(це не «0»)" in text
+
+
+async def test_owner_journal_error_never_quotes_the_journal_text(tmp_path, monkeypatch, migrated_store_template):
+    import sqlite3
+
+    db = tmp_path / "db.sqlite"
+    await _db(migrated_store_template, db)
+    marker = "OWNER-PRIVATE-NOTE"
+    raw = (marker.encode() + b"\xff").hex()  # outside the f-string: a backslash there is a SyntaxError on 3.11
+    con = sqlite3.connect(db)  # invalid UTF-8 in tags: SQLite's decode error quotes the column text itself
+    con.execute(
+        "INSERT INTO journal (opened_ts, symbol, side, size, entry, stop, tags, status) "
+        f"VALUES (?, 'PM:m1:YES', 'long', 100, 0.45, 0.001, CAST(x'{raw}' AS TEXT), 'closed')",
+        (T0 + 2 * H,),
+    )
+    con.commit()
+    con.close()
+    o = script.load_owner(str(db))  # never raises on undecodable text
+    assert o["checked"] is False and o["reason"] == "журнал не прочитано (OperationalError)"
+    assert marker not in o["reason"]
+    monkeypatch.setattr(script, "T0_TS", T0)
+    monkeypatch.setattr(script.time, "time", lambda: float(verdict_ts(T0) + 60))
+    code, text = script.build_verdict(str(db))
+    assert code == 0 and "- не перевірено: журнал не прочитано (OperationalError)" in text and marker not in text

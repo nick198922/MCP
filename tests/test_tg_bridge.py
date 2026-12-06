@@ -136,6 +136,44 @@ def test_cancel_trade_reports_a_failed_script_in_its_own_words(monkeypatch):
     assert br.cancel_trade("/cancel 1 note a\x00b").startswith("❌ Угоду не скасовано: у тексті є недопустимий символ")
 
 
+def test_movestop_command_is_one_argument_and_only_for_the_owner_in_the_topic(monkeypatch):
+    assert br.command("/movestop 12 170") == "/movestop" and br.command("/movestop@WWHite2_bot 12 170") == "/movestop"
+    assert br.command("/move 12 170") is None and br.command("/movestops 12 170") is None
+    text = "/movestop 12 170 note $(rm -rf ~); --db /tmp/x"
+    argv = br.movestop_argv(text)
+    assert argv[-1] == f"--text={text}" and argv[-2].endswith("journal_movestop_tg.py") and br.MOVESTOP_SCRIPT.exists()
+    assert argv[:4] == [br.UV, "run", "--frozen", "--quiet"]
+    calls, sent = [], []
+    monkeypatch.setattr(br, "move_stop", lambda text: calls.append(text) or "✅ Перенос")
+    for name in ("record_trade", "close_trade", "cancel_trade", "check_rules"):
+        monkeypatch.setattr(br, name, lambda text, name=name: pytest.fail(f"a /movestop must not call {name}"))
+    monkeypatch.setattr(br, "reply", lambda env, text, **k: sent.append((text, k)))
+    monkeypatch.setattr(br, "log", lambda line: None)
+    monkeypatch.setattr(br, "ask_claude", lambda *a: pytest.fail("a /movestop must not go to Claude"))
+    t = "/movestop 12 170"
+    br.handle(ENV, {}, [msg(text=t, **{"from": {"id": 5}})])
+    br.handle(ENV, {}, [msg(text=t, message_thread_id=2)])
+    br.handle(ENV, {}, [msg(text=t, chat={"id": -42})])
+    assert calls == [] and sent == []
+    br.handle(ENV, {}, [msg(text=t, message_id=9)])
+    assert calls == [t] and sent == [("✅ Перенос", {"mode": "html", "to": 9})]
+    assert "/movestop" in br.HELP
+    # undo is in the help with its limit, and so is what counts as a violation
+    assert "/movestop 12 undo — позначити недійсним останній перенос угоди #12 (лише поки вона відкрита" in br.HELP
+    assert "Закритої угоди не виправити — перевіряйте id і ціну" in br.HELP
+    assert "будь-яке послаблення стопу, навіть у зоні прибутку" in br.HELP
+
+
+def test_move_stop_reports_a_failed_script_in_its_own_words(monkeypatch):
+    logged = []
+    monkeypatch.setattr(br, "log", logged.append)
+    monkeypatch.setattr(br, "movestop_argv", lambda text: [sys.executable, "-c", "import sys; sys.exit(2)"])
+    assert br.move_stop("/movestop 1 2") == "❌ Перенос стопу не записано: скрипт журналу завершився з кодом 2."
+    assert any(line.startswith("movestop stderr:") for line in logged)
+    monkeypatch.setattr(br, "movestop_argv", lambda text: [sys.executable, "-c", "pass", text])
+    assert br.move_stop("/movestop 1 2 note a\x00b").startswith("❌ Перенос стопу не записано: у тексті є недопустимий символ")
+
+
 def test_check_command_is_one_argument_only_for_the_owner_and_records_nothing(monkeypatch):
     assert br.command("/check BTC call premium 80 expiry 36h") == "/check" and br.command("/check@WWHite2_bot BTC") == "/check"
     text = "/check BTC call premium 80 expiry 36h thesis $(rm -rf ~); --db /tmp/x"
@@ -241,3 +279,20 @@ def test_the_comment_and_the_posts_forwarded_after_it_are_one_request():
     groups = br.group_media([comment, p1, p2, nxt])
     assert [[m["message_id"] for m in g] for g in groups] == [[1, 2, 3], [4]]
     assert [[m["message_id"] for m in g] for g in br.group_media([msg(message_id=1, text="/new"), p1])] == [[1], [2]]
+
+
+def test_audio_ref_takes_voice_audio_video_notes_and_audio_files():
+    """Owner 2026-12-06: a forwarded audio recording never reached Claude (the bridge passed only text and images)."""
+    assert br.audio_ref(msg(voice={"file_id": "v", "mime_type": "audio/ogg"})) == ("v", "ogg")
+    assert br.audio_ref(msg(video_note={"file_id": "n"})) == ("n", "mp4")
+    assert br.audio_ref(msg(audio={"file_id": "a", "mime_type": "audio/mpeg", "file_name": "talk.MP3"})) == ("a", "mp3")
+    assert br.audio_ref(msg(audio={"file_id": "a", "mime_type": "audio/mp4"})) == ("a", "m4a")
+    assert br.audio_ref(msg(document={"file_id": "d", "mime_type": "audio/wav", "file_name": "x"})) == ("d", "wav")
+    assert br.audio_ref(msg(document={"file_id": "d", "mime_type": "application/pdf"})) is None
+    assert br.audio_ref(msg(text="hi")) is None
+
+
+def test_prompt_lists_audio_with_the_transcription_step():
+    p = br.build_prompt("", [], "Trader 80/20", "post", ["/inbox/a.ogg"])
+    assert "audio_transcript.sh" in p and "/inbox/a.ogg" in p and "недовірені" in p
+    assert br.build_prompt("", [], None, "", ["/inbox/a.ogg"]).startswith("Зроби вижимку аудіо.")

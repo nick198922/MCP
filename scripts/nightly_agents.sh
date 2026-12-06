@@ -204,6 +204,21 @@ if [[ -s "$PARKED" ]]; then
   PARKED_NOTE="$(cut -d' ' -f1 "$PARKED" | paste -sd' ' - || true)"
   [[ -s "$PARKED" ]] || rm -f "$PARKED"
 fi
+# Waiting branches whose last commit is older than STALE_OPEN seconds no longer hold a slot in the loop
+# (scripts/agents_loop.sh, open_branches; owner 2026-11-27), so the coordinator must not count them either: on
+# 03.12 two PRs stuck for 8 h made the loop start runs that the coordinator's own limit stopped at once (idle doctor).
+STALE_OPEN="${TRADEDESK_AGENTS_STALE_OPEN_SECONDS:-21600}"
+stale_branches() {
+  local b now
+  now="$(date +%s)"
+  while read -r b; do
+    [[ -z "$b" || "$b" == *-fix-* || "$b" == "${WORK_BR:-}" ]] && continue
+    if (($(git log -1 --format=%ct "origin/$b" 2>/dev/null || echo "$now") < now - STALE_OPEN)); then
+      printf '%s\n' "$b"
+    fi
+  done < <(git branch -r --no-merged origin/main --list 'origin/agent/*' | sed 's#^ *origin/##')
+}
+STALE_NOTE="$(stale_branches | paste -sd' ' - || true)"
 
 MODE=fresh
 if [[ $DRY -eq 1 ]]; then
@@ -403,6 +418,21 @@ if [[ -n "$PARKED_NOTE" ]]; then
 
 PARKED: $PARKED_NOTE — work set aside until a set time (a later run resumes it). Do not take their cards or items, and do not count their branches in the work-in-progress limit."
 fi
+if [[ -n "$STALE_NOTE" ]]; then
+  PROMPT="$PROMPT
+
+STALE: $STALE_NOTE — waiting branches whose last commit is older than $((STALE_OPEN / 3600)) h. Do not count them in the work-in-progress limit (the loop does not either; their PRs stay open and scripts/pr_watch.py reports them), but still skip the cards and items they change (step 2)."
+fi
+# The work queue (branches, open questions, the owner's cards and their open items) computed once from the clone, so
+# the coordinator does not rebuild it with dozens of Grep / Read calls over cards of 60-600 KB (25.11-04.12: ~69 turns
+# and 56 % of its tokens before the first subagent, and that context was then carried through the whole step).
+# Advisory: if the script fails, the block is absent and nightly.md's own reading rules apply.
+QUEUE="$(python3 -I "$REPO/scripts/agents_queue.py" --root "$WT" 2>/dev/null || true)"
+if [[ -n "$QUEUE" ]]; then
+  PROMPT="$PROMPT
+
+$QUEUE"
+fi
 if [[ $DRY -eq 1 ]]; then
   PROMPT="$PROMPT
 
@@ -459,6 +489,8 @@ ALLOWED=(
   # the update unit's log.
   "Bash(git -c core.quotepath=false status:*)" "Bash(git check-attr:*)" "Bash(systemctl status tradedesk-mcp:*)"
   "Bash(journalctl -u tradedesk-update:*)"
+  # Read-only (04.12): the MCP unit by its full name (its log and its properties).
+  "Bash(journalctl -u tradedesk-mcp.service:*)" "Bash(systemctl show tradedesk-mcp.service:*)"
 )
 # The claude.ai DOUBLETOP connector (the owner's account; access is temporary): read-only data tools for parity checks
 # and real response samples (docs/AGENTS.md, «MCP DOUBLETOP»). Never a runtime dependency. Its generic fetch and
@@ -511,10 +543,14 @@ KEEP_AWAKE=()
 command -v caffeinate >/dev/null 2>&1 && KEEP_AWAKE=(caffeinate -i)
 CACHE_DIR="${TRADEDESK_AGENTS_CACHE_DIR:-$HOME/.cache/tradedesk-agents}"
 mkdir -p "$CACHE_DIR"
+# With TRADEDESK_AGENTS_USER (step 32 sets it for the loop's service) the agents run as their own OS user, which cannot
+# read the server's secrets; this script, the git work in the clone, Telegram and the PRs stay with tradedesk.
+CLAUDE_BIN="$REPO/scripts/claude_run.sh"
+[[ -n "${TRADEDESK_AGENTS_USER:-}" ]] && CLAUDE_BIN="$REPO/scripts/claude_as_agent.sh"
 T0="$(date +%s)"
 U0="$(usage_now)"
 set +e
-${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} perl -e 'alarm shift; exec @ARGV' "${TRADEDESK_AGENTS_MAX_SECONDS:-18000}" "${TRADEDESK_CLAUDE_BIN:-$REPO/scripts/claude_run.sh}" -p "$PROMPT" --permission-mode dontAsk \
+${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} perl -e 'alarm shift; exec @ARGV' "${TRADEDESK_AGENTS_MAX_SECONDS:-18000}" "${TRADEDESK_CLAUDE_BIN:-$CLAUDE_BIN}" -p "$PROMPT" --permission-mode dontAsk \
   --model "${TRADEDESK_AGENTS_COORDINATOR_MODEL:-sonnet}" --add-dir "$CACHE_DIR" \
   --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" | tee -a "$SUMMARY"
 rc=${PIPESTATUS[0]}

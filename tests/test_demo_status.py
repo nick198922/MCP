@@ -35,6 +35,8 @@ def _row(lid: str, setup: str, status: str, opened: int | None, **kw) -> dict:
         "link_id": lid, "venue": "bybit-demo", "symbol": f"{lid.upper()}/USDT:USDT", "side": "long", "setup": setup,
         "timeframe": "4h", "signal_ts": (opened or V9) - 8 * H, "entry": 1.0, "stop": 0.9, "target": 1.2, "qty": 100.0,
         "leverage": 5, "risk_usd": 100.0, "comment": "c", "status": status, "opened_ts": opened, "fill": 1.0 if opened else None,
+        # an open trade has its resting target limit, as every live one had on 05.12 (item 569)
+        "tp_link": f"tp-{lid}" if status == "open" else None,
     }  # fmt: skip
     return base | kw
 
@@ -111,6 +113,9 @@ async def test_demo_status_matches_the_checkpoint_report_on_the_same_db(tmp_path
         if spec.fill_share is not None:
             fill = want[f"demo:{spec.setup}:fill"]
             assert (s["fill"]["n"], s["fill"]["verdict"], s["fill"]["passport"]) == (fill["n"], fill["verdict"], spec.fill_share)
+            # item 543: the compact answer keeps the fill notes too (an n of 0 explained by placements still resting)
+            compact = next(x for x in default["data"]["setups"] if x["setup"] == spec.setup)
+            assert compact["fill"]["notes"] == s["fill"]["notes"] == fill["notes"]
         else:
             assert "fill" not in s
     assert full["data"]["notes"] == default["data"]["notes"] == rep["notes"]
@@ -123,6 +128,22 @@ async def test_demo_status_matches_the_checkpoint_report_on_the_same_db(tmp_path
     s3 = got["S3"]
     assert (s3["n"], s3["verdict"], s3["mean_r"]) == (31, cp.OK, -0.05)
     assert s3["band"] == {"n_ref": 30, "decision": [-0.719, 0.652], "iid": [-0.473, 0.361], "rolling": [-0.719, 0.652]}
+
+
+async def test_demo_status_compact_fill_explains_an_empty_n(tmp_path):
+    """Item 543: S17 rests 90 days, so its closed trades are not in `fill.n` yet; the compact answer says so."""
+    db = str(tmp_path / "demo.sqlite")
+    rest = cp._ms(2027, 1, 29)
+    rows = [_row("s17c", "S17", "closed", V9, timeframe="1d", version="v10", closed_ts=V9 + H, r_multiple=0.3, rest_until=rest)]
+    rows.append(_row("s17p", "S17", "pending", None, timeframe="1d", version="v10", rest_until=rest + 86_400_000))
+    await seed(db, rows)
+    (env,) = await demo_envs(db, {})
+    fill = next(s for s in env["data"]["setups"] if s["setup"] == "S17")["fill"]
+    assert (fill["n"], fill["verdict"]) == (0, cp.EARLY)
+    assert fill["notes"] == [
+        "рано: 0 з 30 розміщень, чий строк минув",
+        "розміщень, чий строк ще не минув (у частці поки не враховані): 2, з них уже заповнені 1; найближчий строк минає 2027-01-29 UTC",
+    ]
 
 
 async def test_demo_status_open_positions_compact_and_full(tmp_path):
@@ -139,11 +160,41 @@ async def test_demo_status_open_positions_compact_and_full(tmp_path):
     assert not any("compact answer" in w for w in full["warnings"])
     be = next(x for x in f["open"] if x["link_id"] == "o0")
     assert (be["stop"], be["initial_stop"], be["break_even_at"]) == (1.001, 0.9, "2026-10-31T12:00+00:00")
+    assert be["stop_at_breakeven"] is True and not any("stop_at_breakeven" in x for x in f["open"] if x["link_id"] != "o0")
     # closed trades only with include_details: newest closes first
     assert "closed_recent" not in d and len(f["closed_recent"]) == 35
     assert f["closed_recent"][0]["link_id"] == "s12-2" and f["closed_recent"][0]["r_multiple"] == 0.4
     assert all("notes" not in s for s in d["setups"]) and all("notes" in s for s in f["setups"])
     assert any("NOT evidence of an edge" in w for w in default["warnings"])
+
+
+async def test_demo_status_flags_a_stop_moved_to_breakeven(tmp_path):
+    # item 536: live 04.12 the compact answer showed S38 M short fill 0.6666 with stop 0.6658 (below the fill) and nothing
+    # saying the stop had been moved; the flag says so, the key stays out of items whose stop was not moved
+    db = str(tmp_path / "demo.sqlite")
+    moved = _row("m", "S38", "open", V9 + H, version="v5", side="short", fill=0.6666, entry=0.6666, stop=0.68, target=0.64, be_ts=V9 + 2 * H, be_stop=0.6658)  # fmt: skip
+    kept = _row("k", "S38", "open", V9, version="v5", side="short", fill=0.6666, entry=0.6666, stop=0.68, target=0.64)
+    await seed(db, rows=[moved, kept])
+    default, full = await demo_envs(db, {}, {"include_details": True})
+    for env in (default, full):
+        m, k = env["data"]["open"]  # newest fill first
+        assert m["symbol"] == "M/USDT:USDT" and k["symbol"] == "K/USDT:USDT"
+        assert (m["stop"], m["stop_at_breakeven"], m["risk_usd"]) == (0.6658, True, 100.0)  # risk_usd stays the entry risk
+        assert k["stop"] == 0.68 and "stop_at_breakeven" not in k
+    m = full["data"]["open"][0]
+    assert (m["initial_stop"], m["break_even_at"]) == (0.68, "2026-10-31T12:00+00:00")
+
+
+async def test_demo_status_description_explains_the_breakeven_stop(tmp_path):
+    rt = demo_rt(str(tmp_path / "demo.sqlite"))
+    try:
+        srv, _ = build_server(rt)
+        desc = " ".join(next(t.description or "" for t in await srv.list_tools() if t.name == "demo_status").split())
+    finally:
+        await rt.aclose()
+    assert "`stop_at_breakeven: true` (the key is absent otherwise)" in desc
+    assert "below a short's" in desc and "the trade can still lose" in desc
+    assert "`risk_usd` is the risk at entry" in desc and "not the current risk" in desc
 
 
 async def test_demo_status_empty_store_answers_early_everywhere(tmp_path):
@@ -254,8 +305,53 @@ async def test_demo_status_compact_cut_keeps_the_whole_funding_explanation(tmp_p
     assert whole.endswith(cp.PNL_MISMATCH_TAIL) and cut.endswith(" …" + cp.PNL_MISMATCH_TAIL)
     assert len(cut) <= demo_status_tool.NOTE_CHARS and len(cp.PNL_MISMATCH_TAIL) <= demo_status_tool.NOTE_CHARS // 3
     assert cp.PNL_MISMATCH_TAIL.count("; ") == 1 and cp.PNL_MISMATCH_TAIL.startswith("; ")  # the cut splits on the last '; '
-    assert "8 угод, закритих до 27.11 22:40 UTC" in cut and "Пізніші не доведені: scripts/verify_demo_pnl_mismatch.py" in cut
+    assert "11 угод, закритих до 03.12 06:11 UTC" in cut and "Пізніші не доведені: scripts/verify_demo_pnl_mismatch.py" in cut
     assert "часткове закриття" not in whole
+    assert any("1 long note(s) cut" in w for w in default["warnings"])
+
+
+async def test_demo_status_names_open_trades_without_a_target_and_aged_unknown_entries(tmp_path):
+    # item 569 (review 2026-12-05-demo-trader-states, findings 3 and 4): the two states the trader does not repair are
+    # named in `notes`, the same text as the report's; fresh rows and rows with a target or a time exit are not
+    db = str(tmp_path / "demo.sqlite")
+    rows = demo_rows() + [
+        _row("notp", "S38", "open", NOW - 3 * H, version="v5", tp_link=None),
+        _row("blank", "S14", "open", NOW - 2 * H, version="v3", tp_link=""),
+        _row("fresh", "S38", "open", NOW - 5 * 60_000, version="v5", tp_link=None),  # target placement still under way
+        _row("timex", "S38", "open", NOW - 9 * 24 * H, version="v5", tp_link=None, exit_ts=NOW - H),
+        _row("unk", "S12", "unknown", NOW - 45 * 60_000, version="v9"),
+        _row("unk2", "S12", "unknown", NOW - 9 * 60_000, version="v9"),
+    ]
+    await seed(db, rows)
+    default, full = await demo_envs(db, {}, {"include_details": True})
+    assert default["ok"] and full["ok"]
+    con = script.connect_ro(db)
+    rep = script.build_report({"demo_trades": script.load_demo(con)}, NOW)
+    con.close()
+    assert default["data"]["notes"] == full["data"]["notes"] == rep["notes"]
+    (no_tp,) = [n for n in rep["notes"] if n.startswith("демо-угоди open без ордера цілі")]
+    assert ": 2 — S38 NOTP/USDT:USDT 3 год, S14 BLANK/USDT:USDT 2 год;" in no_tp and no_tp.endswith(cp.NO_TARGET_TAIL)
+    (unk,) = [n for n in rep["notes"] if n.startswith("демо-угоди unknown")]
+    # the link id is printed: nothing else in demo_status shows it for an unknown row
+    assert ": 1 — S12 UNK/USDT:USDT 45 хв (unk);" in unk and unk.endswith(cp.UNKNOWN_TAIL)
+    rt = demo_rt(db)
+    try:
+        srv, _ = build_server(rt)
+        desc = " ".join(next(t.description or "" for t in await srv.list_tools() if t.name == "demo_status").split())
+    finally:
+        await rt.aclose()
+    assert "open trades with no target order in the journal" in desc and "'unknown' entries" in desc
+    assert "each with its link id" in desc and "check the trader log" in desc
+
+
+async def test_demo_status_cuts_a_long_no_target_note_and_keeps_its_tail(tmp_path):
+    db = str(tmp_path / "demo.sqlite")
+    rows = [_row(f"no-target-long-symbol-{i:02d}", "S38", "open", NOW - (i + 1) * H, version="v5", tp_link=None) for i in range(30)]
+    await seed(db, rows)
+    default, full = await demo_envs(db, {}, {"include_details": True})
+    (whole,) = [n for n in full["data"]["notes"] if n.startswith("демо-угоди open без ордера цілі")]
+    (cut,) = [n for n in default["data"]["notes"] if n.startswith("демо-угоди open без ордера цілі")]
+    assert len(whole) > demo_status_tool.NOTE_CHARS >= len(cut) and cut.endswith(" …" + cp.NO_TARGET_TAIL)
     assert any("1 long note(s) cut" in w for w in default["warnings"])
 
 
@@ -271,3 +367,21 @@ async def test_demo_status_skips_a_corrupt_row_with_a_warning(tmp_path):
     s3 = next(s for s in env["data"]["setups"] if s["setup"] == "S3")
     assert s3["n"] == 30  # the corrupt row is left out, the rest answers
     assert any("1 stored demo_trade rows skipped" in w for w in env["warnings"])
+
+
+async def test_demo_status_description_names_the_s28_signal_from_filter(tmp_path):
+    """Review C of item 507, remark 2: the compact answer has no S28 name or notes, so the description must say that
+    S28's n, mean_r and fill count only signals from 10.11 (score >= 1); the date and threshold are the code's."""
+    rt = demo_rt(str(tmp_path / "demo.sqlite"))
+    try:
+        srv, _ = build_server(rt)
+        desc = next(t.description or "" for t in await srv.list_tools() if t.name == "demo_status")
+    finally:
+        await rt.aclose()
+    since = datetime.fromtimestamp(cp.S28_SCORE1_MS / 1000, UTC).strftime("%Y-%m-%d %H:%M UTC")
+    assert since == "2026-11-10 00:00 UTC"
+    assert (
+        f"S28 counts only trades whose signal bar is from {since} (the score >= 1 selection, with its own band and "
+        f"first-30 drop threshold {cp.S28_FLOOR_30:.3f}R) in `n`, `mean_r` and `fill`; earlier (score >= 2) trades and "
+        "ones without a signal time are left out and named in its notes (include_details=true)."
+    ) in " ".join(desc.split())

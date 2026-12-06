@@ -2,6 +2,7 @@
 Description=tradedesk: weekly Bybit risk-limit ladder snapshot for the paper carry criteria (scripts/paper_ladder_snapshot.py)
 # Public endpoint, no keys, no orders. Writes /var/lib/tradedesk-mcp/ladder/<UTC date>-bybit.json (outside git; the
 # script creates the directory); scripts/checkpoint_report.py reads it next to docs/paper/ladder/ (item 366).
+OnFailure=tradedesk-failed@%n.service
 
 [Service]
 Type=oneshot

@@ -67,9 +67,16 @@ def _bind_warnings(caplog):
 def test_main_on_loopback_host_does_not_warn_about_binding(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="tradedesk")
     fake, calls = _run_main(monkeypatch, "127.0.0.1")
-    assert calls == [{"host": "127.0.0.1", "port": 8765, "log_level": "info"}]
+    # timeout_graceful_shutdown: the collector's shutdown writes run before systemd's SIGKILL (item 534)
+    assert calls == [{"host": "127.0.0.1", "port": 8765, "log_level": "info", "timeout_graceful_shutdown": srv.GRACEFUL_SHUTDOWN_SECONDS}]
     assert fake.app_host == "127.0.0.1"
     assert _bind_warnings(caplog) == []
+
+
+def test_main_json_logs_keeps_the_graceful_timeout(monkeypatch):
+    monkeypatch.setattr(srv, "json_logs", lambda: True)
+    _, (kw,) = _run_main(monkeypatch, "127.0.0.1")
+    assert kw["log_config"] is None and kw["timeout_graceful_shutdown"] == srv.GRACEFUL_SHUTDOWN_SECONDS
 
 
 @pytest.mark.parametrize("tokens, auth", [("", "DISABLED"), ("t-not-a-secret", "enabled")])

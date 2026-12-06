@@ -1480,9 +1480,9 @@ def test_journal_review_many_rows_is_fast_and_counts_every_week():
     weeks = db.jr_weeks(real)
     n_big = sum(1 for w in weeks if not w["small_sample"])
     assert len(weeks) > db.JR_WEEKS and 0 < n_big < len(weeks) and sum(w["closed_trades"] for w in weeks) == 5003
-    t = time.perf_counter()
+    t = time.process_time()  # CPU time: wall time went over 1 s (0.2 s alone) when xdist loaded every core
     block = db.block_journal_review(rows, float(T0 + 820 * 86400))
-    assert time.perf_counter() - t < 1.0
+    assert time.process_time() - t < 1.0
     assert f"Тижнів із 30 і більше угодами: {n_big} з {len(weeks)}" in block  # the big weeks are past the 12 shown
     assert f"Показано {db.JR_WEEKS} останніх тижнів з {len(weeks)}." in block and "з 5003 закритих" in block
     assert block.count("<tr>") == db.JR_WEEKS + 1
@@ -3788,6 +3788,29 @@ def test_rules_copies_match_the_analytics_reference():
     for th in ("імпорт з Bybit: теза не записана", "CPI: up", "", None, 5):
         for tags in (["bybit", "import", "option"], ["option"], []):
             assert db.rules_owner_thesis(th, tags) == rc.owner_thesis(th, tags), (th, tags)
+    for side in ("long", "short", None, "buy"):  # rule 7, one recorded stop move, and a trade's moves
+        for old in (None, 0.0, 95.0, 100.0, float("nan"), True):
+            for new in (None, 90.0, 100.0, 105.0):
+                assert db.rules_stop_move_status(side, old, new) == rc.stop_move_status(side, old, new), (side, old, new)
+        for ms in (
+            None,
+            [],
+            "[]",
+            [{"old_stop": 100.0, "new_stop": 90.0}],
+            [{"old_stop": None, "new_stop": 90.0}, 5],
+            [{"old_stop": 100.0, "new_stop": 95.0}, {"old_stop": 95.0, "new_stop": 90.0}],  # the first from the journal's stop
+        ):
+            for entry in (None, 0.0, 95.0, 100.0, 105.0, float("nan")):  # the journal stop 100 on either side of the entry
+                for opt in (False, True):
+                    assert db.rules_stop_moves_status(side, ms, entry, opt) == rc.stop_moves_status(side, ms, entry=entry, option=opt), (
+                        side,
+                        ms,
+                        entry,
+                        opt,
+                    )
+                if isinstance(ms, list) and side in ("long", "short"):
+                    ds = [m for m in ms if isinstance(m, dict)]
+                    assert db.rules_stop_move_statuses(side, ds, entry) == rc.stop_move_statuses(side, ds, entry), (side, ms, entry)
     import test_rules_check as trc
 
     rows = _rules_rows()
@@ -3818,6 +3841,10 @@ def test_rules_copies_match_the_analytics_reference():
             trc._alt_notional_lower_rows(),
             trc._alt_notional_bound_rows(),
             trc._alt_notional_rows() + [{**r, "id": 600 + r["id"]} for r in trc._alt_notional_lower_rows()],
+            trc._averaging_rows(),  # rules 6 and 7, apart from RULES
+            rows + [{**r, "id": 700 + r["id"], "thesis": "funding skew" if r["id"] % 2 else None} for r in trc._averaging_rows()],
+            trc._stop_move_rows(),  # rule 7's stop half (moves recorded by /movestop)
+            rows + [{**r, "id": 800 + r["id"]} for r in trc._stop_move_rows()],
         ):
             _same(db.rules_trade_checks(rs, now, dep), rc.trade_checks(rs, now_ts=now, deposit_usd=dep))
             _same(db.rules_weekly(rs, now, dep), rc.weekly_violations(rs, now_ts=now, deposit_usd=dep))
@@ -4133,6 +4160,122 @@ def test_journal_tab_shows_weekly_rule_violations(tmp_path):
     assert "Таблиці journal у базі ще немає: перевіряти нема що." in db.render_journal(*db.load_journal(bare), now)
 
 
+def test_journal_weekly_block_shows_rule_7_stop_moves_and_the_loader_attaches_them(tmp_path):
+    import test_rules_check as trc
+
+    rows = trc._stop_move_rows()
+    now = trc.D + 20 * H
+    block = db.block_rules_week(rows, now)
+    row = _between(block, "2025-W41", "</tr>")
+    # SOL 31 (long, 170 -> 160) and ETH 33 (long, 3900 -> 3850) moved away, SOL 32 (short) tightened: 3 judged
+    assert "<span class='bad'>стоп відсунуто 2 з 3</span> <span class='mut'>· P&amp;L −$40</span>" in row
+    # SOL 35 (no stop before its move) and SOL 37 (a journal stop above the entry of a long) are unknown, as is BTC 34
+    assert (
+        "Правило 7, стоп не відсувати — відсунули в 2 з 3 угод із записаним /movestop, невідомо (без записаних переносів "
+        "або не оцінити) 3." in block
+    )
+    assert "«Стоп не відсувати» — лише за переносами, які власник записав командою /movestop" in block
+    assert "будь-яке послаблення, навіть стопу, що вже в зоні прибутку" in block
+    assert "перший перенос, коли стоп у журналі не на збитковому боці від входу" in block
+    assert "Переноси, скасовані /movestop ID undo, не враховано." in block
+    assert (
+        "«Стоп відсунуто» — лише за переносами, записаними /movestop (будь-яке послаблення, навіть стопу в плюсі)"
+        in (db.HELP["rules_week"][2])
+    )
+    # without any recorded move the cell shows nothing for the stop half; «unknown» is never «виконано»
+    plain = [{k: v for k, v in r.items() if k != "stop_moves"} for r in rows]
+    assert "стоп відсунуто" not in _between(db.block_rules_week(plain, now), "2025-W41", "</tr>")
+    # the loader reads table journal_stop_moves (schema v47) read-only and attaches the moves to their rows in
+    # recording order (id, not ts: the clock stepped back before the second one), voided moves left out
+    p = _journal_db(tmp_path / "m.sqlite", [_jrow(0, "SOLUSDT", "long", '["telegram"]', "open", None, None)], None)
+    con = sqlite3.connect(p)
+    con.executemany(
+        "INSERT INTO journal_stop_moves (journal_id, ts, old_stop, new_stop, void) VALUES (?, ?, ?, ?, ?)",
+        [(1, 200, 170.0, 165.0, 0), (1, 100, 165.0, 1600.0, 1), (1, 150, 165.0, 160.0, 0), (2, 100, 1.0, 2.0, 0)],
+    )
+    con.commit()
+    con.close()
+    before = p.read_bytes()
+    got, err = db.load_journal(p)
+    assert err is None and p.read_bytes() == before
+    (j,) = got["journal"]
+    assert j["stop_moves"] == [{"ts": 200, "old_stop": 170.0, "new_stop": 165.0}, {"ts": 150, "old_stop": 165.0, "new_stop": 160.0}]
+    # a store before v47 (no such table) reads as before: no key, so the stop half is unknown
+    old = _journal_db(tmp_path / "o.sqlite", [_jrow(0, "SOLUSDT", "long", '["telegram"]', "open", None, None)], None, range(47))
+    assert "stop_moves" not in db.load_journal(old)[0]["journal"][0]
+
+
+def test_journal_weekly_block_shows_rules_6_and_7_apart():
+    import test_rules_check as trc
+
+    pepe = {**trc._t(20, "PEPE", "long", trc.D + 4 * H, trc.D + 5 * H, 3.0, trc.TG), "thesis": "листинг на Upbit"}
+    rows = trc._averaging_rows() + [pepe]
+    now = trc.D + 20 * H
+    block = db.block_rules_week(rows, now)
+    for head in db.RULES_WEEK_EXTRA_HEAD:
+        assert f"<th>{head}</th>" in block
+    (w,) = db.rules_weekly(rows, now)
+    row = _between(block, "2025-W41", "</tr>")
+    # rule 6: alt longs SOL 1-4, DOGE 7-8, XRP 9-11 and PEPE; only PEPE has a thesis; DOGE 7 and XRP 9 are imports
+    assert "<td class='num'>9 з 10<br><span class='mut'>з них імпорт 2</span></td>" in row
+    # rule 7: SOL 2 and AVAX 6 averaged (−$20, −$3), SOL 3 added above the open entries; 7 unknown
+    # the P&L is the add-on rows' only; the journal ids of the rows averaged into are shown in opening order (AVAX 6
+    # into 5 at 01:00, SOL 2 into 1 at 02:00)
+    assert (
+        "<span class='bad'>2 з 3</span> <span class='mut'>· невідомо 7</span><br><span class='mut'>P&amp;L доливок −$23</span>"
+        "<br><span class='mut'>#6 у #5; #2 у #1</span>"
+    ) in row
+    # «Порушили» keeps its meaning: neither averaging trade broke one of rules 1-5, 8
+    assert f"<td class='num'>{w['n_violating']}</td>" in row or f"<td class='num'>{w['n_violating']}<br>" in row
+    assert "Окремо (не в «Порушили»): правило 7, усереднення — порушили 2 з 3 перевірених, невідомо 7; правило 6 — " in block
+    assert "лонгів в альтах без записаної тези 9 з 10 (попередження, не порушення)." in block
+    assert "6 і 7 — окремими колонками" in block and "Доливки всередині однієї імпортованої угоди не видно" in block
+    # what rules 6 and 7 rest on (review 05.12, remarks 1-3), in the note and in the help
+    for text in (
+        "опціони й символи HIP-3 не враховано, тож число не повне",
+        "Відкритою вважається угода, не закрита в журналі (/close)",
+        "дає хибне «порушено», тож у клітинці видно id рядків журналу",
+        "«P&amp;L доливок» — закритий P&amp;L лише рядків-доливок, а не позиції, в яку доливали.",
+    ):
+        assert text in block, text
+    help7 = db.HELP["rules_week"][2]
+    assert "опціони й HIP-3 не враховано" in help7 and "Відкрита для правила 7 — не закрита в журналі (/close)" in help7
+    assert "«P&L доливок» — P&L лише рядків-доливок" in help7
+    # a late /close does not clear a past «порушено» (review 05.12 of item 566, remark 1): the note and the help say so
+    # and name the only way to set the real close time; neither suggests that closing the row fixes the past
+    for text in (block, help7):
+        assert "Пізнє /close" in text and "минулих «порушено» не знімає" in text, text
+        assert "часом закриття стає мить команди" in text
+        assert "journal_close з closed_ts, поки рядок ще відкритий" in text
+        assert "/cancel" not in text
+    assert "лише перші 5 пар тижня і до 3 рядків у парі, решта — «ще N» і «+N»" in block and "(до 5 пар)" in help7
+    # a /trade row left open in the journal (the position long closed on the venue): a later cheaper add-on is
+    # «порушено», and the cell names both journal rows
+    stale = [
+        trc._t(41, "SOLUSDT", "long", trc.D - 30 * 86400, None, None, trc.TG, entry=200.0, status="open"),
+        trc._t(42, "SOL", "long", trc.D, trc.D + H, -4.0, trc.TG, entry=150.0),
+    ]
+    assert "P&amp;L доливок −$4</span><br><span class='mut'>#42 у #41</span>" in _between(
+        db.block_rules_week(stale, now), "2025-W41", "</tr>"
+    )
+    # closing the forgotten row late (as /close does: closed_ts = the command's time, after the add-on) keeps it
+    late = [{**stale[0], "status": "closed", "closed_ts": int(trc.D + 10 * 86400), "exit": 160.0, "pnl": -40.0}, stale[1]]
+    assert "P&amp;L доливок −$4</span><br><span class='mut'>#42 у #41</span>" in _between(
+        db.block_rules_week(late, now + 10 * 86400), "2025-W41", "</tr>"
+    )
+    odd = db.block_rules_week([{**stale[0], "id": "<b>41"}, stale[1]], now)  # ids are journal integers; escaped anyway
+    assert "#42 у #&lt;b&gt;41" in odd and "<b>41" not in odd
+    many = [trc._t(50, "SOL", "long", trc.D - H, None, None, trc.TG, entry=200.0, status="open")] + [
+        trc._t(50 + i, "SOL", "long", trc.D + i * H, None, None, trc.TG, entry=200.0 - i, status="open") for i in range(1, 8)
+    ]
+    cell = _between(db.block_rules_week(many, now), "2025-W41", "</tr>")
+    assert "#51 у #50; #52 у #50, #51;" in cell and "; ще 2</span>" in cell and "#56 у" not in cell
+    # within a pair at most 3 rows, oldest first (the forgotten one stays visible), the rest as «+N»
+    assert "#53 у #50, #51, #52; #54 у #50, #51, #52 +1; #55 у #50, #51, #52 +2; ще 2</span>" in cell
+    quiet = db.block_rules_week([trc._t(1, "BTCUSDT", "short", trc.D, trc.D + H, 1.0, trc.TG, entry=90000.0)], now)
+    assert "<td class='num'><span class='mut'>—</span></td><td class='num'><span class='mut'>—</span></td>" in quiet
+
+
 def test_journal_tile_share_of_trades_by_the_rules(tmp_path):
     import test_rules_check as trc
 
@@ -4202,6 +4345,133 @@ def test_access_by_key_link_then_cookie(tmp_path):
     assert db.access("127.0.0.1", proxied, "k=", None) == "deny"  # no key file: proxied requests never pass
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1:8090", "127.0.0.1", "localhost:8090", "LocalHost", "[::1]:8090", "[::1]"])
+def test_access_loopback_host_allowed(host):
+    # standing improvements, item 575: the SSH tunnel and local scripts name the loopback in Host
+    assert db.access("127.0.0.1", [("Host", host)], "", None) == "ok"
+    assert db.access("::1", [("Host", f" {host} ")], "", None) == "ok"
+
+
+def test_access_loopback_without_host_passes():
+    assert db.access("127.0.0.1", [], "", None) == "ok"  # HTTP/1.0 local scripts send no Host
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "evil.example:8090",
+        "evil.example",
+        "127.0.0.1.evil.example",
+        "localhost.evil.example:8090",
+        "evil@127.0.0.1:8090",
+        "127.0.0.1:80x",
+        "::1",  # unbracketed IPv6 is not a valid Host
+        "[::1]evil",
+        "",
+    ],
+)
+def test_access_loopback_foreign_host_denied(tmp_path, host):
+    # DNS rebinding: a foreign name resolved to 127.0.0.1 is no longer trusted as loopback
+    key = db.dashboard_key(tmp_path / "d.env", create=True)
+    assert db.access("127.0.0.1", [("Host", host)], "", key) == "deny"
+    assert db.access("127.0.0.1", [("Host", host)], "", None) == "deny"
+    # the key path is unchanged: the right cookie (or the link) still admits it
+    assert db.access("127.0.0.1", [("Host", host), ("Cookie", f"td_key={key}")], "", key) == "ok"
+    assert db.access("127.0.0.1", [("Host", host)], f"k={key}", key) == "set"
+
+
+def test_access_every_host_header_must_be_loopback():
+    assert db.access("127.0.0.1", [("Host", "127.0.0.1:8090"), ("Host", "evil.example")], "", None) == "deny"
+
+
+def test_handler_get_foreign_host_denied():
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), db._Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        conn.request("GET", "/status.json", headers={"Host": "evil.example:8090"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _post_refresh(monkeypatch, headers: dict[str, str]) -> tuple[int, str, list]:
+    """POST /journal/refresh to a real _Handler on loopback; returns (status, content type, refresh starts)."""
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    started: list = []
+    monkeypatch.setattr(db, "start_journal_refresh", lambda *a, **k: started.append(1) or "started")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), db._Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        conn.request("POST", "/journal/refresh", body=b"", headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status, resp.getheader("Content-Type") or "", started
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize(
+    "hdr",
+    [
+        {"Origin": "https://evil.example"},
+        {"Referer": "https://evil.example/page"},
+        {"Origin": "null", "Referer": "https://evil.example/"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Origin": "null", "Sec-Fetch-Site": "same-site"},
+    ],
+)
+def test_journal_refresh_post_rejects_cross_origin(monkeypatch, hdr):
+    # standing improvements, item 574: Origin/Referer of another host -> 403 JSON and no refresh starts
+    code, ctype, started = _post_refresh(monkeypatch, hdr)
+    assert (code, started) == (403, []) and ctype.startswith("application/json")
+
+
+def test_journal_refresh_post_same_origin_still_works(monkeypatch):
+    host = "127.0.0.1:8090"  # the SSH tunnel
+    for hdr in (
+        {},  # local scripts / curl over loopback send no Origin
+        {"Origin": f"http://{host}"},
+        {"Referer": f"http://{host}/journal"},
+        {"Origin": "null", "Sec-Fetch-Site": "same-origin"},  # our pages: Referrer-Policy no-referrer
+    ):
+        code, _, started = _post_refresh(monkeypatch, {"Host": host, **hdr})
+        assert (code, started) == (303, [1]), hdr
+
+
+def test_journal_refresh_post_foreign_host(monkeypatch):
+    # standing improvements, item 575: DNS rebinding over loopback -> 401, no refresh; the key cookie still works
+    code, _, started = _post_refresh(monkeypatch, {"Host": "evil.example:8090"})
+    assert (code, started) == (401, [])
+    monkeypatch.setattr(db._State, "key", "k" * 32)
+    code, _, started = _post_refresh(monkeypatch, {"Host": "evil.example:8090", "Cookie": f"td_key={'k' * 32}"})
+    assert (code, started) == (303, [1])
+
+
+def test_same_origin_behind_proxy():
+    proxied = [("Host", "127.0.0.1:8090"), ("X-Forwarded-Host", "tradedesk.x.ts.net")]
+    assert db.same_origin([*proxied, ("Origin", "https://tradedesk.x.ts.net")])
+    assert db.same_origin([("Host", "tradedesk.x.ts.net"), ("Origin", "https://TradeDesk.x.ts.net")])
+    assert not db.same_origin([*proxied, ("Origin", "https://evil.example")])
+    assert not db.same_origin([("Host", "127.0.0.1:8090"), ("Referer", "http://[::1")])  # unparsable -> reject
+    assert not db.same_origin([("Origin", "https://tradedesk.x.ts.net")])  # no Host to compare with
+
+
 def test_brand_adds_tab_icon_and_header_mark():
     page = "<!doctype html><html><head><meta charset='utf-8'></head><body><header><h1>Бриф</h1></header><header><h1>x</h1></header></body></html>"
     out = db.brand(page)
@@ -4220,3 +4490,27 @@ def test_icon_files_exist_for_public_routes():
     for name in db.ICONS.values():
         data = (db.BRAND / name).read_bytes()
         assert data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_loopback_pass_needs_the_same_os_user(tmp_path):
+    """Break-in test 06.12: the agents' OS user (tdagent) must not get the keyless loopback pass."""
+    key = "k" * 32
+    loop = [("Host", "127.0.0.1:8090")]
+    assert db.access("127.0.0.1", loop, "", key, same_user=False) == "deny"
+    assert db.access("127.0.0.1", loop, f"k={key}", key, same_user=False) == "set"  # the key still works
+    table = tmp_path / "tcp"
+    table.write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 0100007F:1F9A 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002        0 11 1\n"
+        "   1: 0100007F:1F9A 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1002        0 12 1\n"
+        "   2: 0100007F:D431 0100007F:1F9A 01 00000000:00000000 00:00000000 00000000  1003        0 13 1\n"
+    )
+    assert db.loopback_peer_uid(0xD431, 8090, (str(table),)) == 1003  # the client end, not the server's own socket
+    assert db.loopback_peer_uid(0xD432, 8090, (str(table),)) is None
+    assert db.loopback_peer_uid(0xD431, 8090, (str(tmp_path / "missing"),)) is None
+
+
+def test_handler_headers_hide_version_and_forbid_framing():
+    assert "Python" not in db._Handler.server_version + db._Handler.sys_version
+    src = Path(db.__file__).read_text(encoding="utf-8")
+    assert "frame-ancestors 'none'" in src and 'path.lstrip("/\\\\")' in src

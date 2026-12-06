@@ -11,7 +11,10 @@ the numbers are analytics.rules_check.weekly_violations with its default thresho
 the dashboard's «Порушення правил за тиждень» block mirrors with a tested stdlib copy, so the message and the panel
 agree. Rules 1, 2, 4, 5, 8 and the alt-notional half of 3 (not its liquidation half); the week is the ISO week (UTC) of the opening. As on the panel, a rule 4 flag judged on
 the close time (a row without an opening time) is approximate: shown apart and left out of the "violated" count and
-its P&L. Short: a title, up to five lines, one caveat sentence (at most 8 lines).
+its P&L. Rule 6 (alt longs without a recorded thesis: a warning) and rule 7's averaging half and its stop half (a
+stop moved away, from the moves recorded by /movestop in table journal_stop_moves; both only when proven) are added
+to a week's second line, apart from the "violated" count. Short: a title, up to five lines, one caveat
+sentence (at most 8 lines).
 
 A missing database, a store without the journal table, an empty journal or no real trades give a short explanation,
 never an error. Any text is HTML-escaped. The «Журнал» button is forecast_weekly_tg.journal_buttons (/journal under
@@ -43,6 +46,10 @@ from tradedesk.analytics import rules_check as rc  # noqa: E402
 CAVEAT = (
     "Не порада: звіт лише читає журнал і нічого не торгує; правила 1 і 5 потребують стопу (в імпорті з бірж його немає), "
     "з правила 3 перевірено лише номінал альтів (ліквідацію — ні), "
+    "з правила 7 — лише усереднення (відкрита — не закрита в журналі /close, тож забутий рядок дає хибне «порушено», "
+    "а пізнє /close минулих не знімає; "
+    "імпорт з бірж — «невідомо») і перенос стопу, записаний /movestop (будь-яке послаблення, навіть стопу в плюсі; "
+    "без запису — «невідомо»), правило 6 — лише попередження (опціони й HIP-3 не враховано), "
     "депозит — сьогоднішні $10 000 для всіх тижнів, повна таблиця — на панелі."
 )
 RULE_NAMES = dict(db.RULES_WEEK_HEAD)  # {1: "1 · ризик ≤ 1 %", ...}: the panel's column names
@@ -51,8 +58,8 @@ journal_buttons = fw.journal_buttons  # the same «Журнал» button as the 
 
 
 def load_journal(path: Path) -> tuple[list[dict] | None, str | None]:
-    """(rows, None) from table journal over a read-only connection (newest first, at most dashboard.JOURNAL_MAX_ROWS),
-    or (None, reason): 'missing' (no file), 'no_table' (a store before schema v3), 'unreadable: …'. Never raises."""
+    """(rows, None) from table journal over a read-only connection (newest first, at most dashboard.JOURNAL_MAX_ROWS;
+    rows with recorded stop moves carry them as ``stop_moves``, dashboard.journal_with_stop_moves), or (None, reason): 'missing' (no file), 'no_table' (a store before schema v3), 'unreadable: …'. Never raises."""
     con, why = cmn.open_ro(path)
     if con is None:
         return None, why
@@ -66,7 +73,7 @@ def load_journal(path: Path) -> tuple[list[dict] | None, str | None]:
                 "SELECT * FROM journal ORDER BY COALESCE(closed_ts, opened_ts) DESC, id DESC LIMIT ?", (db.JOURNAL_MAX_ROWS,)
             )
         ]
-        return rows, None
+        return db.journal_with_stop_moves(con, rows), None
     except (sqlite3.Error, OSError) as e:
         return None, f"unreadable: {type(e).__name__}"
     finally:
@@ -95,6 +102,35 @@ def _pause_part(w: dict) -> str:
     return f"Відкрито в {db._nf(rc.PAUSE_HOURS)} год перерви після дня з великим збитком: {n}." if n else ""
 
 
+def _r67_part(w: dict) -> str:
+    """Rules 6 and 7, apart from «точно порушили»: averaging into a losing position (rule 7, shown only when proven;
+    its P&L is the add-on rows' only), a stop moved away (rule 7, only from moves recorded by /movestop, shown only
+    when proven) and alt longs without a recorded thesis (rule 6, a warning: code cannot judge a reason, so never «виконано»)."""
+    out = []
+    v7, pnl7 = w["r7_averaging"]["violated"], w["pnl_averaging"]
+    if v7:
+        out.append(
+            f"Правило 7, усереднення збиткової (окремо від «точно порушили»): {v7}"
+            + (f", P&L доливок {db._usd(pnl7, True)}" if pnl7 is not None else "")
+            + "."
+        )
+    vs, pnl_s = w["r7_stop"]["violated"], w["pnl_stop_moved"]
+    if vs:
+        out.append(
+            f"Правило 7, стоп відсунуто (/movestop, окремо від «точно порушили»): {vs}"
+            + (f", їхній P&L {db._usd(pnl_s, True)}" if pnl_s is not None else "")
+            + "."
+        )
+    n, no, imp = w["r6_alt_longs"], w["r6_no_thesis"], w["r6_no_thesis_import"]
+    if n:
+        out.append(
+            f"Правило 6 (попередження): лонгів в альтах {n}, без записаної тези {no}"
+            + (f", з них імпорт з бірж {imp}" if imp else "")
+            + "."
+        )
+    return " ".join(out)
+
+
 def _approx_part(w: dict) -> str:
     n = w["n_violating_approx"]
     if not n:
@@ -117,7 +153,7 @@ def _week_lines(label: str, span: str, w: dict | None) -> list[str]:
         if k
         else "точних порушень немає."
     )
-    more = " ".join(x for x in (_rules_part(w), _pause_part(w), _approx_part(w)) if x)
+    more = " ".join(x for x in (_rules_part(w), _pause_part(w), _approx_part(w), _r67_part(w)) if x)
     return [_h(head)] + ([_h(more)] if more else [])
 
 

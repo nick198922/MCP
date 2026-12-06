@@ -8,7 +8,15 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..analytics.coinalyze_series import FUNDING_PCT_TO_DECIMAL, long_short_series, ohlc_series, sum_histories
-from ..analytics.liquidations_agg import EXCHANGE_CODES, aggregated_symbol, api_interval, exchange_symbol, parse_exchanges, summarise
+from ..analytics.liquidations_agg import (
+    EXCHANGE_CODES,
+    aggregated_symbol,
+    api_interval,
+    binance_step_warning,
+    exchange_symbol,
+    parse_exchanges,
+    summarise,
+)
 from ..core.envelope import Builder, Fetched
 from ..runtime import Runtime
 from ._util import READ_ONLY
@@ -153,6 +161,11 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "Coinalyze keeps hourly data only for a limited recent window (older ranges come back empty). "
             "Liquidation counts are exchange-reported and understate forced closes on venues that publish only the "
             "largest order per second. Do not read the totals as market-wide liquidations. "
+            "Level breaks in the series (found post hoc for Binance; cause not proven for either): Binance '.A' steps "
+            "up at ~2026-04-13 (cause not verified; measured on BTC and ETH only), so levels and sums across that date may not be comparable (a "
+            "warning says when the window crosses it); Bybit '.6' days before 2025-03-07 are not comparable with "
+            "later ones (level break ~2025-02-20) nor with each other across ~2024-10-31 (another step up; both "
+            "outside this tool's 365-day reach, matter for stored history). "
             "When to pick it: history beyond the last 24 hours (up to 365 days daily, 30 days hourly); for the last "
             "minutes to 24 hours with each liquidation's own USD and Binance / Bybit / OKX use liquidations_summary."
         ),
@@ -190,6 +203,9 @@ def register(server: MCPServer, rt: Runtime) -> None:
             b.warn(f"{data['totals']['gaps']} gap(s) in the series (missing intervals); totals cover only returned rows.")
         if in_usd:
             b.warn(USD_NOTE + " Long liquidations of a crash day fill above its close, so their USD is understated.")
+        step = binance_step_warning([e["exchange"] for e in data["exchanges"]], start, end)
+        if step:
+            b.warn(step)
         b.warn("Not a trading signal by itself: no backtest of liquidation spikes is attached to this tool.")
         return b.build(data)
 
@@ -250,7 +266,7 @@ async def funding_history(b: Builder, rt: Runtime, symbol: str, interval: str, d
     b.warn(BINANCE_ONLY + " Rates are per funding interval, not annualised.")
     b.warn(
         "Use close (last settlement of the bar; for BTC and ETH daily closes matched every Binance and Bybit "
-        "settlement day 2022-10-30..2026-11-26, 1489 days; other symbols and hourly bars not checked). open, high and "
+        "settlement day 2022-10-30..2026-11-26, 1489 days; other symbols not checked). open, high and "
         "low may carry the previous bar's last rate (BTC/ETH daily Binance bars: open on 6-7 % of days, high and low "
         "on 1-2 %, nearly all in 2026; when carried, high was above the day's largest settlement and low below its "
         "smallest), so high is the largest settlement only when no carried rate beats it. The mean of closes is not "
@@ -258,8 +274,21 @@ async def funding_history(b: Builder, rt: Runtime, symbol: str, interval: str, d
     )
     if interval == "hourly":
         b.warn(
-            "hourly bar semantics are not verified: in hours without a settlement the value may be the last "
-            "settled rate forward-filled, a predicted rate, or the bar may be missing (affects gaps, mean, z-score)."
+            "Hourly bars repeat the last settled rate (checked 2026-12-04 for BTC and ETH, Binance 8 h funding, 30 days "
+            "2026-11-04..2026-12-04, against Binance settlements): the bar starting at a settlement hour closed at the "
+            "settled rate (90/90 per symbol), every other closed bar repeated the last settled rate with open = high = low = "
+            "close (630/630 per symbol; none showed the next rate early), no hour was missing; the open of a settlement "
+            "bar held the previous rate on about half of them. The same held on 2026-12-06 for 4 h and 1 h symbols "
+            "(HYPE, STRK, BTW at 4 h; EVAA, MEME, BULLA, which switched from 4 h to 1 h; 1 h covers only the last "
+            "1.6-3.6 days of the 30-day window 2026-11-06..2026-12-06; only 4 h -> 1 h switches were measured; "
+            "interval read from the settlement stamps): every settlement bar closed at the "
+            "settled rate (4 h: 1038/1038, 1 h: 171/171), every 4 h fill bar repeated it flat (3096/3096), no hour "
+            "missing, no bar showed the next rate early. At 1 h every bar is a payment. So mean, stdev and z-score over "
+            "hourly closes are time-weighted repeats of the settled rates (an 8 h rate counts 8 times, a 4 h rate 4, a "
+            "1 h rate once), intervals and gaps count hours, not payments, and the series is not a carry basis. Rates "
+            "stay per funding interval: when a symbol's interval changes inside the window (Binance switches 4 h <-> "
+            "1 h), the closes mix rates per 4 h and per 1 h, so their mean, stdev and z-score are not comparable "
+            "across the switch. Other symbols and other windows not checked."
         )
     return b.build(data)
 

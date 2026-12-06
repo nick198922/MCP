@@ -28,6 +28,15 @@ from .unknown_args import STORE_WRITE_TOOLS, refused_envelope, schema_params, un
 
 log = logging.getLogger("tradedesk.server")
 
+# Seconds uvicorn waits for open HTTP connections on SIGTERM before it cancels them and runs the lifespan shutdown (the
+# collector's last writes). Its default waits forever. Item 534: 46 of 78 timer restarts started ~90 s late (systemd's
+# TimeoutStopSec, then SIGKILL) and 27 of those hours lost a stream journal window. Probable cause, not confirmed on the
+# server: with mcp 2.3 an open protocol 2026-07-28 request (`subscriptions/listen`, a long tool call) keeps uvicorn
+# waiting (tests/test_graceful_shutdown.py); old-protocol SSE streams close by themselves. Which clients were connected
+# is unknown. This bounds only the wait for connections, not the lifespan shutdown itself; requests still running after
+# it (including a store write tool) are cancelled, and their write rolls back.
+GRACEFUL_SHUTDOWN_SECONDS = 15
+
 INSTRUCTIONS = """\
 Personal trading desk for crypto derivatives, options and quant tooling. Read-only market data.
 
@@ -174,10 +183,10 @@ def main(argv: list[str] | None = None) -> None:
             s.host,
             "enabled" if tokens else "DISABLED",
         )
+    kw: dict[str, Any] = {"host": s.host, "port": s.port, "log_level": "info", "timeout_graceful_shutdown": GRACEFUL_SHUTDOWN_SECONDS}
     if json_logs():  # no uvicorn handlers: its records propagate to the root JSON handler, so every line is JSON
-        uvicorn.run(app, host=s.host, port=s.port, log_level="info", log_config=None)
-    else:
-        uvicorn.run(app, host=s.host, port=s.port, log_level="info")
+        kw["log_config"] = None
+    uvicorn.run(app, **kw)
 
 
 if __name__ == "__main__":

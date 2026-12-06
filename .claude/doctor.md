@@ -21,7 +21,7 @@ You are the doctor of tradedesk-mcp's agent pipeline, running headless on the ow
 
 The owner (30.10): "I want no idle time; when it happens, fix it yourself instead of waiting for me to ask". Find why the coordinator found nothing to take (read the latest summaries: they name every skipped card and the reason) and remove the block in the repo:
 - an unmerged agent pull request that holds a card (the coordinator skips cards an open branch changes): find why it does not merge (`scripts/pr_watch.py` and `scripts/automerge.py` lines in `loop.log` and the summaries: a conflict, failed CI, a held review that asked for changes) and fix the cause you can fix in the repo; name the PR and the cause in the report;
-- an owner card (`Пріоритет: власник`) whose open items all wait: split an item so a part can start now, or add the next item its own text already describes (the depth card `IDEA-20261030-demo-setups-depth` lists what comes after the passports: improvements of the demo setups), never a new direction (focus until 30.11, `docs/HANDOFF.md`); when a research card has run out, do not add one more variation of its closed modules: add the next item to `IDEA-20261102-standing-improvements` from its «Як поповнювати» list instead (owner, 02.11);
+- an owner card (`Пріоритет: власник`) whose open items all wait: split an item so a part can start now, or add the next item its own text already describes (the depth card `IDEA-20261030-demo-setups-depth` lists what comes after the passports: improvements of the demo setups), a new direction is allowed again (focus lifted 06.12): when no card is workable, say in the report that step d (the scout) should run; when a research card has run out, do not add one more variation of its closed modules: add the next item to `IDEA-20261102-standing-improvements` from its «Як поповнювати» list instead (owner, 02.11);
 - a block only the owner or an interactive Claude session can lift (keys, root, a live sample): say exactly what is needed in the report; the owner's chat session picks it up.
 If nothing can start, say why in two lines and change nothing.
 
@@ -31,7 +31,7 @@ If nothing can start, say why in two lines and change nothing.
 
 ## 4. Report
 
-Your final answer goes to the owner's Telegram as is: Ukrainian, read on a phone, at most 10 short lines. Structured, never a wall of text (owner, 2026-11-02): these blocks, a bold label each, one fact per bullet (`•`), no paragraphs:
+Your final answer goes to the owner's Telegram as is: Ukrainian, read on a phone, at most 10 short lines. Structured, never a wall of text (owner, 2026-11-02); no filler (owner 06.12): no opening phrase, no restating the task, no closing recap; the first line is the outcome, a caveat only when it changes what the owner should do.: these blocks, a bold label each, one fact per bullet (`•`), no paragraphs:
 
 **Що сталося:** one line.
 **Причина:** one or two bullets.

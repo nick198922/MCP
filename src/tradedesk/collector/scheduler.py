@@ -10,12 +10,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from .bad_rows import count_bad_rows
+from .bad_rows import count_bad_rows, note_bad_rows
 
 if TYPE_CHECKING:  # avoid import cycle
     from ..runtime import Runtime
@@ -55,6 +56,10 @@ class PeriodicJob:
     name: str
     period_seconds: int
     fn: JobCallable
+    # False (default): wait period_seconds after a run ENDS, so the cadence is period + run time. True: wait only what
+    # is left of period_seconds since the run STARTED (at once after an overrun), so a long hourly job keeps one run per
+    # UTC hour instead of drifting past an hour boundary (trader_positions: ~4 min runs skipped 5 hours in 7 days, 2026-12-04).
+    fixed_rate: bool = False
     metrics: JobMetrics = field(init=False)
 
     def __post_init__(self) -> None:
@@ -120,8 +125,9 @@ class Scheduler:
                     # A failed run keeps what it dropped before failing: those rows were still lost.
                     job.metrics.last_rows_dropped = dropped.n
                     job.metrics.rows_dropped_total += dropped.n
+            delay = max(0.0, job.period_seconds - (time.perf_counter() - start)) if job.fixed_rate else job.period_seconds
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=job.period_seconds)
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
                 return  # stop was set
             except TimeoutError:
                 continue
@@ -281,14 +287,76 @@ async def _consume_liquidation_stream(rt: "Runtime", stream) -> int:
     return written
 
 
-async def _collect_liquidations_binance(rt: "Runtime", stats: Any = None) -> int:
-    """Open the Binance !forceOrder@arr stream for a bounded window (reconnecting inside it; ``stats``: StreamStats)."""
+async def _refresh_coinm_sizes(rt: "Runtime", sizes: dict[str, float]) -> None:
+    """Update ``sizes`` in place from Binance COIN-M ``exchangeInfo`` (cached 1 h). On a failure or an empty answer the
+    sizes already known (an earlier run of the job) stay, and the parser takes the static table for the rest. Never
+    raises: the stream must not depend on this call."""
+    from ..providers.liquidations import binance_coinm_contract_sizes  # noqa: PLC0415
+
+    fallback = f"last known sizes ({len(sizes)} symbols)" if sizes else "the static table (BTC 100 USD, others 10 USD)"
+    try:
+        info = (await rt.exchanges.public_get("binance", "dapiPublicGetExchangeInfo", {}, ttl=3600)).data
+    except Exception as e:  # noqa: BLE001 - ProviderError, or anything else: the run goes on with the fallback
+        log.warning("Binance COIN-M contract sizes unavailable, using %s: %s", fallback, e, extra={"job": "liquidations:binance"})
+        return
+    fresh = binance_coinm_contract_sizes(info)
+    if not fresh:
+        log.warning("Binance COIN-M exchangeInfo held no contract sizes, using %s", fallback, extra={"job": "liquidations:binance"})
+    sizes.update(fresh)
+
+
+def _log_coinm_tally(tally: Any) -> None:
+    """One log line per window for the COIN-M messages the parser dropped (also counted in the run's dropped rows,
+    ``system_health`` -> ``collector[]``) and one for ``st`` == 2 messages stored as linear. ``tally``: Counter of
+    ``(symbol, reason)``."""
+    from ..providers.liquidations import ST2_LINEAR  # noqa: PLC0415
+
+    def fmt(items: list) -> str:
+        parts = [f"{sym} ({reason}) x{n}" for (sym, reason), n in sorted(items)[:20]]
+        return "; ".join(parts) + ("; ..." if len(items) > 20 else "")
+
+    dropped = [kv for kv in tally.items() if kv[0][1] != ST2_LINEAR]
+    st2 = [kv for kv in tally.items() if kv[0][1] == ST2_LINEAR]
+    if dropped:
+        n = sum(v for _, v in dropped)
+        note_bad_rows(n)
+        log.warning("Binance COIN-M liquidations dropped this window: %d: %s", n, fmt(dropped), extra={"job": "liquidations:binance"})
+    if st2:
+        log.warning(
+            "Binance liquidations with st=2 on a non-COIN-M symbol stored as linear this window: %d: %s",
+            sum(v for _, v in st2),
+            fmt(st2),
+            extra={"job": "liquidations:binance"},
+        )
+
+
+async def _collect_liquidations_binance(rt: "Runtime", stats: Any = None, coinm_sizes: dict[str, float] | None = None) -> int:
+    """Open the Binance !forceOrder@arr stream for a bounded window (reconnecting inside it; ``stats``: StreamStats).
+
+    The stream also carries COIN-M liquidations sized in contracts. ``coinm_sizes`` (one dict per job, kept across
+    runs) holds the contract sizes last read from dapi ``exchangeInfo``; the read runs alongside the stream and
+    updates it in place, so a slow or failing dapi never delays the connection. Until then, and when the read fails,
+    the parser uses the sizes already known, then the static table by base coin; a COIN-M message with no size at all
+    is dropped (never stored as coins), and every drop is counted and logged once per window."""
     from ..providers.liquidations import binance_liquidation_stream  # noqa: PLC0415
 
     s = rt.settings
-    return await _consume_liquidation_stream(
-        rt, binance_liquidation_stream(max_seconds=float(s.collect_liquidations_window_seconds), stats=stats)
-    )
+    sizes = coinm_sizes if coinm_sizes is not None else {}
+    tally: Counter[tuple[str, str]] = Counter()
+    refresh = asyncio.create_task(_refresh_coinm_sizes(rt, sizes))
+    try:
+        written = await _consume_liquidation_stream(
+            rt,
+            binance_liquidation_stream(
+                coinm_sizes=sizes, coinm_tally=tally, max_seconds=float(s.collect_liquidations_window_seconds), stats=stats
+            ),
+        )
+        await refresh  # long done in a real 600 s window; a stream that ended early waits for it here
+        return written
+    finally:
+        if not refresh.done():
+            refresh.cancel()  # the stream failed or the job was cancelled
+        _log_coinm_tally(tally)
 
 
 async def _collect_liquidations_bybit(rt: "Runtime", stats: Any = None) -> int:
@@ -829,7 +897,14 @@ def build_default_scheduler(rt: "Runtime") -> Scheduler | None:
     ]
     if s.collect_traders_enabled:
         jobs.append(PeriodicJob(name="traders", period_seconds=s.collect_traders_seconds, fn=_collect_traders))
-        jobs.append(PeriodicJob(name="trader_positions", period_seconds=s.collect_traders_positions_seconds, fn=_collect_trader_positions))
+        jobs.append(
+            PeriodicJob(
+                name="trader_positions",
+                period_seconds=s.collect_traders_positions_seconds,
+                fn=_collect_trader_positions,
+                fixed_rate=True,  # its runs take minutes: an end-to-start wait skipped UTC hours (item 541)
+            )
+        )
     if s.collect_supply_enabled:
         jobs.append(PeriodicJob(name="supply", period_seconds=s.collect_supply_seconds, fn=_collect_supply))
     if s.paper_carry_enabled:
@@ -917,7 +992,8 @@ def build_default_scheduler(rt: "Runtime") -> Scheduler | None:
 
         venues = {v.strip().lower() for v in s.collect_liquidations_venues.split(",") if v.strip()}
         fns = {
-            "binance": _collect_liquidations_binance,
+            # One dict for the job: the COIN-M contract sizes of the last good exchangeInfo outlive a failed one.
+            "binance": partial(_collect_liquidations_binance, coinm_sizes={}),
             "bybit": _collect_liquidations_bybit,
             "okx": _collect_liquidations_okx,
         }

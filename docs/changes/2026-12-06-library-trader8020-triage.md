@@ -1,0 +1,2 @@
+- Бібліотека: тріаж `LIB-20261206-trader8020-btc-spot-capitulation` — карток 0, статус `triaged`.
+- База знань: набір BTC на капітуляції без стопу (`spot-entries`), варіант під S13 (`setups`), оцінки собівартості спотових BTC-ETF і сумнів у «36–40k» (`regime-indicators`).

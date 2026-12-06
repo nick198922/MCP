@@ -41,7 +41,7 @@ from __future__ import annotations
 import math
 import re
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -112,11 +112,15 @@ class DemoSpec:
     timeframe: str | None = None  # S17: the 1d chain only
     fill_share: float | None = None  # passport OOS fill share of a limit setup
     source: str = ""
+    # S28: the sample starts at this signal time (UTC ms); earlier rows and rows without ``signal_ts`` are outside it
+    signal_from: int | None = None
 
 
 MIN_DEMO = 30
 S3_FINAL_N = 100  # Q-20261030-3: the decision to drop S3 only on 100 trades
-S28_FLOOR_30 = -0.438  # Q-20261030-2: i.i.d. p5 of n 30, only on the check at the first 30 filled trades
+# Q-20261118-1 (decided 22.11; CHECKPOINT «Факти на 24.11», п. 4): i.i.d. p5 of n 30 of the score >= 1 band, only on the
+# check at the first 30 filled trades with a signal from 10.11 (it was -0.438 for score >= 2, Q-20261030-2)
+S28_FLOOR_30 = -0.501
 OLD_BE_VERSIONS = frozenset({"v1", "v2"})  # break-even at +30 % ROE (before v3): S3 descriptive split only
 # A limit entry that filled. ``opened_ts`` alone does not say so: the demo trader writes it at the placement and again
 # at the fill (``execution.demo_trader``, «the placement; set again to the fill time»), so a ``missed`` or ``pending``
@@ -134,14 +138,16 @@ def _fill_lost(t: Mapping[str, Any]) -> bool:
     return t.get("status") == "missed" and FILL_LOST in str(t.get("note") or "")
 
 
-# S28 from 10.11 takes score >= 1 (ADR 0007 addendum 10.11): its band and the drop threshold -0.501R for those trades
-# (Q-20261118-1, decided 22.11; docs/verification/2026-11-18-s28-band-score1.md) are not in ``DEMO`` below, which keeps
-# the score >= 2 band of 02.11. The row only says so (item 501); the label rule is not changed here.
+# S28 from 10.11 takes score >= 1 (ADR 0007 addendum 10.11, ``demo_trader.MIN_SCORE_BY_SETUP``). Its row counts only
+# the trades whose signal bar is from 10.11 00:00 UTC (CHECKPOINT «Факти на 17.11», п. 5: «для угод S28 після 10.11»;
+# the same boundary as ``scripts/verify_s40_s28_s17_sample_pace.py``) against the score >= 1 band (P1 of
+# docs/verification/2026-11-18-s28-band-score1.md; item 507). Earlier trades (score >= 2, its band and -0.438R) and
+# rows without ``signal_ts`` (their selection unknown) are outside n, the label, the fill share and the first-30 check,
+# and named in a note.
 S28_SCORE1_MS = _ms(2026, 11, 10)
-S28_SCORE1_NOTE = (
-    "смуга й поріг −0.438 цього рядка — для балу ≥ 2 (до 10.11); для угод після 10.11 (бал ≥ 1) CHECKPOINT («Факти на "
-    "17.11», п. 5) дає смугу рішення n 30 −0.797 … +0.278 (i.i.d. −0.501 … +0.177), поріг зняття на 30 заповнених "
-    "−0.501R (Q-20261118-1, рішення 22.11); у коді звіту їх не оновлено, вердикт рядка — за старою смугою"
+S28_EARLY_NOTE = (
+    "відбір бал ≥ 2 зі своєю смугою й порогом −0.438R (Q-20261030-2); не входять у n, середній R, вердикт, частку "
+    "заповнення і звірку на перших 30 заповнених"
 )
 # An ``orphaned`` trade (filled, its close never found) closed at its initial stop: P&L = -risk_usd, since the demo's
 # risk already holds both taker fees (``demo_trader._risk``). A scenario only; stop slippage would make it worse.
@@ -160,9 +166,10 @@ DEMO: tuple[DemoSpec, ...] = (
         source="verification/2026-11-01-s12-modules.md; n 100: verification/2026-11-11-s12-v4-band-n100.md",
     ),
     DemoSpec(
-        "S28", "Демо S28 (4h, лонг, лімітка)", frozenset({"v8"}),
-        {30: ((-0.438, 0.247), (-0.667, 0.397)), 50: ((-0.367, 0.174), (-0.528, 0.223)), 100: ((-0.290, 0.091), (-0.350, 0.044))},
-        fill_share=0.61, source="verification/2026-10-30-passport-s12v7-s28.md",
+        "S28", "Демо S28 (4h, лонг, лімітка; бал ≥ 1, сигнали з 10.11)", frozenset({"v8"}),
+        {30: ((-0.501, 0.177), (-0.797, 0.278)), 50: ((-0.427, 0.095), (-0.776, 0.221)), 100: ((-0.359, 0.006), (-0.660, 0.109))},
+        # fill share: the rule's 61 % stays (report of 18.11, «Що це означає»: P1 61.5 % ≈ ref 61.3 %)
+        fill_share=0.61, source="verification/2026-11-18-s28-band-score1.md (P1, бал ≥ 1)", signal_from=S28_SCORE1_MS,
     ),
     DemoSpec(
         "S17", "Демо S17 1d (лімітка)", frozenset({"v10"}),
@@ -271,14 +278,23 @@ def demo_fee_note(closed: Sequence[Mapping[str, Any]], now_ms: int) -> str | Non
 def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
     """Rows of one demo setup: mean demo R (``r_multiple``: venue P&L with fees / risk from the fill) of the closed
     trades of its current version against the band of the largest n' <= n; for a limit setup also the fill share.
+    With ``signal_from`` (S28) the sample is the current version's trades whose signal is from that moment; earlier ones
+    and ones without ``signal_ts`` stay out of every number of both rows and are named in a note (item 507).
     The ``orphaned`` trades of the current version (filled by ``now_ms``, no R) stay out of the sample; a note shows
     the mean and the label with each of them closed at its stop (``ORPHAN_STOP_R``), so an «узгоджується» resting on them
     is visible (review of item 326, remark 1)."""
     mine = [t for t in trades if _setup(t.get("setup")) == spec.setup and (spec.timeframe is None or t.get("timeframe") == spec.timeframe)]
     ver = {id(t): _versioned(t, now_ms) for t in mine}
     cur = [t for t in mine if spec.versions is None or ver[id(t)] in spec.versions]
+    other = len(_closed_r(mine, now_ms)) - len(_closed_r(cur, now_ms))
+    early: list[Mapping[str, Any]] = []  # current version, signal before ``signal_from`` (by now_ms)
+    unsigned: list[Mapping[str, Any]] = []  # current version, no signal time: selection unknown
+    if spec.signal_from is not None:
+        sig_of = {id(t): _num(t.get("signal_ts")) for t in cur}
+        early = [t for t in cur if (s := sig_of[id(t)]) is not None and s < spec.signal_from and s <= now_ms]
+        unsigned = [t for t in cur if sig_of[id(t)] is None]
+        cur = [t for t in cur if (s := sig_of[id(t)]) is not None and s >= spec.signal_from]
     closed = _closed_r(cur, now_ms)
-    other = len(_closed_r(mine, now_ms)) - len(closed)
     rs = [float(t["r_multiple"]) for t in closed]
     n = len(rs)
     mean = statistics.fmean(rs) if rs else None
@@ -287,6 +303,20 @@ def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
     notes: list[str] = row["notes"]
     if other:
         notes.append(f"закритих угод інших версій (не входять): {other}")
+    if early or unsigned:
+
+        def name(t: Mapping[str, Any]) -> str:
+            return str(t.get("symbol") or t.get("link_id")).split("/")[0]
+
+        since = _ymd_s(int(spec.signal_from or 0) // 1000)
+        text = f"поза вибіркою — угоди чинної версії із сигналом до {since}: {len(early)}"
+        if early:
+            names = ", ".join(f"{name(t)} ({t.get('status')}, сигнал {_ymd_s(int(_num(t.get('signal_ts')) or 0) // 1000)})" for t in early)
+            text += f" (закритих із R {len(_closed_r(early, now_ms))}) — {names}"
+        if unsigned:
+            names = ", ".join(f"{name(t)} ({t.get('status')})" for t in unsigned)
+            text += f"; без часу сигналу (відбір невідомий): {len(unsigned)} — {names}"
+        notes.append(f"{text}; {S28_EARLY_NOTE}" if spec.setup == "S28" else text)
     # review of item 501, remark N2: a fill reported by the venue that left no position has no P&L, so it is outside n
     lost = [t for t in cur if _fill_lost(t) and (c := _num(t.get("closed_ts"))) is not None and c <= now_ms]
     if lost:
@@ -355,18 +385,17 @@ def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
             (t for t in cur if t.get("status") in FILLED_STATUSES and (o := _num(t.get("opened_ts"))) is not None and o <= now_ms),
             key=lambda t: (_num(t.get("opened_ts")) or 0.0, str(t.get("link_id"))),
         )[:MIN_DEMO]
-        after = sum(1 for t in closed if (s := _num(t.get("signal_ts"))) is not None and s >= S28_SCORE1_MS)
-        if after:
-            notes.append(f"{S28_SCORE1_NOTE}; закритих угод рядка із сигналом після 10.11: {after} з {n}")
         closed_ids = {id(t) for t in closed}
         still = sum(1 for t in filled if id(t) not in closed_ids)
         if len(filled) == MIN_DEMO and still:
             notes.append(f"звірка на перших 30 заповнених: серед них ще відкрито (або без R) {still}, звірка — коли закриються всі")
         elif len(filled) == MIN_DEMO:
             m30 = statistics.fmean(float(t["r_multiple"]) for t in filled)
+            # the upper end: the n 30 decision band (CHECKPOINT table: «вище +0.397 на 30» for score >= 2; for
+            # score >= 1 the decision band of «Факти на 17.11», п. 5, −0.797 … +0.278)
             hi30 = decision_band(spec.bands, MIN_DEMO)["decision"][1]
             if m30 < S28_FLOOR_30:
-                what = f"нижче {S28_FLOOR_30:+.3f} → зняти S28 і повідомити власника (Q-20261030-2)"
+                what = f"нижче {S28_FLOOR_30:+.3f} → зняти S28 і повідомити власника (Q-20261030-2; поріг балу ≥ 1 — Q-20261118-1)"
             elif m30 > hi30:
                 what = f"вище {hi30:+.3f} → як у загальному правилі (окрема картка, не доказ переваги)"
             else:
@@ -387,11 +416,25 @@ def fill_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
     CI on >= 30 such placements does not contain the passport share. A ``closing`` or ``orphaned`` trade is filled (the
     demo trader orphans only a filled trade whose position and close it can no longer find), and so is a ``missed`` one
     whose fill left no position (``FILL_LOST``, counted in a note); a ``pending`` one past its deadline (not reconciled
-    yet) stays out of the share and is counted in a note."""
+    yet) stays out of the share and is counted in a note. Placements of these statuses (and ``pending``) whose deadline
+    is still ahead are not in the share yet: a note counts them, how many already filled, and the nearest deadline (S17
+    rests 90 days, so its closed trades enter the share only then; item 543). A ``rejected`` row never enters the share
+    and is not counted there either; nor is an ``unknown`` one (the order reply was lost; it later turns ``pending`` or
+    ``rejected``), so for that while the note may count one placement fewer. A deadline equal to ``now_ms`` has passed."""
 
     def past(t: Mapping[str, Any]) -> bool:
         return (ru := _num(t.get("rest_until"))) is not None and ru <= now_ms
 
+    def filled_now(t: Mapping[str, Any]) -> bool:
+        return _fill_lost(t) or (t.get("status") in FILLED_STATUSES and (o := _num(t.get("opened_ts"))) is not None and o <= now_ms)
+
+    # still within the deadline: any status the share reads, finished early or not (a missed row may be a kill-switch or
+    # venue cancel before the deadline), so the note says only «not in the share yet» and how many filled
+    ahead = [
+        (ru, t)
+        for t in trades
+        if t.get("status") in (*FILLED_STATUSES, "missed", "pending") and (ru := _num(t.get("rest_until"))) is not None and ru > now_ms
+    ]
     done = [t for t in trades if t.get("status") in (*FILLED_STATUSES, "missed") and past(t)]
     stale = sum(1 for t in trades if t.get("status") == "pending" and past(t))
     # a missed row keeps its placement time in opened_ts (FILLED_STATUSES): the status decides, opened_ts only dates it;
@@ -421,6 +464,12 @@ def fill_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
         row["notes"].append(
             f"заповнені, але позиції вже не було (missed, «{FILL_LOST}»; у частці — заповнені; R невідомий, у середньому R "
             f"і в перших 30 заповнених не враховані): {lost}"
+        )
+    if ahead:
+        first = datetime.fromtimestamp(min(ru for ru, _ in ahead) / 1000, UTC).date().isoformat()
+        row["notes"].append(
+            f"розміщень, чий строк ще не минув (у частці поки не враховані): {len(ahead)}, з них уже заповнені "
+            f"{sum(filled_now(t) for _, t in ahead)}; найближчий строк минає {first} UTC"
         )
     return row
 
@@ -768,37 +817,52 @@ def frozen_leg_note(fr: Mapping[str, Any]) -> str:
 
 # (e) leg-gap failures already investigated (docs/verification/2026-11-19-carry-b-leg-gap.md, item 383): trade id -> the
 # last candidate row the investigation saw (BIRB: the whole holding; INIT 11.11: rows as of 17.11, the open position
-# then). A failure is cited as reviewed only for these trades and only while its holding rows end by then; any other
-# entry, a later row of the same trade or another failure kind still asks for a review (item 501).
+# then; INIT 22.11: docs/verification/2026-11-28-carry-b-init-gap.md, closed by `stop` at 26.11 16:05, its last
+# candidate row is the 26.11 16:00 cycle). A failure is cited as reviewed only for these trades and only while its
+# holding rows end by then; any other entry, a later row of the same trade or another failure kind still asks for a
+# review (item 501).
 E_REVIEWED_GAPS = {
     "B:BIRB/USDT:USDT:1792627200000": _ms(2026, 10, 23, 16, 5),
     "B:BIRB/USDT:USDT:1792771200000": _ms(2026, 10, 24, 8, 5),
     "B:INIT/USDT:USDT:1794412800000": _ms(2026, 11, 18) - 1,
+    "B:INIT/USDT:USDT:1795334400000": _ms(2026, 11, 26, 16, 5),
 }
 E_REVIEWED_NOTE = (
     "розібрано 19.11 (verification/2026-11-19-carry-b-leg-gap.md): ринок, дефекту рушія немає (ціна кожної ноги дорівнює "
     "закриттю 4h-бару своєї біржі, завмерлих ніг немає; розрив справжній); вердикт (е) за реєстрацією не змінюється, "
     "розбір стосується лише цих входів"
 )
+# The 28.11 review measured the leg prices only (R1 / R2 / R4); it found the re-entry of 26.11 16:05 bypassing the feed's
+# collision filter, so its note must not claim «no engine defect» (review 2026-11-28-carry-b-init-gap, remark 6)
+E_REVIEWED_NOTE_INIT_1122 = (
+    "розібрано 28.11 (verification/2026-11-28-carry-b-init-gap.md): перевірено лише вимірювання цін ніг (R1 / R2 / R4) — "
+    "дефекту немає (ціна кожної ноги дорівнює закриттю 4h-бару своєї біржі, завмерлих ніг немає, одиниці однакові; "
+    "розрив справжній, ринок); інших дефектів рушія цей розбір не виключає (повторний вхід 26.11 16:05 обійшов фільтр "
+    "колізії фіду); вердикт (е) за реєстрацією не змінюється, розбір стосується лише цього входу"
+)
+E_REVIEWED_NOTES = {"B:INIT/USDT:USDT:1795334400000": E_REVIEWED_NOTE_INIT_1122}  # trade id -> its note (else E_REVIEWED_NOTE)
 
 
-def gap_review(e_crit: Mapping[str, Any]) -> tuple[str | None, list[str]]:
-    """(note on the (e) leg-gap failures already investigated, the failures still to review) of a failed (e)
+def gap_review(e_crit: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """(notes on the (e) leg-gap failures already investigated, the failures still to review) of a failed (e)
     (``carry_universe``): a gap failure of a trade in ``E_REVIEWED_GAPS`` whose last holding row is no later than the
-    investigation's is cited; every other gap failure (named with its entry date) and every symbol failing on another
-    kind stays in the list to review. Item 501: the report asked to review BIRB after it had been reviewed."""
-    seen, rest = [], set(e_crit.get("other_symbols") or [])
+    investigation's is cited, one note per investigation (``E_REVIEWED_NOTES``, else ``E_REVIEWED_NOTE``); every other
+    gap failure (named with its entry date) and every symbol failing on another kind stays in the list to review.
+    Item 501: the report asked to review BIRB after it had been reviewed."""
+    seen: dict[str, list[str]] = {}  # note -> the entries it covers
+    rest = set(e_crit.get("other_symbols") or [])
     for g in e_crit.get("gap_entries") or []:
-        until = E_REVIEWED_GAPS.get(str(g.get("trade_id")))
+        tid = str(g.get("trade_id"))
+        until = E_REVIEWED_GAPS.get(tid)
         last, opened = _num(g.get("last_ts")), _num(g.get("opened_ts"))
         when = "—" if opened is None else _ymd_s(int(opened) // 1000)
         name = f"{g['symbol']} (вхід {when})"
         if until is not None and last is not None and last <= until:
-            seen.append(name)
+            seen.setdefault(E_REVIEWED_NOTES.get(tid, E_REVIEWED_NOTE), []).append(name)
         else:
             rest.add(name)
-    note = f"(е) розрив цін ніг > 0.5 % у входах {', '.join(seen)} — {E_REVIEWED_NOTE}" if seen else None
-    return note, sorted(rest)
+    notes = [f"(е) розрив цін ніг > 0.5 % у входах {', '.join(names)} — {note}" for note, names in seen.items()]
+    return notes, sorted(rest)
 
 
 def _bybit_id(symbol: str) -> str:
@@ -1226,8 +1290,7 @@ def carry_forward(
             row["notes"].append("(в) → розбір funding-даних і рушія, не «вбити»")
         if any(c["id"] == "е" for c in fails):
             reviewed, rest = gap_review(e_crit)
-            if reviewed:
-                row["notes"].append(reviewed)
+            row["notes"] += reviewed
             if rest:
                 row["notes"].append(f"(е) → баг рушія (реєстрація): розібрати входи {', '.join(rest)}")
             row["notes"] += [frozen_leg_note(fr) for fr in e_crit.get("frozen") or []]
@@ -1748,21 +1811,105 @@ def demo_forwards(trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[dict
     return out
 
 
-# Tail of the P&L-mismatch note. docs/verification/2026-11-26-demo-pnl-mismatch.md (with its 28.11 addendum): all 8
-# trades flagged among those closed before 27.11 22:40 UTC were funding inside Bybit's closedPnl (inferred from public
+# Tail of the P&L-mismatch note. docs/verification/2026-11-26-demo-pnl-mismatch.md (with its 03.12 addendum): all 11
+# trades flagged among those closed before 03.12 06:11 UTC were funding inside Bybit's closedPnl (inferred from public
 # data), pnl_usd right; later ones are unproven. The count and the cutoff stay in the text, so a reader can tell that a
-# 9th trade is unverified.
+# 12th trade is unverified.
 # One segment with no '; ' inside and <= NOTE_CHARS // 3 of tools/demo_status.py, so its compact cut keeps all of it.
 PNL_MISMATCH_TAIL = (
-    "; P&L у БД ≠ (вихід − вхід)·qty − комісії. 8 угод, закритих до 27.11 22:40 UTC: різниця — фандинг "
+    "; P&L у БД ≠ (вихід − вхід)·qty − комісії. 11 угод, закритих до 03.12 06:11 UTC: різниця — фандинг "
     "(за публічними даними), P&L правильний. Пізніші не доведені: scripts/verify_demo_pnl_mismatch.py"
 )
+
+# Item 569 (docs/reviews/2026-12-05-demo-trader-states.md, findings 3 and 4): two states the demo trader neither checks
+# nor repairs; the fixes belong to execution/, this only names the rows. Copy of execution/demo_trader.py
+# ``UNKNOWN_GRACE_MS`` (analytics/ may not import execution/; pinned equal in tests/test_demo_state_notes.py): an
+# 'unknown' entry whose order the venue still does not know after it is rejected, but ``_resolve_unknown`` runs only on
+# the hourly cycle, so a row older than this waits for that cycle (finding 4).
+UNKNOWN_GRACE_MS = 10 * 60_000
+# ``_complete_entry`` writes ``open`` and then, in the same call, places the target (``_place_target`` writes
+# ``tp_link``), seconds apart; a row younger than this may be in that gap and is not named.
+TARGET_GRACE_MS = 10 * 60_000
+# Tails of the two notes: one segment each with no '; ' inside and <= NOTE_CHARS // 3 of tools/demo_status.py, so its
+# compact cut keeps them whole
+NO_TARGET_TAIL = (
+    "; запасний take-profit позиції (коли лімітку цілі відхилено) журнал не пише, тож ціль може бути на біржі: "
+    "перевірити ціль і стоп на біржі (рев'ю 2026-12-05, знахідка 3)"
+)
+UNKNOWN_TAIL = (
+    "; трейдер розв'язує unknown лише годинним циклом. Старший за годину: цикл його не розв'язав, перевірити лог "
+    "трейдера й ордер на біржі за link id у дужках (рев'ю 2026-12-05, знахідка 4)"
+)
+
+
+def _since(t: Mapping[str, Any]) -> float | None:
+    """The row's time: ``opened_ts`` (the fill of an ``open`` row, the placement of an ``unknown`` one), else its signal
+    bar (an older or hand-edited row; earlier, as in ``stuck_demo``); None without either."""
+    return next((v for k in ("opened_ts", "signal_ts") if (v := _num(t.get(k))) is not None), None)
+
+
+def _age(ms: float) -> str:
+    return f"{ms / 60_000:.0f} хв" if ms < 3_600_000 else f"{ms / 3_600_000:.0f} год"
+
+
+def _aged(
+    trades: Sequence[Mapping[str, Any]],
+    now_ms: int,
+    grace_ms: int,
+    keep: Callable[[Mapping[str, Any]], bool],
+    link: bool = False,
+) -> str | None:
+    """«N — S38 X/USDT:USDT 3 год, …» of the rows ``keep`` accepts whose time (``_since``) is more than ``grace_ms``
+    before ``now_ms``, oldest first; None when there is none. ``link``: append «(link_id)» to a row named by its symbol
+    (a row without a symbol is already named by its link id)."""
+    rows = sorted(
+        ((s, t) for t in trades if keep(t) and (s := _since(t)) is not None and now_ms - s > grace_ms),
+        key=lambda x: (x[0], str(x[1].get("link_id"))),
+    )
+    if not rows:
+        return None
+
+    def name(s: float, t: Mapping[str, Any]) -> str:
+        text = f"{t.get('setup') or '?'} {t.get('symbol') or t.get('link_id')} {_age(now_ms - s)}"
+        return f"{text} ({t['link_id']})" if link and t.get("symbol") and t.get("link_id") else text
+
+    return f"{len(rows)} — {', '.join(name(s, t) for s, t in rows)}"
+
+
+def demo_state_notes(trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[str]:
+    """Item 569: ``open`` rows with no target order in the journal (``tp_link`` empty) and no time exit under way
+    (``exit_ts`` empty), filled more than ``TARGET_GRACE_MS`` ago (finding 3: nobody re-places a lost target), and
+    ``unknown`` rows (the entry order's reply lost or not recorded; the venue may hold no order) placed more than
+    ``UNKNOWN_GRACE_MS`` ago, each with its ``link_id`` (finding 4; nothing else in the tool prints it). An empty
+    ``tp_link`` is not proof of no target: when the venue refuses the target limit the trader sets a position-level
+    take-profit, which the journal does not record. A non-string ``tp_link`` and a non-numeric or zero ``exit_ts`` count
+    as empty (the row is then named: a check rather than silence). Only ``open`` rows: the four closed without
+    ``tp_link`` (21-22.10) predate the target limit. A row without ``opened_ts`` is dated by its signal bar, one with
+    neither time is skipped. Empty list when there is nothing."""
+
+    def no_target(t: Mapping[str, Any]) -> bool:
+        tp = t.get("tp_link")
+        return t.get("status") == "open" and not (isinstance(tp, str) and tp.strip()) and not _num(t.get("exit_ts"))
+
+    notes = []
+    if text := _aged(trades, now_ms, TARGET_GRACE_MS, no_target):
+        notes.append(
+            "демо-угоди open без ордера цілі в журналі (tp_link порожній, виходу за часом нема, вхід понад "
+            f"{TARGET_GRACE_MS // 60_000} хв тому): {text}{NO_TARGET_TAIL}"
+        )
+    if text := _aged(trades, now_ms, UNKNOWN_GRACE_MS, lambda t: t.get("status") == "unknown", link=True):
+        notes.append(
+            "демо-угоди unknown (відповідь на ордер входу загублено або не записано, ордера на біржі може не бути) "
+            f"понад {UNKNOWN_GRACE_MS // 60_000} хв від розміщення: {text}{UNKNOWN_TAIL}"
+        )
+    return notes
 
 
 def demo_notes(rows: Sequence[Mapping[str, Any]], trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[str]:
     """The report's notes on the demo as a whole, in the report's order: three or more setups with «ні» on one side of
-    their band (a systemic cause), the stuck ``open`` trades (``stuck_demo``) and the closed trades whose P&L disagrees
-    with the prices (``demo_pnl_check``). ``rows``: the report's rows (only the demo R rows are read)."""
+    their band (a systemic cause), the stuck ``open`` trades (``stuck_demo``), ``open`` trades with no target order in
+    the journal and aged ``unknown`` entries (``demo_state_notes``) and the closed trades whose P&L disagrees with the
+    prices (``demo_pnl_check``). ``rows``: the report's rows (only the demo R rows are read)."""
     demo_no = [r for r in rows if r["group"] == "demo" and not r["key"].endswith(":fill") and r["verdict"] == NO]
     notes: list[str] = []
     for side in ("нижче", "вище"):
@@ -1776,6 +1923,7 @@ def demo_notes(rows: Sequence[Mapping[str, Any]], trades: Sequence[Mapping[str, 
             + ", ".join(f"{t['setup']} {t['symbol']}" for t in stuck)
             + "; вони не входять у закриті вибірки, тож n демо неповне, доки їх не закрито"
         )
+    notes += demo_state_notes(trades, now_ms)
     bad_pnl = pnl_mismatches(trades)
     if bad_pnl:
         notes.append(

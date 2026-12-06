@@ -196,4 +196,8 @@ async def test_macro_calendar_next_week_not_published_is_still_ok(state):
     env = await call(srv, "macro_calendar", horizon_days=1)
     assert env["ok"] is True and env["data"]["events"] == []
     assert len(env["missing"]) == 1 and env["missing"][0]["provider"] == "forexfactory"
+    assert env["missing"][0]["field"] == "calendar:nextweek" and env["missing"][0]["reason"] == "data_unavailable"
     assert any("no high-impact event" in w for w in env["warnings"])
+    # live 2026-12-03: that 404 showed forexfactory `degraded`; it is "not published yet", not a provider failure
+    h = rt2.health.snapshot()["providers"]["forexfactory"]
+    assert (h["calls"], h["failures"], h["status"]) == (2, 0, "ok")

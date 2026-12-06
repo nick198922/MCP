@@ -1,5 +1,6 @@
 """scripts/common_helpers.py: the read-only SQLite helpers shared by the report scripts and the dashboard."""
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -378,3 +379,108 @@ def test_script_rss_labels_use_the_shared_rss_mb(name, monkeypatch):
         # the removed body: f"<prefix>{resource.getrusage(RUSAGE_SELF).ru_maxrss / 1024:.0f} MB"
         assert mod.rss() == f"{RSS_LABEL[name]}{kib / 1024:.0f} MB"
     assert mod.rss() == f"{RSS_LABEL[name]}51200 MB"
+
+
+# item 561: the verify_pm_* writers store a failed request as {"error": f"{type}: {str(e)[:200]}", <data key>: empty};
+# 200 non-ASCII characters dump as \uXXXX (6 bytes each), far over the old 600-byte "never re-read" shortcut
+LONG_ERR = "ProviderError: polymarket:clob: backend_error: HTTP 503: " + "помилка сервера " * 13
+
+
+def _dump(p: Path, obj: object, **kw) -> Path:
+    p.write_text(json.dumps(obj, **kw))
+    return p
+
+
+def test_needs_fetch_error_record_of_any_size(tmp_path):
+    small = _dump(tmp_path / "s.json", {"error": "TimeoutError: ", "pts": []})
+    big = _dump(tmp_path / "b.json", {"error": LONG_ERR[:200], "pts": {}})
+    compact = _dump(tmp_path / "c.json", {"error": LONG_ERR, "trades": []}, separators=(",", ":"))  # write_json style
+    assert big.stat().st_size > 600 and compact.stat().st_size > 600  # the old code kept both forever
+    assert cmn.needs_fetch(small) and cmn.needs_fetch(big) and cmn.needs_fetch(compact)
+
+
+def test_needs_fetch_keeps_whole_answers_and_reads_only_the_ends(tmp_path, monkeypatch):
+    pts = [{"t": 1_790_000_000 + 60 * i, "p": 0.1} for i in range(500)]
+    q = _dump(tmp_path / "q.json", {"n": 500, "step": 60, "pts": pts})
+    t = _dump(tmp_path / "t.json", {"trades": [{"price": 0.1, "title": "error"} for _ in range(50)]})
+    nested = _dump(tmp_path / "n.json", {"trades": [{"error": "x"}]})  # an "error" key inside the data is not a record
+    empty = _dump(tmp_path / "e.json", {"n": 0, "step": None, "pts": []})
+    assert q.stat().st_size > 10_000
+    read: list[int] = []
+    real_open = Path.open
+
+    class Spy:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def seek(self, *a):
+            return self.f.seek(*a)
+
+        def read(self, n=-1):
+            r = self.f.read(n)
+            read.append(len(r))
+            return r
+
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: Spy(real_open(self, *a, **k)))
+    for p in (q, t, nested, empty):
+        assert not cmn.needs_fetch(p), p.name
+    assert read and max(read) <= 16  # head and tail only, never the whole file
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",  # empty (e.g. disk full while writing)
+        '{"n": 3, "step": 60, "pts": [{"t": 1, "p": 0.1}, {"t": 2',  # cut short
+        '{"n": 60, "step": 60, "pts": [' + ", ".join(['{"t": 1, "p": 0.1}'] * 60)[:-3],  # cut short, > 600 bytes
+        '{"error": "ProviderError: HTTP 503',  # a cut-short error record
+        "null",
+        "[]",
+        "garbage",
+    ],
+    ids=["empty", "truncated", "truncated-large", "truncated-error", "null", "list", "garbage"],
+)
+def test_needs_fetch_damaged_file_is_fetched_again(tmp_path, text):
+    p = tmp_path / "x.json"
+    p.write_text(text)
+    assert cmn.needs_fetch(p)
+
+
+def test_needs_fetch_missing_or_unreadable(tmp_path):
+    assert cmn.needs_fetch(tmp_path / "none.json")
+    assert cmn.needs_fetch(tmp_path)  # a directory: IsADirectoryError is an OSError
+
+
+@pytest.mark.parametrize("name", ["verify_pm_longdated_tail_no", "verify_pm_yes_calibration"])
+def test_pm_scripts_use_the_shared_needs_fetch(name, tmp_path):
+    # both scripts had the same local '_needs_fetch' with the 600-byte shortcut; a long error record written by the
+    # script's own _write is fetched again, a long answer is not
+    mod = __import__(name)
+    assert mod._needs_fetch is cmn.needs_fetch
+    err, ok = tmp_path / "err.json", tmp_path / "ok.json"
+    mod._write(err, {"error": LONG_ERR[:200], "pts": []})
+    mod._write(ok, {"n": 200, "step": 60, "pts": [{"t": 1_790_000_000 + i, "p": 0.1} for i in range(200)]})
+    assert err.stat().st_size > 600 and ok.stat().st_size > 600
+    assert mod._needs_fetch(err) and not mod._needs_fetch(ok)
+
+
+def test_pm_favorites_trades_file_skips_a_long_own_error_record(tmp_path, monkeypatch):
+    # favorites imports _needs_fetch from yes-calibration (review of item 561, note 2): a long {"error": ...} in its own
+    # cache must fall through to the intact yes-calibration file, not be returned as data
+    fav = __import__("verify_pm_favorites")
+    yes = tmp_path / "yes"
+    monkeypatch.setattr(fav, "YES_CACHE", yes)
+    mid, h = "0xabc123", 24
+    own, cal = fav.tpath(tmp_path / "fav", mid, h), fav.yes_tpath(yes, mid, h)
+    fav._write(own, {"error": LONG_ERR[:200], "trades": []})  # the favorites trades stage's error record
+    fav._write(cal, {"trades": [{"price": 0.93, "size": 10.0, "timestamp": 1_790_000_000}]})
+    assert own.stat().st_size > 600
+    assert fav.trades_file(tmp_path / "fav", mid, h) == cal
+    cal.unlink()  # no intact file anywhere: nothing to read, the pair is fetched again
+    assert fav.trades_file(tmp_path / "fav", mid, h) is None

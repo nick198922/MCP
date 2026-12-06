@@ -24,6 +24,7 @@ from tradedesk.analytics.coinalyze_recon import (
     informative_days,
     liquidation_sum_check,
     mismatch_breakdown,
+    pick_by_interval,
     settlement_hours,
     settlements_per_day,
     stale_reference,
@@ -229,6 +230,61 @@ def test_hourly_funding_open_bar_head_and_mismatches():
     # a settlement without a bar
     r = hourly_funding_check([x for x in H_ROWS if x["ts"] != 1794816000], H_SETTLE, H_END, TOL)
     assert r["settlement"]["n"] == 4 and r["settlement"]["without_bar"] == 1 and r["settlement"]["with_bar"] == 3
+
+
+def _switch_4h_to_1h() -> tuple[list[dict], list[tuple[int, float]], int]:
+    """Settlements every 4 h at T0, +4, +8, then every hour at +9, +10, +11 (rates 1e-5, 2e-5, ...); hourly bars
+    T0..+11 h that forward-fill the last settled rate with flat OHLC (the 8 h behaviour)."""
+    t0 = D0
+    hrs = [0, 4, 8, 9, 10, 11]
+    settle = [((t0 + h * HOUR) * 1000 + 3, (k + 1) * 1e-5) for k, h in enumerate(hrs)]
+    rows = []
+    for h in range(12):
+        last = max(k for k, s in enumerate(hrs) if s <= h)
+        r = (last + 1) * 1e-5
+        rows.append({"ts": t0 + h * HOUR, "open": r, "high": r, "low": r, "close": r})
+    return rows, settle, t0 + 12 * HOUR
+
+
+def test_hourly_funding_by_interval_follows_the_settlement_stamps():
+    rows, settle, end = _switch_4h_to_1h()
+    r = hourly_funding_check(rows, settle, end, TOL)
+    assert r["settlements"]["spacing_hours"] == {1: 3, 4: 2}
+    blank = {"settlement_bars": 0, "settlement_close_eq_rate": 0, "fill_bars": 0, "fill_both": 0}
+    assert r["by_interval"] == {
+        1: {**blank, "settlement_bars": 3, "settlement_close_eq_rate": 3},
+        4: {"settlement_bars": 2, "settlement_close_eq_rate": 2, "fill_bars": 6, "fill_both": 6},
+        "unknown": {**blank, "settlement_bars": 1, "settlement_close_eq_rate": 1},  # the first: no previous settlement
+    }
+    s = r["settlement"]
+    assert s["close_eq_rate"] == 6 and s["close_eq_next"] == 0 and s["informative_next"] == 5
+    assert r["fill"]["both"] == 6 and r["hours"]["missing"] == 0
+
+
+def test_hourly_funding_detects_a_one_interval_shift():
+    """Settlement bars that already close at the NEXT settlement's rate are counted, per interval too."""
+    rows, settle, end = _switch_4h_to_1h()
+    nxt = {round(t / 1000 / HOUR) * HOUR: settle[i + 1][1] for i, (t, _) in enumerate(settle[:-1])}
+    shifted = [{**x, "close": nxt[x["ts"]], "high": max(x["open"], nxt[x["ts"]])} if x["ts"] in nxt else x for x in rows]
+    r = hourly_funding_check(shifted, settle, end, TOL)
+    s = r["settlement"]
+    assert s["close_eq_rate"] == 1 and s["close_eq_next"] == 5 and s["informative_close_eq_next"] == 5
+    assert r["by_interval"][1]["settlement_close_eq_rate"] == 1 and r["by_interval"][4]["settlement_close_eq_rate"] == 0
+    assert r["mismatches"]["settlement_close"][0]["next"] == pytest.approx(2e-5)
+
+
+def test_pick_by_interval_ranks_by_volume_and_filters():
+    intervals = {
+        "AAA/USDT:USDT": 4.0, "BBB/USDT:USDT": 4.0, "CCC/USDT:USDT": 4.0, "DDD/USDT:USDT": 1.0,
+        "EEE/USDC:USDC": 4.0, "fff/USDT:USDT": 4.0, "GGG/USDT:USDT": 4.0, "1000HHH/USDT:USDT": 4.0, "III/USDT:USDT": "x",
+    }  # fmt: skip
+    vols = {"AAA/USDT:USDT": 5e6, "BBB/USDT:USDT": 9e6, "CCC/USDT:USDT": None, "DDD/USDT:USDT": 1e9,
+            "EEE/USDC:USDC": 1e10, "fff/USDT:USDT": 1e10, "GGG/USDT:USDT": 2e10, "1000HHH/USDT:USDT": 7e6, "III/USDT:USDT": 1e9}  # fmt: skip
+    got = pick_by_interval(intervals, vols, 4.0, 3, exclude={"GGG/USDT:USDT"})
+    assert [d["base"] for d in got] == ["BBB", "1000HHH", "AAA"]
+    assert got[0] == {"symbol": "BBB/USDT:USDT", "base": "BBB", "hours": 4.0, "quote_volume": 9e6}
+    assert [d["base"] for d in pick_by_interval(intervals, vols, 1.0, 5)] == ["DDD"]
+    assert pick_by_interval(intervals, vols, 8.0, 5) == [] and pick_by_interval(intervals, vols, 4.0, 0) == []
 
 
 def test_hourly_funding_empty_rows():

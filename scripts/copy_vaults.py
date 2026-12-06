@@ -277,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", type=Path, default=DB)
     ap.add_argument("--tg", action="store_true", help="report: send to the demo topic")
     a = ap.parse_args(argv)
-    if a.cmd == "run" and not FLAG.exists() and a.db == DB:
+    if a.cmd == "run" and a.db == DB and not FLAG.exists():
         print(f"off: no {FLAG}")
         return 0
     con = connect(a.db)

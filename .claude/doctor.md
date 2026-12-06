@@ -31,7 +31,7 @@ If nothing can start, say why in two lines and change nothing.
 
 ## 4. Report
 
-Your final answer goes to the owner's Telegram as is: Ukrainian, read on a phone, at most 10 short lines. Structured, never a wall of text (owner, 2026-11-02): these blocks, a bold label each, one fact per bullet (`•`), no paragraphs:
+Your final answer goes to the owner's Telegram as is: Ukrainian, read on a phone, at most 10 short lines. Structured, never a wall of text (owner, 2026-11-02); no filler (owner 06.12): no opening phrase, no restating the task, no closing recap; the first line is the outcome, a caveat only when it changes what the owner should do.: these blocks, a bold label each, one fact per bullet (`•`), no paragraphs:
 
 **Що сталося:** one line.
 **Причина:** one or two bullets.

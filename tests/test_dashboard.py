@@ -4490,3 +4490,27 @@ def test_icon_files_exist_for_public_routes():
     for name in db.ICONS.values():
         data = (db.BRAND / name).read_bytes()
         assert data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_loopback_pass_needs_the_same_os_user(tmp_path):
+    """Break-in test 06.12: the agents' OS user (tdagent) must not get the keyless loopback pass."""
+    key = "k" * 32
+    loop = [("Host", "127.0.0.1:8090")]
+    assert db.access("127.0.0.1", loop, "", key, same_user=False) == "deny"
+    assert db.access("127.0.0.1", loop, f"k={key}", key, same_user=False) == "set"  # the key still works
+    table = tmp_path / "tcp"
+    table.write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 0100007F:1F9A 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002        0 11 1\n"
+        "   1: 0100007F:1F9A 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1002        0 12 1\n"
+        "   2: 0100007F:D431 0100007F:1F9A 01 00000000:00000000 00:00000000 00000000  1003        0 13 1\n"
+    )
+    assert db.loopback_peer_uid(0xD431, 8090, (str(table),)) == 1003  # the client end, not the server's own socket
+    assert db.loopback_peer_uid(0xD432, 8090, (str(table),)) is None
+    assert db.loopback_peer_uid(0xD431, 8090, (str(tmp_path / "missing"),)) is None
+
+
+def test_handler_headers_hide_version_and_forbid_framing():
+    assert "Python" not in db._Handler.server_version + db._Handler.sys_version
+    src = Path(db.__file__).read_text(encoding="utf-8")
+    assert "frame-ancestors 'none'" in src and 'path.lstrip("/\\\\")' in src

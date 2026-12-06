@@ -541,10 +541,14 @@ KEEP_AWAKE=()
 command -v caffeinate >/dev/null 2>&1 && KEEP_AWAKE=(caffeinate -i)
 CACHE_DIR="${TRADEDESK_AGENTS_CACHE_DIR:-$HOME/.cache/tradedesk-agents}"
 mkdir -p "$CACHE_DIR"
+# With TRADEDESK_AGENTS_USER (step 32 sets it for the loop's service) the agents run as their own OS user, which cannot
+# read the server's secrets; this script, the git work in the clone, Telegram and the PRs stay with tradedesk.
+CLAUDE_BIN="$REPO/scripts/claude_run.sh"
+[[ -n "${TRADEDESK_AGENTS_USER:-}" ]] && CLAUDE_BIN="$REPO/scripts/claude_as_agent.sh"
 T0="$(date +%s)"
 U0="$(usage_now)"
 set +e
-${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} perl -e 'alarm shift; exec @ARGV' "${TRADEDESK_AGENTS_MAX_SECONDS:-18000}" "${TRADEDESK_CLAUDE_BIN:-$REPO/scripts/claude_run.sh}" -p "$PROMPT" --permission-mode dontAsk \
+${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} perl -e 'alarm shift; exec @ARGV' "${TRADEDESK_AGENTS_MAX_SECONDS:-18000}" "${TRADEDESK_CLAUDE_BIN:-$CLAUDE_BIN}" -p "$PROMPT" --permission-mode dontAsk \
   --model "${TRADEDESK_AGENTS_COORDINATOR_MODEL:-sonnet}" --add-dir "$CACHE_DIR" \
   --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" | tee -a "$SUMMARY"
 rc=${PIPESTATUS[0]}

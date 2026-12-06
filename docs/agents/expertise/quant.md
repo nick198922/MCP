@@ -13,7 +13,8 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - Symbol lists come from `um_symbols()` and `spot_symbols()`.
 - Binance premium-index and mark-price klines: `um_premium_index_monthly`, `um_premium_index_daily` and `um_mark_price_monthly` in `binance_vision.py`.
 - Binance 5-minute OI and long/short archive (`metrics`): `um_metrics_daily(sym, day)`, `um_metrics_ratios_daily` and `parse_metrics_zip`. It is documented in `docs/knowledge/data-sources.md`, including a `create_time` semantics change around 2024-03-04 and empty top-trader columns in most files from 2022.
-- Binance depth archive: `um_book_depth_daily`.
+- Binance depth archive: `um_book_depth_daily`. Daily features of the top-200 are cached in `~/.cache/tradedesk-agents/market_makers_depth/depth/<SYM>/<YYYY-MM>.json` (`n_snap`, `d1`/`d2` mean AND `d1_med`/`d2_med` median, ±1/±2 % only, no ±0.2 %): 2023-01…2024-04 and 2024-09…2026-09; 2024-05…08 missing (count 06.12, `docs/verification/2026-12-06-oi-depth-fragility-count.md`). `universe.json` there: point-in-time top-200, 648 members.
+- Metrics coverage without downloading: `list_dir(f"data/futures/um/daily/metrics/{s}/", max_pages=20)` per symbol (max 2 287 dates, BTC); files come at ≈ 21/s with 16 workers. Joint loader universe × depth × klines × listing and placebo-score MDE: `Joint` and `power` in `scripts/verify_oi_depth_fragility.py`.
 - Live Binance candles in a window: `rt.binance_futures.klines_range(sym, interval, start_ms, end_ms, max_pages=4)` in `providers/binance_futures.py`. It pages 1500 bars per request (`KLINES_PAGE`). `premium_index_klines_range` works the same way.
 - Binance OI and long/short, recent only: `rt.binance_futures.open_interest_hist(sym, period, limit)` and `long_short_account_ratio`.
 - Other exchanges' candles, funding and OI, through ccxt in `providers/exchanges.py`:
@@ -95,6 +96,7 @@ The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
   - Trades after the reference time `t_ref` counted in the entry window (the same file, item 4).
   - A look-ahead test that checks independence from bars after the exit instead of after the entry (`docs/reviews/2026-10-15-listing-drift.md`, item 6).
   - Unclear point timestamps in `/prices-history` (`docs/reviews/2026-10-15-idea-triage-4.md`).
+- Ratio features: F = ln(OI/depth) = L − G with L = ln(OI/turnover), G = ln(depth/turnover), so controlling both L and G leaves F nothing; test F in two models (L or G as control, intersection-union), as registered in `docs/ideas/IDEA-20261206-oi-depth-fragility.md`.
 - Power gate failed (MDE far above the plausible effect). Compute SD, ICC and MDE with clusters before any means. Example: `docs/reviews/2026-10-15-listing-drift.md` (verdict `inconclusive`, MDE 7.25 percentage points against a 5-point gate).
 - Clustering and overlap: entries across symbols are synchronous within a day, so cluster by calendar day and show results without the squeeze days (2025-10-10/11). Example: `docs/reviews/2026-10-15-idea-triage-4.md`, item 6.
 - Costs and execution not modeled. Fees taken "from memory", no bid/ask spread, a short filled at the mark. Example: `docs/reviews/2026-10-14-dated-basis.md`, item 6. Say whether a return is on notional or on capital. See also `docs/reviews/2026-10-15-event-day-straddle.md`, item 8.

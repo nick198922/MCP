@@ -148,8 +148,9 @@ class BookWallsJob:
         """Walls, then minute rows. Each buffer is emptied in place as soon as its insert returns (the walls move to
         ``stored``), so a cancel or an error in the depth write, or in any later await, never makes the run's finally
         insert the same walls again (book_wall_event has no unique key, item 537); walls whose insert failed stay
-        buffered for that retry. Minute rows are keyed (venue, symbol, ts) and written with REPLACE, so retrying them
-        cannot duplicate. A cancel landing in the walls' commit itself could still store them twice (rare, shutdown only).
+        buffered for that retry. Minute rows are keyed (venue, symbol, ts); a second row for a stored minute adds its
+        counters (a restart inside the minute), so a cancel landing in either commit itself could count a minute's tallies
+        twice or store walls twice (rare, shutdown only).
         """
         assert rt.store is not None
         n = await rt.store.insert_book_wall_events(events)

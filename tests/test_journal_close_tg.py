@@ -262,3 +262,14 @@ def test_main_prints_the_reply(journal_db, capsys):
     tid = add(journal_db, symbol="ETH", side="long", size=1.0, entry=2400.0, stop=2350.0)
     assert jc.main([f"--text=/close {tid} 2450", "--db", str(journal_db)]) == 0
     assert f"угода #{tid}" in capsys.readouterr().out
+
+
+def test_an_option_closed_after_expiry_is_dated_at_the_expiry(journal_db):
+    """Critic bench 06.12: dating the close of a long-expired option «now» put old losses into today's rules (day stop,
+    48 h pause, the week's report). It closes at its delivery time (08:00 UTC)."""
+    tid = add(journal_db, symbol="BTC-16OCT26-90000-C", side="long", size=0.1, entry=800.0, tags=["option"])
+    jc.handle(f"/close {tid} 0", journal_db, NOW)
+    assert row(journal_db, tid)["closed_ts"] == int(datetime(2026, 10, 16, 8, tzinfo=UTC).timestamp())
+    live = add(journal_db, symbol="BTC-27NOV26-90000-C", side="long", size=0.1, entry=800.0, tags=["option"])
+    jc.handle(f"/close {live} 900", journal_db, NOW)
+    assert row(journal_db, live)["closed_ts"] == int(NOW)  # not expired yet: closed now

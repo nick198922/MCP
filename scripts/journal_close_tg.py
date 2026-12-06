@@ -142,7 +142,8 @@ async def close_trade(db_path: Path, close: dict[str, Any], exit_raw: str, now: 
             return {"error": "not_open", "status": row["status"]}
         if row["side"] not in ("long", "short"):
             return {"error": "bad_side"}
-        is_opt = rc.option_expiry_ts(row["symbol"]) is not None
+        expiry = rc.option_expiry_ts(row["symbol"])
+        is_opt = expiry is not None
         exit_ = float(close["exit"])
         if exit_ <= 0 and not is_opt:
             return {"error": "bad_number"}  # only an option can expire worthless
@@ -153,7 +154,9 @@ async def close_trade(db_path: Path, close: dict[str, Any], exit_raw: str, now: 
         r_val = None if is_opt else r_multiple(row["side"], float(row["entry"]), row.get("stop"), exit_)
         closed = {
             **row,
-            "closed_ts": int(now),
+            # An option closed after its expiry closed at the expiry: dating it now would put an old loss into today's
+            # rules (day stop, 48 h pause, the week's report; critic bench 06.12).
+            "closed_ts": int(min(now, expiry)) if expiry is not None else int(now),
             "status": "closed",
             "exit": exit_,
             "outcome": outcome_of(net),

@@ -1874,15 +1874,22 @@ class Store:
         return len(payload)
 
     async def insert_book_depth(self, rows: list[Mapping[str, Any]]) -> int:
-        """Minute depth rows into ``book_depth_minute``; a row for a minute already stored replaces it."""
+        """Minute depth rows into ``book_depth_minute``. A minute already stored (the collector restarted inside it) keeps
+        its first book state and adds the new row's ``gaps`` and ``short_walls``: replacing it lost the counts of the
+        earlier stretch (critic bench 06.12; the walls test reads these counters)."""
         if not rows:
             return 0
         payload = [tuple(r.get(c) for c in self.BOOK_DEPTH_COLUMNS) for r in rows]
         async with self._write():
             await self.conn.executemany(
-                "INSERT OR REPLACE INTO book_depth_minute (venue, symbol, ts, mid, spread, bid_05, bid_1, bid_2, ask_05,"
+                "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, bid_05, bid_1, bid_2, ask_05,"
                 " ask_1, ask_2, bid_view, ask_view, walls_bid, walls_ask, gaps, short_walls)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT (venue, symbol, ts) DO UPDATE SET"
+                " gaps = CASE WHEN gaps IS NULL AND excluded.gaps IS NULL THEN NULL"
+                " ELSE COALESCE(gaps, 0) + COALESCE(excluded.gaps, 0) END,"
+                " short_walls = CASE WHEN short_walls IS NULL AND excluded.short_walls IS NULL THEN NULL"
+                " ELSE COALESCE(short_walls, 0) + COALESCE(excluded.short_walls, 0) END",
                 payload,
             )
         return len(payload)

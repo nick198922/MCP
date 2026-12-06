@@ -555,10 +555,17 @@ async def test_store_writes_and_reads_walls_depth_and_stream_hours(tmp_path):
         assert len(got) == 1 and got[0]["size_end"] is None and got[0]["reason"] == "withdrawn"
         assert [e["venue"] for e in await s.book_wall_events(since_ms=T0 + 7000)] == ["binanceusdm"]
         row = dict.fromkeys(Store.BOOK_DEPTH_COLUMNS, 0.0) | {"venue": "bybit", "symbol": "BTCUSDT", "ts": T0 // 1000, "mid": 100.0}
-        await s.insert_book_depth([row])
-        await s.insert_book_depth([row | {"mid": 101.0}])  # the same minute again: replaced
+        await s.insert_book_depth([row | {"gaps": 3, "short_walls": 7}])
+        # The collector restarted inside the minute: the first book state stays, the counters add up (critic bench
+        # 06.12: REPLACE turned gaps 3 / short_walls 7 into 1 / 0).
+        await s.insert_book_depth([row | {"mid": 101.0, "gaps": 1, "short_walls": 0}])
         (d,) = await s.book_depth_rows()
-        assert d["mid"] == 101.0
+        assert (d["mid"], d["gaps"], d["short_walls"]) == (100.0, 4, 7)
+        none = row | {"symbol": "ETHUSDT", "gaps": None, "short_walls": None}
+        await s.insert_book_depth([none])
+        await s.insert_book_depth([none])
+        e = [r for r in await s.book_depth_rows() if r["symbol"] == "ETHUSDT"][0]
+        assert (e["gaps"], e["short_walls"]) == (None, None)  # unknown stays unknown, not 0
         h = {T0 // 1000: {"connected_s": 10.0, "frames": 3, "rows": 2, "failures": 1, "reconnects": 0}}
         assert await s.add_book_stream_hours("bybit:book", h) == 1
         await s.add_book_stream_hours("bybit:book", h)

@@ -43,11 +43,16 @@ from tg_send import load_env, send  # noqa: E402
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 REVIEW_DIR = Path(os.environ.get("TRADEDESK_REVIEW_DIR") or Path.home() / "tradedesk-review")
+
+
 # The units run with systemd's short PATH (no ~/.local/bin): uv by its full path (the fixer failed with
 # FileNotFoundError 'uv' on PR #1870, 06.12).
-UV = os.environ.get("TRADEDESK_UV_BIN") or next(
-    (str(p) for p in (Path.home() / ".local" / "bin" / "uv",) if p.exists()), shutil.which("uv") or "uv"
-)
+def uv_bin() -> str:
+    """uv: TRADEDESK_UV_BIN, else ~/.local/bin/uv when it exists (the server), else the one on PATH (CI)."""
+    local = Path.home() / ".local" / "bin" / "uv"
+    return os.environ.get("TRADEDESK_UV_BIN") or (str(local) if local.exists() else shutil.which("uv") or "uv")
+
+
 FIX_DIR = Path(os.environ.get("TRADEDESK_REVIEW_FIX_DIR") or Path.home() / "tradedesk-review-fix")
 INSTRUCTIONS = REPO_DIR / ".claude" / "trader-review.md"
 CLAUDE = os.environ.get("TRADEDESK_CLAUDE_BIN", str(REPO_DIR / "scripts" / "claude_run.sh"))  # login or backup token
@@ -347,13 +352,13 @@ def commit_and_push(cwd: Path, ref: str, message: str, push_url: str | None = No
         return "failed", f"зачеплено заборонене: {', '.join(bad[:3])}"
     py = [f for f in changed if f.endswith(".py") and (cwd / f).is_file()]
     if py:
-        sh(UV, "run", "ruff", "format", "-q", *py)
-    lint = sh(UV, "run", "ruff", "check", ".")
+        sh(uv_bin(), "run", "ruff", "format", "-q", *py)
+    lint = sh(uv_bin(), "run", "ruff", "check", ".")
     if lint.returncode:
         return "failed", "ruff: " + (lint.stdout or lint.stderr)[-300:]
     tests = [f for f in py if f.startswith("tests/")]
     if tests:
-        run = sh(UV, "run", "--extra", "dev", "pytest", "-q", "-x", *tests)
+        run = sh(uv_bin(), "run", "--extra", "dev", "pytest", "-q", "-x", *tests)
         if run.returncode:
             return "failed", "тести: " + (run.stdout or run.stderr).strip()[-300:]
     sh("git", "add", "-A", check=True)
@@ -410,7 +415,7 @@ def fix(
         save()
         cwd = fix_checkout(ref, seen["sha"])
         try:
-            subprocess.run([UV, "sync", "-q", "--extra", "dev"], cwd=cwd, capture_output=True, timeout=SYNC_SECONDS)
+            subprocess.run([uv_bin(), "sync", "-q", "--extra", "dev"], cwd=cwd, capture_output=True, timeout=SYNC_SECONDS)
         except subprocess.TimeoutExpired:
             pass  # the fixer's own `uv run` syncs what is missing
         answer, ok = ask(fix_prompt(pr, seen.get("review", "")), cwd)

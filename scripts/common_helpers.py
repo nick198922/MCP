@@ -9,7 +9,9 @@ Long verification runs log their peak memory with ``rss_mb``; their per-file JSO
 
 from __future__ import annotations
 
+import itertools
 import json
+import os
 import resource
 import sqlite3
 import urllib.parse
@@ -66,13 +68,23 @@ def read_json(p: Path) -> Any:
     return json.loads(p.read_text())
 
 
+_TMP_SEQ = itertools.count()  # next() on it is atomic under the GIL: threads of one process get distinct numbers
+
+
 def write_json(p: Path, obj: Any) -> None:
     """Write ``obj`` to ``p`` as compact JSON (``,`` / ``:`` separators) atomically: ``p``'s directory is created if
-    needed, the text goes to ``p.with_suffix('.tmp')`` first and is then renamed over ``p``."""
+    needed, the text goes to a temp file ``<stem>.<PID>.<counter>.tmp`` beside ``p`` (never matches a ``*.json`` glob)
+    and is then renamed over ``p``. The name is unique per process and per call, so two processes (or threads) writing
+    the same ``p`` do not share one temp file: the last rename wins and neither fails. On any error the temp file is
+    removed and the exception goes on to the caller."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, separators=(",", ":")))
-    tmp.replace(p)
+    tmp = p.with_name(f"{p.stem}.{os.getpid()}.{next(_TMP_SEQ)}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, separators=(",", ":")))
+        tmp.replace(p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # unique names would otherwise pile up
+        raise
 
 
 _ERROR_HEAD = b'{"error":'

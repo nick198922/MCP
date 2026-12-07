@@ -1,8 +1,10 @@
 """scripts/common_helpers.py: the read-only SQLite helpers shared by the report scripts and the dashboard."""
 
+import asyncio
 import json
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -184,13 +186,14 @@ def test_write_json_is_compact_atomic_and_makes_the_directory(tmp_path):
     cmn.write_json(p, obj)
     # byte for byte what the local 'wr' copies wrote: json.dumps with (",", ":") separators, ensure_ascii on
     assert p.read_text() == '{"k":[1,2.5,null],"s":"\\u00e9","n":{"z":true}}'
-    assert sorted(f.name for f in p.parent.iterdir()) == ["x.json"]  # the x.tmp file was renamed over x.json
+    assert sorted(f.name for f in p.parent.iterdir()) == ["x.json"]  # the temp file was renamed over x.json
     cmn.write_json(p, [3])  # overwrites
     assert p.read_text() == "[3]"
     assert cmn.read_json(p) == [3]
 
 
-def test_write_json_tmp_name_replaces_the_suffix(tmp_path, monkeypatch):
+def test_write_json_tmp_name_carries_the_pid_and_a_counter(tmp_path, monkeypatch):
+    # item 584: was p.with_suffix(".tmp"), one name for every process writing p
     seen = []
     real = Path.replace
 
@@ -199,8 +202,93 @@ def test_write_json_tmp_name_replaces_the_suffix(tmp_path, monkeypatch):
         return real(self, target)
 
     monkeypatch.setattr(Path, "replace", spy)
+    monkeypatch.setattr(cmn.os, "getpid", lambda: 4242)
     cmn.write_json(tmp_path / "x.json", {})
-    assert seen == [("x.tmp", "x.json")]  # Path.with_suffix(".tmp"), as the copies did
+    cmn.write_json(tmp_path / "x.json", {})
+    (a, ta), (b, tb) = seen
+    assert ta == tb == "x.json"
+    assert a.startswith("x.4242.") and a.endswith(".tmp") and b.startswith("x.4242.") and b.endswith(".tmp")
+    assert a != b  # the counter differs between two calls of one process
+    assert [f.name for f in tmp_path.glob("*.json")] == ["x.json"]  # what the cache readers glob
+
+
+def test_write_json_two_writers_on_the_same_file_both_finish(tmp_path, monkeypatch):
+    # two processes (or threads) write the same cache file: write A, write B, rename A, rename B. With one shared
+    # 'x.tmp' the second rename found it gone (FileNotFoundError) and B's writer died
+    barrier = threading.Barrier(2, timeout=10)
+    real = Path.replace
+
+    def held(self, target):
+        barrier.wait()  # both temp files are written before either is renamed
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "replace", held)
+    p = tmp_path / "c" / "x.json"
+    errors = []
+
+    def run(obj):
+        try:
+            cmn.write_json(p, obj)
+        except Exception as e:  # noqa: BLE001 - collected and asserted below
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(obj,)) for obj in ({"w": "a"}, {"w": "b"})]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert errors == []
+    assert cmn.read_json(p) in ({"w": "a"}, {"w": "b"})  # whole, from one writer
+    assert sorted(f.name for f in p.parent.iterdir()) == ["x.json"]  # no temp file left behind
+
+
+@pytest.mark.parametrize("fail", ["write_text", "replace"])
+def test_write_json_failed_write_removes_its_temp_file(tmp_path, monkeypatch, fail):
+    def boom(self, *a, **k):
+        if fail == "write_text":
+            with Path.open(self, "w") as f:
+                f.write("{")  # a partial temp file, as a full disk leaves it
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, fail, boom)
+    p = tmp_path / "d" / "x.json"
+    with pytest.raises(OSError, match="disk full"):
+        cmn.write_json(p, {"k": 1})
+    assert list(p.parent.iterdir()) == []  # neither x.json nor a temp file
+
+
+WR_ALIASED = [  # item 584: byte-identical local 'wr' copies (mkdir + compact JSON via with_suffix(".tmp")) replaced
+    "verify_course_s14_ema",  # s1.wr / s14.wr in the course scripts
+    "verify_funding_crowding",  # fc.wr in the cross-section scripts
+    "verify_listing_drift",
+    "verify_news_events",  # v0.wr in verify_news_events_0b / 0c / 0d, verify_market_makers_news
+]
+
+
+@pytest.mark.parametrize("name", WR_ALIASED)
+def test_scripts_write_through_the_shared_write_json(name):
+    mod = __import__(name)
+    assert mod.wr is cmn.write_json  # the name stays a module attribute for the scripts that call it from here
+
+
+def test_inline_temp_writes_now_go_through_write_json(tmp_path, monkeypatch):
+    # item 584: the inline mkdir + compact dump + with_suffix(".tmp") rename in verify_session_stop_hunt.fetch and
+    # verify_tradfi_offhours_reopen.Fetcher.one became write_json
+    vssh, vtor = __import__("verify_session_stop_hunt"), __import__("verify_tradfi_offhours_reopen")
+    assert vssh.write_json is cmn.write_json
+    calls = []
+    real = cmn.write_json
+    monkeypatch.setattr(cmn, "write_json", lambda p, obj: (calls.append(p.name), real(p, obj)))
+    path = tmp_path / "k" / "SPY" / "2025-01.json"
+
+    async def go():
+        return [[1, 2.5]]
+
+    fx = vtor.Fetcher()
+    asyncio.run(fx.one(path, go))
+    assert calls == ["2025-01.json"] and fx.done == 1
+    assert path.read_text() == "[[1,2.5]]"
+    assert sorted(f.name for f in path.parent.iterdir()) == ["2025-01.json"]
 
 
 def test_read_json_roundtrip_and_errors(tmp_path):

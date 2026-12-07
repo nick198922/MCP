@@ -48,6 +48,7 @@ SAFE_CALLS = frozenset(
         *("namedtuple", "collections.namedtuple", "defaultdict", "TypeVar", "field", "dataclasses.field", "Decimal"),
         *("np.datetime64", "sys.path.insert", "sys.path.append", "os.environ.get", "os.getenv"),
         *("argparse.ArgumentParser", "threading.Lock", "threading.RLock"),
+        "itertools.count",  # item 584: the temp-name counter of common_helpers.write_json
     }
 )
 # Method names that are pure on whatever they are called on (Path, str, dict, datetime, an ArgumentParser).

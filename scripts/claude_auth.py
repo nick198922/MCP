@@ -33,7 +33,9 @@ LOG_DIR = Path(os.environ.get("TRADEDESK_AGENTS_LOG_DIR", HOME / ".local" / "sta
 STATE = LOG_DIR / "claude-auth.json"
 TG_SEND = Path(__file__).resolve().parent / "tg_send.py"
 
-LOGIN_WARN_DAYS = 3  # warn this many days before the login ends
+# Warn this many days before `loginExpiresAt`: the CLI says the sign-in may end up to 3 days before that date
+# ("can end at any time from now until 2026-12-10", server logs of 2026-12-07), and the owner needs 3 days on top.
+LOGIN_WARN_DAYS = 7
 LOGIN_MARGIN = dt.timedelta(minutes=10)  # a login this close to its end counts as ended (a job may run for hours)
 TOKEN_DAYS = 365  # `claude setup-token` lifetime
 TOKEN_WARN_DAYS = 14
@@ -90,12 +92,13 @@ def alerts(logged_in: bool, end: dt.datetime | None, tok_end: dt.datetime | None
         out.append(("login-ended", f"🔑 **Логін Claude на сервері сплив.** {tail}\nЩо зробити: {HOW_TO_LOGIN}."))
     elif end is not None and end - now <= dt.timedelta(days=LOGIN_WARN_DAYS):
         days = max(0, (end - now).days)
-        out.append(
-            (
-                "login-soon",
-                f"🔑 **Логін Claude на сервері спливає {kyiv(end)}** (за Києвом, через {days} дн.). Коли зручно: {HOW_TO_LOGIN}.",
-            )
+        text = (
+            f"🔑 **Логін Claude на сервері спливає {kyiv(end)}** (за Києвом, через {days} дн.), "
+            f"може й на 3 дні раніше. Що зробити: {HOW_TO_LOGIN}."
         )
+        if not token_ok:
+            text += "\nЗапасного токена немає: `bash scripts/server/claude-token.sh` у тій самій сесії."
+        out.append(("login-soon", text))
     if tok_end is not None and tok_end - now <= dt.timedelta(days=TOKEN_WARN_DAYS):
         word = "сплив" if tok_end <= now else f"спливає {kyiv(tok_end)}"
         out.append(

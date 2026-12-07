@@ -1,6 +1,9 @@
 import json
+import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -643,6 +646,68 @@ def test_refuse_alerts_before_marking_the_posts(tmp_path, monkeypatch):
     monkeypatch.setattr(tg_send, "send", broken_send)
     assert cw.run_one("analyze", "DataHawks", False) is False
     assert [p["status"] for p in cw.all_posts("DataHawks")] == ["new"]
+
+
+def test_refuse_saves_the_status_past_a_planted_temp_directory(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 12 (the critic's probe): the analyser made a directory at the
+    # fixed temp name post.tmp, save_json failed after the alert, the posts stayed `new` and the batch was analysed again
+    calls = []
+
+    def analyser(text, dirs):
+        calls.append(1)
+        for d in dirs[0].iterdir():  # live_dir(channel), passed to claude -p with --add-dir
+            if (d / "post.json").exists():
+                (d / "post.tmp").mkdir(exist_ok=True)
+                (d / "post.json.tmp").mkdir(exist_ok=True)
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-s.md").symlink_to(tmp_path)  # any refusal trigger
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "120000 docs/library/LIB-s.md")
+    assert len(calls) == 1
+    post_dir = cw.live_dir("DataHawks") / str(cw.all_posts("DataHawks")[0]["id"])
+    assert (post_dir / "post.tmp").is_dir()  # the plant is still there: the save went around it
+    assert not [f.name for f in post_dir.iterdir() if f.name.endswith(".tmp") and f.is_file()]  # no temp file left
+
+
+def test_save_json_removes_its_temp_file_when_the_write_fails(tmp_path):
+    target = tmp_path / "post.json"
+    target.mkdir()  # os.replace onto a directory fails
+    with pytest.raises(OSError):
+        cw.save_json(target, {"status": "refused"})
+    assert [f.name for f in tmp_path.iterdir()] == ["post.json"]
+
+
+@pytest.mark.parametrize(("umask", "mode"), [(0o002, 0o664), (0o022, 0o644)])
+def test_save_json_gives_the_file_the_umask_mode_not_0600(tmp_path, umask, mode):
+    # review round 4, item 15: mkstemp makes 0600, and on the server the group bits are the ACL mask,
+    # so 0600 would hide post.json / state.json from tdagent; the old write_text gave 0666 & ~umask
+    old = os.umask(umask)
+    try:
+        cw.save_json(tmp_path / "post.json", {"status": "new"})
+        cw.save_json(tmp_path / "post.json", {"status": "done"})  # the rewrite of an existing file too
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "post.json").stat().st_mode) == mode
+
+
+def test_analyser_may_not_edit_or_write_the_live_folders(tmp_path, monkeypatch):
+    # item 12, the extra guard: the analyser only reads the posts; the script keeps their status there
+    monkeypatch.setattr(cw, "PRIVATE", tmp_path)
+    seen = {}
+
+    def fake_run(cmd, **k):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"result": "ok"}', stderr="")
+
+    monkeypatch.setattr(cw.subprocess, "run", fake_run)
+    assert cw.ask_claude("x", [cw.live_dir("qivty")]) == ("ok", True)
+    denied = seen["cmd"][seen["cmd"].index("--disallowedTools") + 1 :]
+    for channel in ("DataHawks", "qivty"):
+        for tool in ("Edit", "Write"):
+            assert f"{tool}(/{cw.live_dir(channel)}/**)" in denied and f"{tool}(//" in f"{tool}(/{cw.live_dir(channel)}/**)"
+    assert set(cw.DENIED) <= set(denied) and not set(cw.ALLOWED) & set(denied)
 
 
 def test_analyze_commits_plain_library_files(tmp_path, monkeypatch):

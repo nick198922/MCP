@@ -40,6 +40,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Iterator
@@ -278,10 +279,24 @@ def load_json(path: Path, default):
 
 
 def save_json(path: Path, data) -> None:
+    """Atomic write through a temp file with an unpredictable name: a directory the analyser planted at a fixed name
+    (it may write in the live folder) cannot make the save of a `refused` or `done` status fail.
+
+    mkstemp creates the file as 0600; it gets the mode a plain open() would give (0666 & ~umask), because on the
+    server the group bits become the ACL mask and 0600 would cut tdagent off the live folders (step 32)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        umask = os.umask(0)  # read it; the script is single-threaded, so the swap is not observable
+        os.umask(umask)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o666 & ~umask)
+            f.write(json.dumps(data, ensure_ascii=False, indent=1))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def export_last_id(channel: str) -> int:
@@ -603,11 +618,19 @@ def prompt(posts: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def denied_tools() -> list[str]:
+    """DENIED plus the live folders of the watched channels: the analyser only reads the posts (Read, show), while the
+    script keeps their status there. mkdir and cp (Bash(cp:*), see the BACKLOG item) are not covered by these rules:
+    a file written elsewhere can still be copied into live/; save_json does not depend on them."""
+    live = [f"{tool}(/{live_dir(c)}/**)" for c in dict.fromkeys([*WATCHED, *CHANNELS]) for tool in ("Edit", "Write")]
+    return [*DENIED, *live]
+
+
 def ask_claude(text: str, extra_dirs: list[Path]) -> tuple[str, bool]:
     cmd = [CLAUDE, "-p", text, "--output-format", "json", "--permission-mode", "acceptEdits", "--model", MODEL]
     for d in extra_dirs:
         cmd += ["--add-dir", str(d)]
-    cmd += ["--allowedTools", *ALLOWED, "--disallowedTools", *DENIED]
+    cmd += ["--allowedTools", *ALLOWED, "--disallowedTools", *denied_tools()]
     env = {**os.environ, "PATH": f"{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
     try:
         run = subprocess.run(cmd, cwd=WATCH_DIR, capture_output=True, text=True, timeout=CLAUDE_MAX_S, env=env)

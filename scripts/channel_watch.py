@@ -487,16 +487,20 @@ def read_usage() -> dict | None:
 
 
 # The analyser writes in the watch clone, where the script then runs git. Command-line -c beats the repository config:
-# no hooks, no fsmonitor, no commit signing (gpg.program), no global attributes file. The rest of .git/ that runs code
-# (filter.*, credential.helper, core.sshCommand, include.path, url.*.insteadOf, info/attributes) is reset by
-# prepare_clone() before each run and compared after the analyser; ~/.gitconfig is not covered (BACKLOG, Bash(cp:*)).
+# no hooks, no fsmonitor, no commit signing (gpg.program), no global attributes file, no replace refs (a planted
+# refs/replace/<sha>, loose or in packed-refs, made `cat-file -t/-s` see another object than the one pushed). The rest
+# of .git/ that runs code (filter.*, credential.helper, core.sshCommand, include.path, url.*.insteadOf, info/attributes)
+# is reset by prepare_clone() before each run and compared after the analyser; ~/.gitconfig is not covered (BACKLOG,
+# Bash(cp:*)).
 GIT_SAFE = [
     *("-c", "core.hooksPath=/dev/null"),
     *("-c", "core.fsmonitor=false"),
     *("-c", "commit.gpgsign=false"),
     *("-c", "core.attributesFile=/dev/null"),
+    *("-c", "core.useReplaceRefs=false"),
 ]
-GIT_PLANTS = ("info/attributes", "commondir", "hooks")  # read by git from .git/ besides config; none is needed here
+# read by git from .git/ besides config; none is needed here (refs/replace is also ignored through GIT_SAFE)
+GIT_PLANTS = ("info/attributes", "commondir", "hooks", "refs/replace")
 
 
 def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
@@ -571,10 +575,14 @@ def unsafe_staged() -> list[str]:
         if len(fields) < 2 or fields[1] not in SAFE_MODES:
             out.append(f"{fields[1] if len(fields) > 1 else '?'} {path}")
         elif fields[1] != "000000" and len(fields) > 3:
-            try:  # the staged blob (the index side of the diff); a missing object must refuse, not raise past refuse()
-                size = int(git("cat-file", "-s", f"{fields[3]}^{{blob}}"))
+            try:  # the staged object (the index side of the diff); a missing one must refuse, not raise past refuse()
+                kind = git("cat-file", "-t", fields[3])  # by type, not ^{blob}: that peels a tag to the blob it wraps
+                size = int(git("cat-file", "-s", fields[3])) if kind == "blob" else 0
             except (subprocess.CalledProcessError, ValueError):
                 out.append(f"{fields[1]} {path} (staged blob unreadable)")
+                continue
+            if kind != "blob":
+                out.append(f"{fields[1]} {path} (staged object is a {kind}, not a blob)")
                 continue
             total += size
             if size > MAX_BLOB_BYTES:

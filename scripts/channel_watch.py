@@ -536,8 +536,48 @@ def prepare_clone(branch: str) -> tuple[bytes | None, list[str]]:
     reset_git_state(url)
     git("fetch", "-q", "origin", "main")
     git("checkout", "-q", "-f", "-B", branch, "origin/main")
-    git("clean", "-fdxq")
+    git("clean", "-ffdxq")  # the second -f: a directory with its own .git (a nested repository) goes too
     return git_state()
+
+
+SAFE_MODES = ("100644", "000000")  # a plain file, or a deletion; never a gitlink (160000), symlink (120000) or 100755
+
+
+def unsafe_staged() -> list[str]:
+    """Staged entries that are not plain files: '<mode> <path>' for each (git diff --cached --raw)."""
+    out = []
+    for line in git("diff", "--cached", "--raw", "--no-renames").splitlines():
+        meta, _, path = line.partition("\t")
+        fields = meta.split()
+        if len(fields) < 2 or fields[1] not in SAFE_MODES:
+            out.append(f"{fields[1] if len(fields) > 1 else '?'} {path}")
+    return out
+
+
+def refuse(channel: str, posts: list[dict], reason: str, deliver: bool) -> str:
+    """Stop on a sign of tampering: the batch becomes `refused` (no retry every 20 min), the owner gets a loud alert.
+
+    The owner puts a post back by setting its status to "new" in post.json after a look at the batch. The alert goes
+    before the statuses: a run stopped in between repeats the batch (and the alert) rather than leaving it refused in
+    silence.
+    """
+    ids = ", ".join("#" + str(p["id"]) for p in posts)
+    if deliver:
+        from tg_send import send  # noqa: PLC0415
+
+        send(
+            f"🛑 <b>{html.escape(channel)}: розбір {ids} зупинено</b>\n{html.escape(reason)}\n"
+            "Нічого не закомічено й не запушено; пости мають статус refused і самі не повторяться. "
+            "Переглянути партію (можлива ін'єкція в тексті поста); повернути пост — status new у його post.json.",
+            topic=TOPIC,
+            silent=False,
+        )
+    at = datetime.now(UTC).isoformat(timespec="seconds")
+    for p in posts:
+        p["status"] = "refused"
+        p.setdefault("analyses", []).append({"at": at, "pr": "", "refused": reason})
+        save_json(live_dir(channel) / str(p["id"]) / "post.json", p)
+    return f"refused: {reason}; posts {ids} marked refused"
 
 
 def prompt(posts: list[dict]) -> str:
@@ -581,7 +621,9 @@ def ask_claude(text: str, extra_dirs: list[Path]) -> tuple[str, bool]:
 
 
 def ready_posts(posts: list[dict]) -> list[dict]:
-    """Posts to analyse now: new ones (their videos may still wait), and posts whose video transcript just arrived."""
+    """Posts to analyse now: new ones (their videos may still wait), and posts whose video transcript just arrived.
+
+    A `refused` post (see refuse()) is never taken again by itself: the owner puts it back."""
     out = []
     for p in posts:
         if p.get("status") == "new" or (p.get("status") == "video_wait" and make_transcripts(p)):
@@ -622,12 +664,18 @@ def analyze(channel: str, deliver: bool = True) -> str:
     if not ok:
         return f"claude failed: {answer[:300]}"
     if git_state() != before:  # git must not run on what the analyser wrote into .git/ (status, add, commit, push)
-        return "refused: .git/ of the watch clone changed during the analysis; nothing committed or pushed"
+        return refuse(channel, todo, ".git/ of the watch clone changed during the analysis", deliver)
+    try:
+        git("add", "-A", "--", *KEEP)  # only the library and the calls; anything else Claude touched is dropped
+    except subprocess.CalledProcessError as e:  # e.g. a fake nested repository: a plain error would repeat the batch
+        return refuse(channel, todo, f"git add failed: {(e.stderr or '').strip()[:200]}", deliver)
+    bad = unsafe_staged()  # a nested repository (gitlink) or a symlink would be committed and pushed as such
+    if bad:
+        return refuse(channel, todo, f"not plain files staged: {', '.join(bad[:5])}", deliver)
     if not deliver:
         return answer + "\n\n" + git("status", "--short")
     from tg_send import send  # noqa: PLC0415
 
-    git("add", "-A", "--", *KEEP)  # only the library and the calls; anything else Claude touched is dropped
     pr_url = ""
     if git("diff", "--cached", "--name-only"):
         msg = f"Library: {channel} posts {', '.join('#' + str(p['id']) for p in todo)}\n\nAnalysed by scripts/channel_watch.py (claude -p, docs/agents/channel-watch.md)."
@@ -837,7 +885,8 @@ def status(channel: str) -> str:
     lines = [f"{channel}: last post seen #{state.get('last_id', '?')}"]
     for p in all_posts(channel):
         if p.get("status") != "done":
-            lines.append(f"  #{p['id']} {p['date'][:10]} {p['status']} video={p.get('video_plan') or '-'}")
+            why = ((p.get("analyses") or [{}])[-1].get("refused") or "") if p.get("status") == "refused" else ""
+            lines.append(f"  #{p['id']} {p['date'][:10]} {p['status']} video={p.get('video_plan') or '-'}" + (f" ({why})" if why else ""))
     return "\n".join(lines)
 
 
@@ -891,7 +940,10 @@ def run_one(cmd: str, channel: str, dry: bool) -> bool:
             if cmd in ("poll", "run"):
                 print(f"{channel}: new posts: {len(poll(channel))}")
             if cmd in ("analyze", "run"):
-                print(f"{channel}: {analyze(channel, deliver=not dry)}")
+                result = analyze(channel, deliver=not dry)
+                print(f"{channel}: {result}")
+                if result.startswith("refused:"):  # a non-zero exit: the unit's OnFailure fires
+                    return False
         except (OSError, ValueError, subprocess.SubprocessError) as e:  # one channel failing must not stop the others
             print(f"{channel}: error: {e}", file=sys.stderr)
             return False

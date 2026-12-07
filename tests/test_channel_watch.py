@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -463,6 +464,8 @@ def watch_setup(tmp_path, monkeypatch) -> Path:
         cw.git("config", key, value, cwd=origin)
     (origin / "docs").mkdir()
     (origin / "docs" / "a.md").write_text("a", encoding="utf-8")
+    (origin / "docs" / "calls").mkdir()
+    (origin / "docs" / "calls" / "calls.csv").write_text("date,call\n", encoding="utf-8")  # KEEP names it
     cw.git("add", "-A", cwd=origin)
     cw.git("commit", "-q", "-m", "init", cwd=origin)
     repo = tmp_path / "repo"
@@ -527,11 +530,42 @@ def test_prepare_clone_does_not_write_through_a_planted_config_symlink(tmp_path,
     assert not config.is_symlink()
 
 
-def test_analyze_refuses_to_commit_when_the_analyser_changed_git(tmp_path, monkeypatch):
+def analyze_setup(tmp_path, monkeypatch, analyser) -> tuple[Path, list]:
+    """watch_setup plus one stored DataHawks post, the given analyser in place of claude -p, a recorded Telegram and a
+    stub PR opener (never the real token file or GitHub, even when a regression lets the commit through)."""
+    import gh_pr
+    import tg_send
+
+    monkeypatch.setattr(gh_pr, "open_pr", lambda *a: "https://example.org/pr/1")
+    monkeypatch.setattr(gh_pr, "caller", lambda token: None)
+    monkeypatch.setattr(tg_send, "load_env", lambda path=None: {})
     origin = watch_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(cw, "PRIVATE", tmp_path / "private")
     monkeypatch.setattr(cw, "read_usage", lambda: None)
     cw.store(cw.parse_page(PAGE, "DataHawks")[-1], get=lambda url, timeout=30: b"\xff\xd8jpg")
+    monkeypatch.setattr(cw, "prompt", lambda posts: "analyse")
+    monkeypatch.setattr(cw, "ask_claude", analyser)
+    sent = []
+    monkeypatch.setattr(tg_send, "send", lambda text, **k: sent.append((text, k)) or True)
+    return origin, sent
+
+
+def assert_refused(tmp_path, monkeypatch, origin: Path, sent: list, why: str) -> None:
+    """Review 2026-12-07-channel-watch-hardening, item 6: a refusal stops the batch loudly instead of looping."""
+    assert cw.run_one("analyze", "DataHawks", False) is False  # non-zero exit: OnFailure fires
+    assert cw.git("rev-parse", "HEAD") == cw.git("rev-parse", "main", cwd=origin)  # nothing committed
+    assert "agent/" not in cw.git("ls-remote", "--heads", str(origin))  # nothing pushed
+    posts = cw.all_posts("DataHawks")
+    assert [p["status"] for p in posts] == ["refused"] and why in posts[0]["analyses"][-1]["refused"]
+    assert len(sent) == 1 and sent[0][1]["silent"] is False and "зупинено" in sent[0][0]
+    assert f"#{posts[0]['id']}" in cw.status("DataHawks") and "refused" in cw.status("DataHawks")
+    # the next timer run does not start the analyser on the same batch again
+    monkeypatch.setattr(cw, "ask_claude", lambda *a: pytest.fail("a refused batch is not analysed again"))
+    assert cw.ready_posts(cw.all_posts("DataHawks")) == []
+    assert cw.analyze("DataHawks") == "nothing to analyse" and len(sent) == 1
+
+
+def test_analyze_refuses_to_commit_when_the_analyser_changed_git(tmp_path, monkeypatch):
     marker = tmp_path / "pwned"
 
     def analyser(text, dirs):
@@ -540,12 +574,89 @@ def test_analyze_refuses_to_commit_when_the_analyser_changed_git(tmp_path, monke
         plant(tmp_path / "watch" / ".git", tmp_path, marker)
         return "done", True
 
-    monkeypatch.setattr(cw, "prompt", lambda posts: "analyse")
-    monkeypatch.setattr(cw, "ask_claude", analyser)
-    assert cw.analyze("DataHawks").startswith("refused: .git/")
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, ".git/ of the watch clone changed")
     assert not marker.exists(), marker.read_text(encoding="utf-8")
-    assert cw.git("rev-parse", "HEAD") == cw.git("rev-parse", "main", cwd=origin)  # nothing committed
-    assert [p["status"] for p in cw.all_posts("DataHawks")] == ["new"]  # the post waits for the next, clean run
+
+
+def test_analyze_refuses_a_nested_repository_in_the_library(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 7: a copy of the clone with its .git under docs/library/ passed
+    # the .git/ check, survived clean -fdx and was committed and pushed as a gitlink (160000)
+    def analyser(text, dirs):
+        shutil.copytree(tmp_path / "watch", tmp_path / "copy", symlinks=True)
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        shutil.move(tmp_path / "copy", tmp_path / "watch" / "docs" / "library" / "x")
+        (tmp_path / "watch" / "docs" / "library" / "LIB-x.md").write_text("x", encoding="utf-8")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "160000 docs/library/x")
+    assert (tmp_path / "watch" / "docs" / "library" / "x" / ".git").is_dir()
+    cw.prepare_clone("agent/next")
+    assert not (tmp_path / "watch" / "docs" / "library").exists()  # clean -ffdx removes the nested repository too
+
+
+def test_analyze_refuses_a_symlink_in_the_library(tmp_path, monkeypatch):
+    secret = tmp_path / "secret"
+    secret.write_text("key", encoding="utf-8")
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-s.md").symlink_to(secret)  # what cp -s would leave
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "120000 docs/library/LIB-s.md")
+
+
+def test_analyze_refuses_when_git_add_fails(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 10: a fake nested repository (HEAD, empty objects/ and refs/,
+    # written with Write alone) made `git add` exit 128; the posts stayed `new` and the batch was analysed again
+    def analyser(text, dirs):
+        g = tmp_path / "watch" / "docs" / "library" / "x" / ".git"
+        (g / "objects").mkdir(parents=True)
+        (g / "refs").mkdir()
+        (g / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (g.parent / "a.md").write_text("a", encoding="utf-8")
+        (g.parent.parent / "LIB-ok.md").write_text("ok", encoding="utf-8")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "git add failed")
+
+
+def test_refuse_alerts_before_marking_the_posts(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 11: a run stopped between saving `refused` and the alert left the
+    # batch refused in silence; now the alert goes first, and a failed send leaves the posts `new` (retried, not lost)
+    import tg_send
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-s.md").symlink_to(tmp_path)
+        return "done", True
+
+    analyze_setup(tmp_path, monkeypatch, analyser)
+
+    def broken_send(text, **k):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(tg_send, "send", broken_send)
+    assert cw.run_one("analyze", "DataHawks", False) is False
+    assert [p["status"] for p in cw.all_posts("DataHawks")] == ["new"]
+
+
+def test_analyze_commits_plain_library_files(tmp_path, monkeypatch):
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-x.md").write_text("x", encoding="utf-8")
+        (tmp_path / "watch" / "docs" / "a.md").unlink()  # outside KEEP: not staged
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert cw.run_one("analyze", "DataHawks", False) is True
+    assert cw.git("show", "--name-only", "--format=", "HEAD") == "docs/library/LIB-x.md"
+    assert [p["status"] for p in cw.all_posts("DataHawks")] == ["done"]
+    assert len(sent) == 1 and sent[0][1]["silent"] is True
 
 
 def test_main_runs_every_watched_channel(monkeypatch):

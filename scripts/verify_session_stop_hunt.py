@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import rss_mb, write_json
 
 from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci, without_top_days
 from tradedesk.analytics.session_stop_hunt import (
@@ -91,10 +91,7 @@ async def fetch(cache: Path, syms: list[str]) -> None:
                     errors[e.reason] += 1
                     return  # transient: a rerun retries
                 rows = None
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(rows, separators=(",", ":")))
-        tmp.replace(p)
+        write_json(p, rows)
         done += 1
         if done % 20 == 0:
             el = time.time() - t0

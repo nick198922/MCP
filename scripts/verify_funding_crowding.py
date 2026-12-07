@@ -39,6 +39,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from common_helpers import write_json
+
 from tradedesk.analytics.funding_crowding import (
     Bars,
     Candidate,
@@ -95,11 +97,7 @@ def rd(p: Path) -> Any:
     return json.loads(p.read_text())
 
 
-def wr(p: Path, obj: Any) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, separators=(",", ":")))
-    tmp.replace(p)
+wr = write_json  # the name stays: other scripts call fc.wr
 
 
 class Fetcher:

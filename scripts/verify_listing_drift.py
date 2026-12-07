@@ -35,6 +35,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from common_helpers import write_json
+
 from tradedesk.analytics.funding_spread import normalize_asset
 from tradedesk.analytics.listing_drift import (
     DAY_MS,
@@ -86,11 +88,7 @@ def rd(p: Path) -> Any:
     return json.loads(p.read_text())
 
 
-def wr(p: Path, obj: Any) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, separators=(",", ":")))
-    tmp.replace(p)
+wr = write_json  # the name stays: other scripts call ld.wr
 
 
 class Fetcher:

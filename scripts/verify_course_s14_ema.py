@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import rss_mb, write_json
 
 from tradedesk.analytics.course_s14_ema import (
     DAY_MS,
@@ -99,11 +99,7 @@ def rd(p: Path) -> Any:
     return json.loads(p.read_text())
 
 
-def wr(p: Path, obj: Any) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, separators=(",", ":")))
-    tmp.replace(p)
+wr = write_json  # the name stays: other scripts call s1.wr / s14.wr
 
 
 def month_of(t_ms: int) -> str:

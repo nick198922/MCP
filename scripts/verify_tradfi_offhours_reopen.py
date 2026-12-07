@@ -75,10 +75,7 @@ class Fetcher:
                     self.errors[e.reason] += 1
                     return  # transient: leave uncached so a rerun retries
                 data = None
-        await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        await asyncio.to_thread(tmp.write_text, json.dumps(data, separators=(",", ":")))
-        await asyncio.to_thread(tmp.replace, path)
+        await asyncio.to_thread(cmn.write_json, path, data)
         self.done += 1
 
     async def many(self, label: str, jobs: list[tuple[Path, Callable[[], Awaitable[Any]]]]) -> None:

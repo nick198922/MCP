@@ -7,6 +7,7 @@ Stages (run one at a time):
   quality  depth data only: coverage, thin-side days, agreement with the older cache; computes no return
   report   the registered test; ``--synthetic`` replaces all prices and funding by a seeded random walk, to check the code
            without showing any real outcome
+  explore  EXPLORATORY, not registered: the primary without the fall of December 2026 (run after ``report``)
 
     uv run python scripts/verify_book_delta_multiday.py fetch
 """
@@ -53,6 +54,7 @@ SEED = 20261207
 N_BOOT = 10_000
 N_PLACEBO = 999
 MIN_SHIFT = 30
+FALL_FIRST_DAY = "2026-12-03"  # exploratory only: BTC fell on 2026-12-03..05 (seen after the registration commit)
 
 
 def days_between(first: str, last: str) -> list[str]:
@@ -367,9 +369,23 @@ def stage_report(cache: Path, synthetic: bool) -> None:
     print(f"\npeak rss {cmn.rss_mb():.0f} MB")
 
 
+def stage_explore(cache: Path) -> None:
+    """Primary configuration without signal days t whose holding days t+1..t+HORIZON reach the fall."""
+    s = Series(cache, "BTCUSDT", False)
+    c = Cell(s, s.signal(LOOKBACK), LOOKBACK, HORIZON)
+    days = np.array(s.days)
+    keep = np.arange(days.size) + HORIZON < s.days.index(FALL_FIRST_DAY)
+    print(f"EXPLORATORY (not registered): holding window must end before {FALL_FIRST_DAY}")
+    for d in days[c.ok & ~keep]:
+        i = s.days.index(d)
+        print(f"  dropped signal day {d}: third {c.g[i]:+.0f}, next 3 d {pc(c.y[i])}")
+    line("primary without the fall, full sample", c.delta(keep))
+    line("primary without the fall, OOS", c.delta(keep & (days >= OOS_START)))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("fetch", "quality", "report"))
+    ap.add_argument("stage", choices=("fetch", "quality", "report", "explore"))
     ap.add_argument("--cache-dir", type=Path, default=CACHE)
     ap.add_argument("--limit-months", type=int, default=None, help="fetch: at most this many depth months per symbol (a timing sample)")
     ap.add_argument("--synthetic", action="store_true", help="report: random-walk prices instead of real ones (code check)")
@@ -378,6 +394,8 @@ def main() -> int:
         asyncio.run(fetch(a.cache_dir, a.limit_months))
     elif a.stage == "quality":
         stage_quality(a.cache_dir)
+    elif a.stage == "explore":
+        stage_explore(a.cache_dir)
     else:
         stage_report(a.cache_dir, a.synthetic)
     return 0

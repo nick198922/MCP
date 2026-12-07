@@ -612,6 +612,77 @@ def test_analyze_refuses_a_symlink_in_the_library(tmp_path, monkeypatch):
     assert_refused(tmp_path, monkeypatch, origin, sent, "120000 docs/library/LIB-s.md")
 
 
+def test_analyze_refuses_a_blob_over_the_size_limit(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 14: a video over 100 MB copied into docs/library failed every push
+    # on GitHub, and the batch (with an Opus run) repeated on each timer; the limit is lowered here to keep the test small
+    monkeypatch.setattr(cw, "MAX_BLOB_BYTES", 1000)
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-v.md").write_text("ok", encoding="utf-8")
+        (tmp_path / "watch" / "docs" / "library" / "video.mp4").write_bytes(b"\0" * 1001)
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "100644 docs/library/video.mp4 (1001 bytes")
+
+
+def test_unsafe_staged_passes_plain_files_within_the_size_limit(tmp_path, monkeypatch):
+    watch_setup(tmp_path, monkeypatch)
+    cw.prepare_clone("agent/one")
+    monkeypatch.setattr(cw, "MAX_BLOB_BYTES", 1000)
+    lib = tmp_path / "watch" / "docs" / "library"
+    lib.mkdir(parents=True)
+    (lib / "LIB-a.md").write_text("a", encoding="utf-8")
+    (lib / "frame.jpg").write_bytes(b"\xff" * 1000)  # exactly at the limit
+    cw.git("add", "-A", "--", "docs")
+    assert cw.unsafe_staged() == []
+
+
+def test_analyze_refuses_an_index_entry_with_a_missing_object(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-big-blob, item 1: an index entry whose blob is absent (what cp of a ready index
+    # into .git/index leaves) made `git cat-file -s` raise past refuse(); the posts stayed `new` and the batch repeated
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-g.md").write_text("ok", encoding="utf-8")
+        cw.git("update-index", "--add", "--info-only", "--cacheinfo", f"100644,{'2' * 40},docs/ghost.bin")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "100644 docs/ghost.bin (staged blob unreadable)")
+
+
+def test_analyze_refuses_an_index_entry_that_is_not_a_blob(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-big-blob, item 4: a "file" entry pointing at an existing commit has a size,
+    # but is not a blob; the local commit succeeded and the push failed on every timer
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-g.md").write_text("ok", encoding="utf-8")
+        head = cw.git("rev-parse", "HEAD").strip()
+        cw.git("update-index", "--add", "--info-only", "--cacheinfo", f"100644,{head},docs/odd.bin")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "100644 docs/odd.bin (staged blob unreadable)")
+
+
+def test_analyze_refuses_when_the_staged_total_is_over_the_push_limit(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-big-blob, item 2: each file under the per-file limit, the sum over the push limit
+    monkeypatch.setattr(cw, "MAX_BLOB_BYTES", 1000)
+    monkeypatch.setattr(cw, "MAX_PUSH_BYTES", 1500)
+
+    def analyser(text, dirs):
+        lib = tmp_path / "watch" / "docs" / "library"
+        lib.mkdir(parents=True)
+        (lib / "LIB-t.md").write_text("ok", encoding="utf-8")
+        (lib / "a.jpg").write_bytes(b"\xff" * 1000)
+        (lib / "b.jpg").write_bytes(b"\xfe" * 1000)
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "total staged 2002 bytes > 1500")
+
+
 def test_analyze_refuses_when_git_add_fails(tmp_path, monkeypatch):
     # review 2026-12-07-channel-watch-hardening, item 10: a fake nested repository (HEAD, empty objects/ and refs/,
     # written with Write alone) made `git add` exit 128; the posts stayed `new` and the batch was analysed again

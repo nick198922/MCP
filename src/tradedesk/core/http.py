@@ -159,7 +159,14 @@ class Http:
                 last = ProviderError(self.provider, "network", f"timeout: {type(e).__name__}")
                 if self._unsent_only and not isinstance(e, _UNSENT):
                     break
-            except httpx.HTTPError as e:
+            except (httpx.InvalidURL, httpx.CookieConflict, UnicodeEncodeError) as e:
+                # Deterministic, before anything is sent, the same on every attempt, so no retry: a broken URL (it may
+                # carry an API key, scrubbed by _fail) or a non-ASCII header value (UnicodeEncodeError from the lazy
+                # client; the message names only codec and positions). CookieConflict is defensive: httpx 0.28 raises
+                # it only from Cookies.get(), never while sending. Not ValueError broadly: it would hide parsing bugs.
+                raise self._fail("config", f"{type(e).__name__}: {e}") from None
+            except (httpx.HTTPError, httpx.StreamError) as e:
+                # StreamError (a RuntimeError, not an HTTPError in httpx) is a body that was consumed or closed early.
                 last = ProviderError(self.provider, "network", f"{type(e).__name__}: {e}")
                 if self._unsent_only and not isinstance(e, _UNSENT):
                     break

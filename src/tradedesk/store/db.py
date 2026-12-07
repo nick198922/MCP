@@ -526,6 +526,40 @@ class Store:
         cur = await self.conn.execute(sql + " ORDER BY ts, coin", args)
         return [dict(r) for r in await cur.fetchall()]
 
+    MARGIN_BORROW_COLUMNS = "borrow repay borrow_usd repay_usd".split()
+
+    async def insert_margin_borrow(self, ts: int, fetched_ts: int, rows: list[dict[str, Any]]) -> int:
+        """One Binance margin borrow / repay snapshot (``ts`` = its calculationTime, unix s). Idempotent per (ts, asset):
+        a repeated calculationTime writes nothing (returns the rows actually inserted)."""
+        cols = self.MARGIN_BORROW_COLUMNS
+        payload = [(ts, r["asset"], *(r[c] for c in cols), fetched_ts) for r in rows]
+        if not payload:
+            return 0
+        marks = ",".join("?" * (len(cols) + 3))
+        async with self._write():
+            before = self.conn.total_changes
+            await self.conn.executemany(
+                f"INSERT OR IGNORE INTO margin_borrow_snapshot (ts, asset, {', '.join(cols)}, fetched_ts) VALUES ({marks})", payload
+            )
+        return self.conn.total_changes - before
+
+    async def margin_borrow_has_hour(self, hour: int) -> bool:
+        """Whether a snapshot whose calculationTime lies in the UTC hour starting at ``hour`` is stored."""
+        cur = await self.conn.execute("SELECT 1 FROM margin_borrow_snapshot WHERE ts >= ? AND ts < ? LIMIT 1", (hour, hour + 3600))
+        return await cur.fetchone() is not None
+
+    async def margin_borrow_near(self, target_ts: int, tolerance_s: int) -> list[dict[str, Any]]:
+        """The rows of the stored snapshot closest to ``target_ts``, at most ``tolerance_s`` away; [] without one."""
+        cur = await self.conn.execute(
+            "SELECT ts FROM margin_borrow_snapshot WHERE ts BETWEEN ? AND ? ORDER BY ABS(ts - ?), ts LIMIT 1",
+            (target_ts - tolerance_s, target_ts + tolerance_s, target_ts),
+        )
+        found = await cur.fetchone()
+        if found is None:
+            return []
+        cur = await self.conn.execute("SELECT * FROM margin_borrow_snapshot WHERE ts = ? ORDER BY asset", (found[0],))
+        return [dict(r) for r in await cur.fetchall()]
+
     PM_CPI_COLUMNS = (
         "created_ts updated_ts status late cf_tries cf_fetches cf_fetch_ts cf_year_ts cf_month_ts cf_year_sha cf_month_sha "
         "cf_year_ref cf_month_ref cf_stamp_year cf_stamp_month cf_last_day_year cf_last_day_month cf_fresh target "
@@ -971,6 +1005,7 @@ class Store:
             "option_xvenue_snapshot",
             "coinalyze_history",
             "tradfi_spread",
+            "margin_borrow_snapshot",
         }:
             raise ValueError(f"unknown table {table!r}")
         async with self._write():

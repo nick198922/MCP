@@ -29,7 +29,9 @@ from tradedesk.store import Store
 CORRUPT_MODES = ("random_bytes", "truncated")
 
 # Store tools that do not open the store with the test ARGS (see test_corrupt_store_file_goes_to_missing).
-NOT_OPENING = {"system_health"}
+# margin_borrow_scan reads the store only after its live answer, and every provider fails here: test_margin_borrow.py
+# breaks the store under live data.
+NOT_OPENING = {"margin_borrow_scan", "system_health"}
 
 # Rows created through the tools before the lock, so that the close/disable/link tools (id=1 in ARGS) reach their write.
 SEED = ("journal_add", "positions_add", "rules_add", "plan_add")
@@ -113,9 +115,10 @@ async def test_corrupt_store_file_goes_to_missing(tmp_path, mode):
     expected = "file is not a database" if mode == "random_bytes" else "database disk image is malformed"
     failed = {n for n, env in envelopes.items() if any(expected in d for d in _store_misses(env))}
     # The tools open the store through `tools._util.store_ready` before anything else, so even those that return
-    # before their first query on a healthy store (NO_QUERY_WITH_ARGS) report it here. One does not open it:
-    # system_health only reads an open store and shows this never-opened one as `not_initialised` (in production the
-    # lifespan has opened it, and a query error on it is `missing: store`, see test_tools_no_store.py). range_detect's
+    # before their first query on a healthy store (NO_QUERY_WITH_ARGS) report it here. Two do not open it:
+    # margin_borrow_scan (see NOT_OPENING) and system_health, which only reads an open store and shows this never-opened
+    # one as `not_initialised` (in production the lifespan has opened it, and a query error on it is `missing: store`, see
+    # test_tools_no_store.py). range_detect's
     # view='setup' (the former range_setup) reads live bars by default; its store source: test below.
     assert failed == set(envelopes) - NOT_OPENING, f"no `missing: store` from: {sorted(set(envelopes) - NOT_OPENING - failed)}"
     assert all(envelopes[n]["ok"] is False for n in failed)

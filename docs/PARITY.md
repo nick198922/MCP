@@ -24,6 +24,7 @@ DOUBLETOP: **74 інструменти** (66 від 17 бекендів + 8 вл
 | — (власне, курс DoubleTop) | ✅ `chart_markup` — розмітка графіка: EMA-групи, VWAP, профіль об'єму, структура курсу (HL/HH, BOS/CHoCH/sweep) і внутрішня, ліквідність, FVG, OB/брейкери, premium/discount/OTE, азійська сесія; працює й для форекс-перпів BingX |
 | ccxt `get-orderbook` | ✅ `market_orderbook` (+ slippage під ваш розмір) |
 | — (власне, картка `IDEA-20261206-orderbook-research`, п. 3a) | ✅ `market_liquidity_map` — карта ліквідності стакана Binance (спот, USD-M) і Bybit (спот, лінійні перпи): смуги ±1/2/5 % (база й USD на кожному боці; смуга за межею завантаженого стакана — `null`), стіни, порожнечі, середня ціна, проковзування й вплив на ціну для заданої суми (з 06.12) |
+| — (власне) | ✅ `margin_borrow_scan` — позичено й повернуто на маржі Binance за 24 год по монетах (USD, нетто, відношення, частка від спотового обсягу) зі зміною проти збережених знімків (з 07.12); потоки, не залишок боргу; сайт Binance, недокументовано |
 | ccxt `batch-get-tickers` | ✅ `market_tickers` з кількома символами або без них (сортування за quote volume, top-movers за 24h %). З 19.11 типово — усі повернені символи в `symbols` і повні рядки top 10 за обсягом (≈ 3.7 тис. символів замість ≈ 11 тис. при `limit=50`); усі повні рядки — `include_details=true` |
 | ccxt `get-markets` | ✅ `market_markets` (пошук за підрядком, фільтр spot/swap/future/option, active) |
 | ccxt `get-trades` | ✅ `market_trades` (+ aggressor flow: buy/sell notional, imbalance, VWAP, CVD, топ-прінти) |

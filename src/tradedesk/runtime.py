@@ -105,7 +105,12 @@ class Runtime:
         self.binance_futures = BinanceFutures(http("binance_futures", binance_mod.BASE_URL, rate=20, burst=40))
         self.bybit = Bybit(http("bybit", bybit_mod.BASE_URL, rate=20, burst=40))
         # Klines with the taker-buy split (market_flow: spot CVD). Spot weight 2 per kline call vs 6000/min per IP.
-        self.binance_spot = BinanceSpot(http("binance_spot", binance_spot_mod.BASE_URL, rate=10, burst=20))
+        self.binance_spot = BinanceSpot(
+            http("binance_spot", binance_spot_mod.BASE_URL, rate=10, burst=20),
+            # Margin borrow / repay statistics (margin_borrow_scan, collector job margin_borrow): the website's undocumented
+            # endpoint without a published limit, recomputed every 5 min, so a slow bucket; a generic client name.
+            web=http("binance_spot:web", binance_spot_mod.WEB_URL, rate=0.5, burst=2, headers={"User-Agent": "python-httpx"}),
+        )
         # Candles for the Coinbase premium (market_flow). Public limit is ~10 requests/s per IP; we stay well below.
         self.coinbase = Coinbase(http("coinbase", coinbase_mod.BASE_URL, rate=3, burst=6))
         # Public kline archive incl. delisted symbols (research scripts, not tools).
@@ -294,7 +299,7 @@ class Runtime:
         await self.hyperliquid.aclose()
         await self.binance_futures.http.aclose()
         await self.bybit.http.aclose()
-        await self.binance_spot.http.aclose()
+        await self.binance_spot.aclose()
         await self.coinbase.http.aclose()
         await self.binance_vision.aclose()
         if self._bybit_history is not None:

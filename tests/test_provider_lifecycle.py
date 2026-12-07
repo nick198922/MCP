@@ -79,6 +79,7 @@ BODIES: dict[str, Any] = {
     "binance_futures": [],
     "bybit": {"retCode": 0, "retMsg": "OK", "result": {"list": []}},
     "binance_spot": [],
+    "binance_spot:web": {"code": "000000", "data": {"calculationTime": 1791590400000, "coins": []}},
     "coinbase": [],
     "binance_vision": _kline_zip(),
     "binance_vision:s3": S3_LISTING,
@@ -114,7 +115,10 @@ CALLS: dict[str, list[Call]] = {
     "hyperliquid": [lambda rt: rt.hyperliquid.asset_contexts(), lambda rt: rt.hyperliquid.leaderboard()],
     "binance_futures": [lambda rt: rt.binance_futures.premium_index()],
     "bybit": [lambda rt: rt.bybit.long_short_account_ratio("BTCUSDT", "1h", 10)],
-    "binance_spot": [lambda rt: rt.binance_spot.klines("BTCUSDT", "1h", 1791590400000, 1791593999999)],
+    "binance_spot": [
+        lambda rt: rt.binance_spot.klines("BTCUSDT", "1h", 1791590400000, 1791593999999),
+        lambda rt: rt.binance_spot.margin_borrow_repay(),
+    ],
     "coinbase": [lambda rt: rt.coinbase.candles("BTC-USD", 3600, 1791590400000, 1791593999999)],
     "binance_vision": [
         lambda rt: rt.binance_vision.list_dir("data/futures/um/monthly/klines/"),

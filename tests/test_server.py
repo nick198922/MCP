@@ -25,6 +25,7 @@ EXPECTED_TOOLS = {
     "perps_oi_history",
     "perps_open_interest",
     "market_flow",
+    "margin_borrow_scan",  # Binance margin borrow / repay of the last 24 h, added 2026-12-07 (tests in test_margin_borrow.py)
     "cycle_regime",
     "hyperliquid_overview",
     "hyperliquid_candles",

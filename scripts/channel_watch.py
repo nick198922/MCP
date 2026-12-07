@@ -556,16 +556,31 @@ def prepare_clone(branch: str) -> tuple[bytes | None, list[str]]:
 
 
 SAFE_MODES = ("100644", "000000")  # a plain file, or a deletion; never a gitlink (160000), symlink (120000) or 100755
+MAX_BLOB_BYTES = 20 * 1024 * 1024  # GitHub rejects a push with a file over 100 MB: the batch would fail on every timer run
+MAX_PUSH_BYTES = 200 * 1024 * 1024  # all staged blobs together; GitHub also rejects a push over 2 GB
 
 
 def unsafe_staged() -> list[str]:
-    """Staged entries that are not plain files: '<mode> <path>' for each (git diff --cached --raw)."""
+    """Staged entries that are not plain files, plain files over MAX_BLOB_BYTES or unreadable, and one more line when
+    the staged blobs together exceed MAX_PUSH_BYTES: '<mode> <path>' for each."""
     out = []
-    for line in git("diff", "--cached", "--raw", "--no-renames").splitlines():
+    total = 0
+    for line in git("diff", "--cached", "--raw", "--no-renames", "--no-abbrev").splitlines():
         meta, _, path = line.partition("\t")
         fields = meta.split()
         if len(fields) < 2 or fields[1] not in SAFE_MODES:
             out.append(f"{fields[1] if len(fields) > 1 else '?'} {path}")
+        elif fields[1] != "000000" and len(fields) > 3:
+            try:  # the staged blob (the index side of the diff); a missing object must refuse, not raise past refuse()
+                size = int(git("cat-file", "-s", f"{fields[3]}^{{blob}}"))
+            except (subprocess.CalledProcessError, ValueError):
+                out.append(f"{fields[1]} {path} (staged blob unreadable)")
+                continue
+            total += size
+            if size > MAX_BLOB_BYTES:
+                out.append(f"{fields[1]} {path} ({size} bytes > {MAX_BLOB_BYTES})")
+    if total > MAX_PUSH_BYTES:
+        out.append(f"total staged {total} bytes > {MAX_PUSH_BYTES}")
     return out
 
 
@@ -692,9 +707,9 @@ def analyze(channel: str, deliver: bool = True) -> str:
         git("add", "-A", "--", *KEEP)  # only the library and the calls; anything else Claude touched is dropped
     except subprocess.CalledProcessError as e:  # e.g. a fake nested repository: a plain error would repeat the batch
         return refuse(channel, todo, f"git add failed: {(e.stderr or '').strip()[:200]}", deliver)
-    bad = unsafe_staged()  # a nested repository (gitlink) or a symlink would be committed and pushed as such
+    bad = unsafe_staged()  # a gitlink or a symlink would be pushed as such; a big blob would fail every push
     if bad:
-        return refuse(channel, todo, f"not plain files staged: {', '.join(bad[:5])}", deliver)
+        return refuse(channel, todo, f"unsafe files staged: {', '.join(bad[:5])}", deliver)
     if not deliver:
         return answer + "\n\n" + git("status", "--short")
     from tg_send import send  # noqa: PLC0415

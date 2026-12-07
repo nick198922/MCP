@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import parse_once
 from tradedesk.store import SCHEMA_VERSION, Store
 
 
@@ -261,7 +262,7 @@ def write_discipline_problems(source: str) -> list[str]:
     function with no DML literal, statements at module level."""
     if _cannot_have_problems(source):
         return []  # every problem is a call of one of the names in _CALLS_CHECKED
-    tree = ast.parse(source)
+    tree = parse_once(source)  # shared tree (tests/conftest.py), read only
     funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
         funcs += [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]

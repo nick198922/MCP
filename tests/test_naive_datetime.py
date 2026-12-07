@@ -16,6 +16,8 @@ import re
 import unicodedata
 from pathlib import Path
 
+from conftest import parse_once
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Always naive on the `datetime` class, whatever the arguments.
@@ -113,7 +115,7 @@ def naive_time_calls(source: str) -> list[str]:
     """`"<line>: <class>.<method>()"` for every naive-time call in `source`, in line order; [] if none."""
     if _cannot_hit(source):
         return []
-    imports, calls = _imports_and_attr_calls(ast.parse(source))
+    imports, calls = _imports_and_attr_calls(parse_once(source))  # shared tree (tests/conftest.py), read only
     modules, dt_classes, date_classes = _aliases(ast.Module(body=imports, type_ignores=[]))
     out = []
     for node in calls:

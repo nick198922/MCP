@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import copy
+import gc
 import inspect
 import ipaddress
 import json
@@ -73,6 +75,38 @@ def _memo_from_function(
 
 
 Tool.from_function = _memo_from_function  # type: ignore[method-assign]
+
+
+# --- One parse per source text for the repository scanners (item 587) -------------------------------------------------
+# Six guards (test_scripts_import_safe, test_scripts_import, test_deps_check, test_naive_datetime, test_store,
+# test_network_boundary) each parsed the ~13 MB of scripts/ and src/tradedesk/ again; parsing was ~80 % of their time.
+# A process-wide memo like the tool memo above, not a fixture: the parsing happens in plain helpers (`scan`,
+# `naive_time_calls`, test_scripts_import's cached `_tree`, ...) that also run on fixture text, and a fixture would have
+# to be threaded through each of them. The trees stay in memory for the rest of the process (~0.7 GiB when every file
+# is parsed; measured 07.12: peak RSS of the seven scanner files 725 -> 919 MiB in one process).
+_PARSED: dict[str, ast.Module] = {}
+
+
+def parse_once(source: str, filename: str = "<unknown>") -> ast.Module:
+    """``ast.parse(source, filename)``, parsed once per test process. Keyed by the text, so a hit is the tree of exactly
+    this source. The tree is shared: callers must not modify it. A SyntaxError is raised to every caller, never cached.
+
+    AST nodes hold no reference cycles, but the cyclic GC still traverses every kept node (~2.7 M for all files) on
+    each full collection: that tripled the cost of parsing them and slowed the scanners and every later test of the
+    process. So the GC is paused while parsing and the new tree is then moved to the permanent generation
+    (``gc.freeze``, which takes every object alive at that moment: one that later becomes cyclic garbage is kept until
+    the process exits instead of being collected; reference counting still frees the rest)."""
+    tree = _PARSED.get(source)
+    if tree is None:
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            tree = _PARSED[source] = ast.parse(source, filename=filename)
+            gc.freeze()
+        finally:
+            if enabled:
+                gc.enable()
+    return tree
 
 
 # --- No real network in tests (item 238 of docs/ideas/IDEA-20261102-standing-improvements.md) -------------------------

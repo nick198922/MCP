@@ -1,0 +1,149 @@
+"""Binance margin borrow / repay flows (live snapshot, compared with the collector's history)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+
+from mcp.server.mcpserver import MCPServer
+from pydantic import Field
+
+from ..analytics.margin_borrow import HIDDEN, parse_snapshot, scan, usd_volumes
+from ..core.envelope import Builder
+from ..runtime import Runtime
+from ._util import READ_ONLY, STORE_ERRORS, drop_corrupt_rows, r, reject_nonfinite, store_ready
+
+PROVIDER = "binance_spot:web"
+STALE_MINUTES = 30  # Binance recomputes every 5 min
+MAX_TOLERANCE_S = 3600
+ROUNDING = {"borrow_repay_ratio": 3, "borrow_to_volume": 4, "borrow_change": 4}  # every other number: whole USD
+
+
+async def _previous(b: Builder, rt: Runtime, ts: int, hours: int) -> tuple[int, dict[str, dict[str, Any]]] | None:
+    """(ts, rows by asset) of the stored snapshot closest to ``hours`` before ``ts``, or None after recording `missing`."""
+    if not await store_ready(b, rt, "the comparison with earlier snapshots"):
+        return None
+    try:
+        rows = await rt.store.margin_borrow_near(ts - hours * 3600, min(MAX_TOLERANCE_S, hours * 1800))
+    except STORE_ERRORS as e:
+        b.miss("store", "tradedesk", "backend_error", f"{type(e).__name__}: {e}")
+        return None
+    values = ("borrow", "repay", "borrow_usd", "repay_usd")
+    rows = drop_corrupt_rows(b, rows, "margin_borrow_snapshot", values, required=values, key="ts")
+    if not rows:
+        detail = f"no stored snapshot about {hours} h earlier (collector job margin_borrow, TRADEDESK_COLLECT_MARGIN_BORROW_ENABLED=1)"
+        b.miss("previous_snapshot", "store", "data_unavailable", detail)
+        return None
+    return rows[0]["ts"], {row["asset"]: row for row in rows}
+
+
+def register(server: MCPServer, rt: Runtime) -> None:
+    @server.tool(
+        annotations=READ_ONLY,
+        description=(
+            "Binance margin borrowing by asset over the trailing 24 h, all margin users together: which coins are borrowed "
+            "most, in USD, net of repayments and relative to spot volume. Gross FLOWS of the window, NOT outstanding loans: "
+            "borrow and repay of the same size is turnover, not a position. Borrowing an alt is usually done to sell it, "
+            "but also for transfers, hedges or arbitrage. Context, not a tested signal: no backtest and no verdict exist. "
+            "Source: an undocumented endpoint of the Binance website (recomputed every 5 min), which can change or stop. "
+            "Rows, largest first by `sort_by`: borrow_usd, repay_usd, net_usd = borrow - repay (USDT, Binance's conversion, "
+            "whole dollars); borrow_repay_ratio = borrow / repay (null when nothing was repaid); volume_24h_usd = Binance "
+            "spot volume of the pairs quoted in dollar tokens (a lower bound: BTC, BNB and fiat pairs are left out); "
+            "borrow_to_volume = borrow_usd / volume_24h_usd as a decimal fraction (0.1 = 10 %; "
+            "above 1 happens, 2026-12-07: DUSK 3.7, so not all borrowed coins are sold on Binance spot). When the collector has a "
+            "snapshot about `compare_hours` earlier (compared_with: its time and real distance in hours): prev_borrow_usd, "
+            "prev_net_usd and borrow_change, the fractional change of the borrow in coins (0.5 = +50 %), so the price move "
+            "of the coin is not in it. Windows less than 24 h apart overlap. `calculation_time` is the end of the window "
+            "(UTC); `assets_total` counts the listed assets, `matched` those left after the filters."
+        ),
+    )
+    async def margin_borrow_scan(
+        sort_by: Annotated[
+            Literal["borrow", "net", "ratio", "volume_share"],
+            Field(
+                description=(
+                    "Ranking, largest first: 'borrow' (USD), 'net' (borrow - repay, USD), 'ratio' (borrow / repay; nothing "
+                    "repaid ranks first) or 'volume_share' (borrow / 24h spot volume; without a volume ranks last)."
+                )
+            ),
+        ] = "borrow",
+        min_borrow_usd: Annotated[
+            float, Field(ge=0, description="Only assets with at least this much borrowed in the 24 h, USD.")
+        ] = 100_000,
+        hide_majors: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Hide stablecoins, wrapped / staked majors, gold tokens and the majors BTC, ETH, BNB, SOL, XRP, DOGE, ADA, "
+                    "TRX, so that the alts are left."
+                )
+            ),
+        ] = True,
+        compare_hours: Annotated[
+            int, Field(ge=1, le=720, description="Compare with the stored snapshot about this many hours earlier (24 = the window before).")
+        ] = 24,
+        limit: Annotated[int, Field(ge=1, le=200, description="Max rows returned.")] = 20,
+    ) -> dict[str, Any]:
+        b = Builder()
+        if (bad := reject_nonfinite(b, min_borrow_usd=min_borrow_usd)) is not None:
+            return bad
+        data, tickers = await asyncio.gather(
+            b.guard("margin_borrow", PROVIDER, rt.binance_spot.margin_borrow_repay()),
+            b.guard("volume_24h_usd", "ccxt:binance", rt.exchanges.tickers("binance")),
+        )
+        if data is None:
+            return b.build(None, ok=False)
+        ts, rows, dropped = parse_snapshot(data)
+        if not rows:
+            b.miss("margin_borrow", PROVIDER, "data_unavailable", "no usable coin row")
+            return b.build(None, ok=False)
+        b.warn(
+            "Gross 24 h flows, not outstanding loans: equal borrow and repay is turnover, not a position. Borrowing may also be "
+            "transfers, hedges or arbitrage. Context, not a tested signal (no history, no backtest)."
+        )
+        b.warn("Undocumented endpoint of the Binance website, not part of its API: it can change or start refusing at any time.")
+        if dropped:
+            b.warn(f"{dropped} malformed or repeated coin row(s) of the answer left out.")
+        age_min = (rt.now().timestamp() - ts) / 60
+        if not -10 <= age_min <= STALE_MINUTES:
+            b.warn(f"calculation_time is {age_min:.0f} min old (normally about 5): Binance's statistics or our clock is off.")
+        volumes = usd_volumes(tickers)
+        if not volumes:
+            if tickers is not None:
+                b.miss("volume_24h_usd", "ccxt:binance", "data_unavailable", "no spot pair with a dollar volume")
+            tail = " and 'volume_share' falls back to the order by borrow" if sort_by == "volume_share" else ""
+            b.warn(f"No Binance spot volume: volume_24h_usd and borrow_to_volume are null{tail}.")
+        prev = await _previous(b, rt, ts, compare_hours)
+        if prev is None:
+            b.warn("No comparison with an earlier snapshot (see missing); the live numbers are complete without it.")
+        elif compare_hours < 24:
+            b.warn(
+                "compare_hours is below 24: the two 24 h windows overlap, so the change is the newest hours minus the hours that left the window."
+            )
+        found = scan(
+            rows,
+            sort_by=sort_by,
+            min_borrow_usd=min_borrow_usd,
+            hide_majors=hide_majors,
+            volumes=volumes,
+            previous=prev[1] if prev else None,
+        )
+        shown = [{k: v if k == "asset" else r(v, ROUNDING.get(k, 0)) for k, v in row.items()} for row in found[:limit]]
+        compared = None
+        if prev is not None:
+            compared = {"calculation_time": datetime.fromtimestamp(prev[0], UTC).isoformat(), "hours_earlier": r((ts - prev[0]) / 3600, 2)}
+        return b.build(
+            {
+                "calculation_time": datetime.fromtimestamp(ts, UTC).isoformat(),
+                "age_minutes": r(age_min, 1),
+                "window_hours": 24,
+                "sort_by": sort_by,
+                "assets_total": len(rows),
+                "hidden_majors": sum(row["asset"] in HIDDEN for row in rows) if hide_majors else 0,
+                "matched": len(found),
+                "returned": len(shown),
+                "compared_with": compared,
+                "rows": shown,
+            }
+        )

@@ -17,6 +17,7 @@ import pytest
 
 from conftest import FakeEx, State, make_transports
 from test_server import call
+from test_tools_no_store import _QueryFailingStore
 from tradedesk.analytics.margin_borrow import HIDDEN, parse_snapshot, scan, usd_volumes
 from tradedesk.collector.bad_rows import count_bad_rows
 from tradedesk.collector.margin_borrow import collect_margin_borrow
@@ -396,3 +397,29 @@ async def test_tool_answers_without_volume_store_or_fresh_data(tmp_path):
     assert {m["field"] for m in env["missing"]} == {"volume_24h_usd", "store"}
     text = " ".join(env["warnings"])
     assert "falls back to the order by borrow" in text and "125 min old" in text
+
+
+@pytest.mark.parametrize("mode", ["query_error", "not_a_database", "corrupt_row"])
+async def test_tool_keeps_the_live_answer_when_the_store_is_broken(tmp_path, mode):
+    """The sweeps over the store tools (test_tools_no_store.py, test_tools_corrupt_store.py) fail every provider too, so
+    this tool never reaches the store there: here the live answer is fine and only the store is broken."""
+    rt, _ = _rt(tmp_path, {})
+    await rt.store.init()
+    srv = build_server(rt)[0]
+    if mode == "query_error":
+        rt.store = _QueryFailingStore(rt.store)
+    elif mode == "not_a_database":
+        (tmp_path / "bad.sqlite").write_bytes(b"not sqlite " * 500)
+        rt.store = Store(tmp_path / "bad.sqlite")
+    else:
+        await rt.store.insert_margin_borrow(CALC - 86_400, CALC, [_row("STRK", 1, 1), _row("ALGO", 1, 1)])
+        await rt.store.conn.execute("UPDATE margin_borrow_snapshot SET borrow = 'abc' WHERE asset = 'STRK'")
+        await rt.store.conn.commit()
+    env = await call(srv, "margin_borrow_scan", limit=2)
+    assert env["ok"] and [x["asset"] for x in env["data"]["rows"]] == ["STRK", "ALGO"]
+    if mode == "corrupt_row":  # the bad row is skipped with a warning, the other one is compared
+        assert env["missing"] == [] and env["data"]["rows"][0]["borrow_change"] is None and env["data"]["rows"][1]["borrow_change"] > 0
+        assert any("1 stored margin_borrow_snapshot rows skipped" in w for w in env["warnings"])
+    else:
+        assert [(m["field"], m["reason"]) for m in env["missing"]] == [("store", "backend_error")]
+        assert env["data"]["compared_with"] is None

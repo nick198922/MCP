@@ -23,6 +23,7 @@ import ast
 import re
 from pathlib import Path
 
+from conftest import parse_once
 from test_naive_datetime import _may_spell_ascii_names
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,7 +146,7 @@ def network_imports(source: str) -> list[tuple[int, str]]:
         return []
     banned = (*NETWORK_MODULES, CCXT)
     found: list[tuple[int, str]] = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(parse_once(source)):  # shared tree (tests/conftest.py), read only
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:

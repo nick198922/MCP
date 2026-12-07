@@ -126,8 +126,9 @@ def _find_spec_module(test: ast.expr) -> str | None:
     return None
 
 
-def imports_of(source: str, file: str = "<src>") -> dict[str, list[Use]]:
-    """{top-level module: uses} of absolute imports in one Python source. Raises SyntaxError. Pure."""
+def imports_of(source: str | ast.Module, file: str = "<src>") -> dict[str, list[Use]]:
+    """{top-level module: uses} of absolute imports in one Python source (the text, or its already parsed tree, which
+    is only read). Raises SyntaxError. Pure."""
     out: dict[str, list[Use]] = {}
 
     def add(module: str, line: int, conditional: bool, spec: frozenset[str]) -> None:
@@ -166,7 +167,7 @@ def imports_of(source: str, file: str = "<src>") -> dict[str, list[Use]]:
                 for child in getattr(node, name):
                     visit(child, conditional, spec)
 
-    visit(ast.parse(source, filename=file), False)
+    visit(source if isinstance(source, ast.Module) else ast.parse(source, filename=file), False)
     return out
 
 

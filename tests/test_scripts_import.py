@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import parse_once
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 
@@ -61,7 +63,8 @@ SIBLINGS = {p.stem for p in SCRIPTS.glob("*.py")}
 
 @cache
 def _tree(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    # shared with the other repository scanners (tests/conftest.py), read only
+    return parse_once(path.read_text(encoding="utf-8"), filename=str(path))
 
 
 def _bound_names(stmts: list[ast.stmt]) -> set[str]:

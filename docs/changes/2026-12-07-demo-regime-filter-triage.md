@@ -1,0 +1,2 @@
+- Тріаж картки `IDEA-20261206-demo-regime-filter` (критик A): `rejected`. Те саме питання закрите [звітом 04.11](../verification/2026-11-04-regime-side.md); зміна означення режиму (EMA50) — варіація параметра; MDE₈₀ ≈ 0.19–0.21R проти шуканих 0.15R.
+- Рев'ю: `docs/reviews/2026-12-07-demo-regime-filter-triage.md`.

@@ -133,7 +133,7 @@ The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
 
 ## 5. Closed areas (do not re-test variants; report path in `docs/verification/`)
 
-- Ranges, SFP, sweeps: ✗ mechanically and out of sample: `2026-10-12-doubletop-ranges-sfp.md`, `2026-10-12-sfp-oos-and-15m.md`.
+- Ranges, SFP, sweeps: ✗ mechanically and out of sample: `2026-10-12-doubletop-ranges-sfp.md`, `2026-10-12-sfp-oos-and-15m.md`. Session opens: London sweep `2026-10-16-session-stop-hunt.md`, NYSE-open false move and break of the 08:30–09:30 block `2026-12-07-nyse-open-absorption.md`: ✗, gross ≈ 0 and no better than other hours; only the 09:30–10:00 range entry had gross CI > 0 (+0.096R), net −0.035R.
 - Trend EMA 13/34 after an impulse (S14): ✗ (−0.086R net): `2026-10-17-course-s14-ema.md`.
 - Liquidation-cascade bounce: ✗ `2026-10-14-liquidation-flush.md`. The OI-confirmed version is ◯ for power: `2026-10-24-oi-confirmed-liquidation-flush.md`.
 - Top-trader versus crowd long/short divergence: ✗ `2026-10-24-toptrader-vs-crowd-divergence.md`.

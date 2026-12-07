@@ -6,7 +6,7 @@
     python3 scripts/channel_watch.py status             # what is waiting and why
     python3 scripts/channel_watch.py show --channel qivty [--ids 6394-6397,6400] [--since 2026-12-01] [--lib LIB-….md]
                                                         # one bounded, fenced printout of posts and library items
-    ... --channel qivty                                 # one channel only (default: every channel of WATCHED)
+    ... --channel qivty                                 # one channel only (default: every channel of WATCHED; show needs it)
 
 The channel's public web preview (https://t.me/s/<channel>) needs no login: up to 20 newest posts with text, photos,
 short videos and the duration of long ones. Posts are kept outside git in ~/private/library/courses/<channel>/live/<id>/
@@ -40,6 +40,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Iterator
@@ -101,12 +102,15 @@ DENIED = [
     "Read(~/.config/tradedesk/**)",
     "Read(~/.claude/.credentials.json)",
     "Read(~/.ssh/**)",
-    "Read(/etc/**)",
-    # the script SHOW_CMD runs and its imports (HERE): an absolute path in a rule starts with //
+    "Read(//etc/**)",  # an absolute path in a rule starts with //; /etc/** would be relative to the project
+    # the script SHOW_CMD runs and its imports (HERE)
     f"Edit(/{REPO_DIR}/**)",
     f"Write(/{REPO_DIR}/**)",
     "Edit(~/.local/bin/**)",
     "Write(~/.local/bin/**)",
+    # the watch clone's .git/, where the script runs git after the analyser (see GIT_SAFE and prepare_clone)
+    f"Edit(/{WATCH_DIR}/.git/**)",
+    f"Write(/{WATCH_DIR}/.git/**)",
 ]
 KEEP = ["docs/library", "docs/calls/calls.csv"]
 POST_RE = re.compile(r'data-post="([^"/]+)/(\d+)"')
@@ -275,10 +279,24 @@ def load_json(path: Path, default):
 
 
 def save_json(path: Path, data) -> None:
+    """Atomic write through a temp file with an unpredictable name: a directory the analyser planted at a fixed name
+    (it may write in the live folder) cannot make the save of a `refused` or `done` status fail.
+
+    mkstemp creates the file as 0600; it gets the mode a plain open() would give (0666 & ~umask), because on the
+    server the group bits become the ACL mask and 0600 would cut tdagent off the live folders (step 32)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        umask = os.umask(0)  # read it; the script is single-threaded, so the swap is not observable
+        os.umask(umask)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o666 & ~umask)
+            f.write(json.dumps(data, ensure_ascii=False, indent=1))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def export_last_id(channel: str) -> int:
@@ -468,19 +486,113 @@ def read_usage() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def git(*args: str, cwd: Path = WATCH_DIR, check: bool = True) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=check).stdout.strip()
+# The analyser writes in the watch clone, where the script then runs git. Command-line -c beats the repository config:
+# no hooks, no fsmonitor, no commit signing (gpg.program), no global attributes file. The rest of .git/ that runs code
+# (filter.*, credential.helper, core.sshCommand, include.path, url.*.insteadOf, info/attributes) is reset by
+# prepare_clone() before each run and compared after the analyser; ~/.gitconfig is not covered (BACKLOG, Bash(cp:*)).
+GIT_SAFE = [
+    *("-c", "core.hooksPath=/dev/null"),
+    *("-c", "core.fsmonitor=false"),
+    *("-c", "commit.gpgsign=false"),
+    *("-c", "core.attributesFile=/dev/null"),
+]
+GIT_PLANTS = ("info/attributes", "commondir", "hooks")  # read by git from .git/ besides config; none is needed here
 
 
-def prepare_clone(branch: str) -> None:
+def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
+    run = subprocess.run(["git", *GIT_SAFE, *args], cwd=cwd or WATCH_DIR, capture_output=True, text=True, check=check)
+    return run.stdout.strip()
+
+
+def git_config_text(url: str) -> str:
+    """The watch clone's whole .git/config: the origin remote and the committer, nothing the analyser could add."""
+    if any(c in url for c in '"\\\n\r'):
+        raise ValueError(f"unexpected origin url: {url!r}")
+    return (
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+        f'[remote "origin"]\n\turl = "{url}"\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+        "[user]\n\tname = tradedesk channel watch\n\temail = tradedesk-watch@users.noreply.github.com\n"
+    )
+
+
+def git_dir() -> Path:
+    d = WATCH_DIR / ".git"
+    if d.is_symlink() or not d.is_dir():
+        raise OSError(f"{d} is not a plain directory")
+    return d
+
+
+def reset_git_state(url: str) -> None:
+    """Drop whatever an earlier analyser planted in .git/ before this run's first fetch."""
+    d = git_dir()
+    for name in GIT_PLANTS:
+        p = d / name
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink(missing_ok=True)
+    (d / "config").unlink(missing_ok=True)  # not write_text over it: a planted symlink would be followed
+    (d / "config").write_text(git_config_text(url), encoding="utf-8")
+
+
+def git_state() -> tuple[bytes | None, list[str]]:
+    """What of .git/ can run code: the config bytes and the planted files present."""
+    d = git_dir()
+    cfg = d / "config"
+    text = None if cfg.is_symlink() or not cfg.is_file() else cfg.read_bytes()
+    return text, [n for n in GIT_PLANTS if os.path.lexists(d / n)]
+
+
+def prepare_clone(branch: str) -> tuple[bytes | None, list[str]]:
+    """A clean clone on a fresh branch from origin/main; returns git_state() to compare after the analyser."""
+    url = git("remote", "get-url", "origin", cwd=REPO_DIR)
     if not (WATCH_DIR / ".git").exists():
-        url = git("remote", "get-url", "origin", cwd=REPO_DIR)
-        subprocess.run(["git", "clone", "-q", url, str(WATCH_DIR)], check=True)
-        git("config", "user.name", "tradedesk channel watch")
-        git("config", "user.email", "tradedesk-watch@users.noreply.github.com")
+        git("clone", "-q", url, str(WATCH_DIR), cwd=REPO_DIR)
+    reset_git_state(url)
     git("fetch", "-q", "origin", "main")
     git("checkout", "-q", "-f", "-B", branch, "origin/main")
-    git("clean", "-fdxq")
+    git("clean", "-ffdxq")  # the second -f: a directory with its own .git (a nested repository) goes too
+    return git_state()
+
+
+SAFE_MODES = ("100644", "000000")  # a plain file, or a deletion; never a gitlink (160000), symlink (120000) or 100755
+
+
+def unsafe_staged() -> list[str]:
+    """Staged entries that are not plain files: '<mode> <path>' for each (git diff --cached --raw)."""
+    out = []
+    for line in git("diff", "--cached", "--raw", "--no-renames").splitlines():
+        meta, _, path = line.partition("\t")
+        fields = meta.split()
+        if len(fields) < 2 or fields[1] not in SAFE_MODES:
+            out.append(f"{fields[1] if len(fields) > 1 else '?'} {path}")
+    return out
+
+
+def refuse(channel: str, posts: list[dict], reason: str, deliver: bool) -> str:
+    """Stop on a sign of tampering: the batch becomes `refused` (no retry every 20 min), the owner gets a loud alert.
+
+    The owner puts a post back by setting its status to "new" in post.json after a look at the batch. The alert goes
+    before the statuses: a run stopped in between repeats the batch (and the alert) rather than leaving it refused in
+    silence.
+    """
+    ids = ", ".join("#" + str(p["id"]) for p in posts)
+    if deliver:
+        from tg_send import send  # noqa: PLC0415
+
+        send(
+            f"🛑 <b>{html.escape(channel)}: розбір {ids} зупинено</b>\n{html.escape(reason)}\n"
+            "Нічого не закомічено й не запушено; пости мають статус refused і самі не повторяться. "
+            "Переглянути партію (можлива ін'єкція в тексті поста); повернути пост — status new у його post.json.",
+            topic=TOPIC,
+            silent=False,
+        )
+    at = datetime.now(UTC).isoformat(timespec="seconds")
+    for p in posts:
+        p["status"] = "refused"
+        p.setdefault("analyses", []).append({"at": at, "pr": "", "refused": reason})
+        save_json(live_dir(channel) / str(p["id"]) / "post.json", p)
+    return f"refused: {reason}; posts {ids} marked refused"
 
 
 def prompt(posts: list[dict]) -> str:
@@ -506,11 +618,19 @@ def prompt(posts: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def denied_tools() -> list[str]:
+    """DENIED plus the live folders of the watched channels: the analyser only reads the posts (Read, show), while the
+    script keeps their status there. mkdir and cp (Bash(cp:*), see the BACKLOG item) are not covered by these rules:
+    a file written elsewhere can still be copied into live/; save_json does not depend on them."""
+    live = [f"{tool}(/{live_dir(c)}/**)" for c in dict.fromkeys([*WATCHED, *CHANNELS]) for tool in ("Edit", "Write")]
+    return [*DENIED, *live]
+
+
 def ask_claude(text: str, extra_dirs: list[Path]) -> tuple[str, bool]:
     cmd = [CLAUDE, "-p", text, "--output-format", "json", "--permission-mode", "acceptEdits", "--model", MODEL]
     for d in extra_dirs:
         cmd += ["--add-dir", str(d)]
-    cmd += ["--allowedTools", *ALLOWED, "--disallowedTools", *DENIED]
+    cmd += ["--allowedTools", *ALLOWED, "--disallowedTools", *denied_tools()]
     env = {**os.environ, "PATH": f"{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
     try:
         run = subprocess.run(cmd, cwd=WATCH_DIR, capture_output=True, text=True, timeout=CLAUDE_MAX_S, env=env)
@@ -524,7 +644,9 @@ def ask_claude(text: str, extra_dirs: list[Path]) -> tuple[str, bool]:
 
 
 def ready_posts(posts: list[dict]) -> list[dict]:
-    """Posts to analyse now: new ones (their videos may still wait), and posts whose video transcript just arrived."""
+    """Posts to analyse now: new ones (their videos may still wait), and posts whose video transcript just arrived.
+
+    A `refused` post (see refuse()) is never taken again by itself: the owner puts it back."""
     out = []
     for p in posts:
         if p.get("status") == "new" or (p.get("status") == "video_wait" and make_transcripts(p)):
@@ -560,15 +682,23 @@ def analyze(channel: str, deliver: bool = True) -> str:
         return f"{len(todo)} post(s) wait for the daily batch"
     ids = "-".join(str(p["id"]) for p in todo[:3]) + ("-more" if len(todo) > 3 else "")
     branch = f"agent/{datetime.now(UTC):%Y-%m-%d}-library-{channel.lower()}-{ids}"
-    prepare_clone(branch)
+    before = prepare_clone(branch)
     answer, ok = ask_claude(prompt(todo), [live_dir(channel), videos_out(channel)])
     if not ok:
         return f"claude failed: {answer[:300]}"
+    if git_state() != before:  # git must not run on what the analyser wrote into .git/ (status, add, commit, push)
+        return refuse(channel, todo, ".git/ of the watch clone changed during the analysis", deliver)
+    try:
+        git("add", "-A", "--", *KEEP)  # only the library and the calls; anything else Claude touched is dropped
+    except subprocess.CalledProcessError as e:  # e.g. a fake nested repository: a plain error would repeat the batch
+        return refuse(channel, todo, f"git add failed: {(e.stderr or '').strip()[:200]}", deliver)
+    bad = unsafe_staged()  # a nested repository (gitlink) or a symlink would be committed and pushed as such
+    if bad:
+        return refuse(channel, todo, f"not plain files staged: {', '.join(bad[:5])}", deliver)
     if not deliver:
         return answer + "\n\n" + git("status", "--short")
     from tg_send import send  # noqa: PLC0415
 
-    git("add", "-A", "--", *KEEP)  # only the library and the calls; anything else Claude touched is dropped
     pr_url = ""
     if git("diff", "--cached", "--name-only"):
         msg = f"Library: {channel} posts {', '.join('#' + str(p['id']) for p in todo)}\n\nAnalysed by scripts/channel_watch.py (claude -p, docs/agents/channel-watch.md)."
@@ -778,7 +908,8 @@ def status(channel: str) -> str:
     lines = [f"{channel}: last post seen #{state.get('last_id', '?')}"]
     for p in all_posts(channel):
         if p.get("status") != "done":
-            lines.append(f"  #{p['id']} {p['date'][:10]} {p['status']} video={p.get('video_plan') or '-'}")
+            why = ((p.get("analyses") or [{}])[-1].get("refused") or "") if p.get("status") == "refused" else ""
+            lines.append(f"  #{p['id']} {p['date'][:10]} {p['status']} video={p.get('video_plan') or '-'}" + (f" ({why})" if why else ""))
     return "\n".join(lines)
 
 
@@ -796,6 +927,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     channels = [a.channel] if a.channel else CHANNELS
     if a.cmd == "show":
+        if not a.channel:  # every channel at once would pass the analyser's Bash output cut
+            ap.error("show needs --channel")
         try:
             ids = parse_ids(a.ids) if a.ids else None
             for day in (a.since, a.until):
@@ -830,7 +963,10 @@ def run_one(cmd: str, channel: str, dry: bool) -> bool:
             if cmd in ("poll", "run"):
                 print(f"{channel}: new posts: {len(poll(channel))}")
             if cmd in ("analyze", "run"):
-                print(f"{channel}: {analyze(channel, deliver=not dry)}")
+                result = analyze(channel, deliver=not dry)
+                print(f"{channel}: {result}")
+                if result.startswith("refused:"):  # a non-zero exit: the unit's OnFailure fires
+                    return False
         except (OSError, ValueError, subprocess.SubprocessError) as e:  # one channel failing must not stop the others
             print(f"{channel}: error: {e}", file=sys.stderr)
             return False

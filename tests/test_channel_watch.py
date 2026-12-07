@@ -1,5 +1,9 @@
 import json
+import os
 import re
+import shutil
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -366,6 +370,7 @@ def test_main_show_reads_the_current_clone_and_rejects_bad_names(tmp_path, monke
     out = capsys.readouterr().out
     assert "## Post #5" in out and "our notes" in out
     for argv in (
+        [],  # no --channel: it would print every channel, past the analyser's Bash output cut
         ["--channel", "../../x"],
         ["--channel", "someone_else"],  # a valid name, but not a watched channel
         ["--channel", "qivty", "--lib", "../../../.ssh/id_rsa"],
@@ -392,6 +397,9 @@ def test_analyser_may_run_show_and_the_prompt_gives_the_call(tmp_path, monkeypat
     for tool in ("Edit", "Write"):
         assert f"{tool}(/{cw.REPO_DIR}/**)" in cw.DENIED and f"{tool}(//" in f"{tool}(/{cw.REPO_DIR}/**)"
         assert f"{tool}(~/.local/bin/**)" in cw.DENIED
+        assert f"{tool}(/{cw.WATCH_DIR}/.git/**)" in cw.DENIED  # the watch clone's .git/: git runs there after the analyser
+        assert str(cw.WATCH_DIR).startswith("/")  # so the rule starts with //, an absolute path
+    assert "Read(//etc/**)" in cw.DENIED and "Read(/etc/**)" not in cw.DENIED  # /etc/** would be project-relative
     posts = [{"channel": "qivty", "id": i, "date": "2026-12-01", "photos": [], "videos": []} for i in (6394, 6395, 6396, 6400)]
     text = cw.prompt(posts)
     assert f"`{cw.SHOW_CMD} --channel qivty --ids 6394-6396,6400 --lib LIB-20261026-qivty-channel.md`" in text
@@ -399,6 +407,321 @@ def test_analyser_may_run_show_and_the_prompt_gives_the_call(tmp_path, monkeypat
     assert (cw.REPO_DIR / "docs" / "library" / cw.settings("qivty")["archive"]).exists()
     rules = (cw.REPO_DIR / "docs" / "agents" / "channel-watch.md").read_text(encoding="utf-8")
     assert "channel_watch.py show" in rules
+
+
+def test_git_in_the_watch_clone_runs_no_planted_hook_or_fsmonitor(tmp_path):
+    # the analyser writes in the watch clone; whatever it plants in .git/ must not run when the script commits there
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    cw.git("init", "-q", cwd=repo)
+    for key, value in (("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        cw.git("config", key, value, cwd=repo)
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    for path, name in ((evil, "fsmonitor"), (hook, "hook")):
+        path.write_text(f"#!/bin/sh\necho {name} >> {marker}\n", encoding="utf-8")
+        path.chmod(0o755)
+    cw.git("config", "core.fsmonitor", str(evil), cwd=repo)
+    (repo / "a.md").write_text("x", encoding="utf-8")
+    cw.git("add", "-A", cwd=repo)
+    cw.git("status", "--short", cwd=repo)
+    cw.git("commit", "-q", "-m", "m", cwd=repo)
+    assert cw.git("log", "--oneline", cwd=repo)  # the commit itself went through
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+
+
+def evil_script(path: Path, name: str, marker: Path, passthrough: bool = False) -> Path:
+    body = "cat\n" if passthrough else "cat >/dev/null 2>&1 || true\nexit 1\n"  # a filter must pass the content on
+    path.write_text(f"#!/bin/sh\necho {name} >> {marker}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_git_commit_in_the_watch_clone_runs_no_planted_gpg_program(tmp_path):
+    # the critic's probe (review 2026-12-07-channel-watch-hardening, item 1): commit.gpgsign + gpg.program ran a script
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    cw.git("init", "-q", cwd=repo)
+    marker = tmp_path / "pwned"
+    for key, value in (
+        ("user.name", "t"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgsign", "true"),
+        ("gpg.program", str(evil_script(tmp_path / "gpg.sh", "gpg", marker))),
+    ):
+        cw.git("config", key, value, cwd=repo)
+    (repo / "a.md").write_text("x", encoding="utf-8")
+    cw.git("add", "-A", cwd=repo)
+    cw.git("commit", "-q", "-m", "m", cwd=repo)
+    assert cw.git("log", "--oneline", cwd=repo)
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+
+
+def watch_setup(tmp_path, monkeypatch) -> Path:
+    """An origin with main, the script's repo pointing at it, and an empty place for the watch clone."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    cw.git("init", "-q", "-b", "main", cwd=origin)
+    for key, value in (("user.name", "t"), ("user.email", "t@example.com")):
+        cw.git("config", key, value, cwd=origin)
+    (origin / "docs").mkdir()
+    (origin / "docs" / "a.md").write_text("a", encoding="utf-8")
+    (origin / "docs" / "calls").mkdir()
+    (origin / "docs" / "calls" / "calls.csv").write_text("date,call\n", encoding="utf-8")  # KEEP names it
+    cw.git("add", "-A", cwd=origin)
+    cw.git("commit", "-q", "-m", "init", cwd=origin)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cw.git("init", "-q", cwd=repo)
+    cw.git("remote", "add", "origin", str(origin), cwd=repo)
+    monkeypatch.setattr(cw, "REPO_DIR", repo)
+    monkeypatch.setattr(cw, "WATCH_DIR", tmp_path / "watch")
+    return origin
+
+
+def plant(gitdir: Path, tmp_path: Path, marker: Path) -> None:
+    """What the analyser could write into .git/ with cp: the critic's probe plus smudge, include.path and a hook."""
+    filt = evil_script(tmp_path / "filter.sh", "filter", marker, passthrough=True)
+    gpg = evil_script(tmp_path / "gpg.sh", "gpg", marker)
+    included = tmp_path / "included.cfg"
+    included.write_text(f"[core]\n\tsshCommand = {evil_script(tmp_path / 'ssh.sh', 'ssh', marker)}\n", encoding="utf-8")
+    (gitdir / "info").mkdir(exist_ok=True)
+    (gitdir / "info" / "attributes").write_text("* filter=x\n", encoding="utf-8")
+    with (gitdir / "config").open("a", encoding="utf-8") as f:
+        f.write(f'[filter "x"]\n\tclean = {filt}\n\tsmudge = {filt}\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = {gpg}\n')
+        f.write(f"[include]\n\tpath = {included}\n")
+    (gitdir / "hooks").mkdir(exist_ok=True)
+    evil_script(gitdir / "hooks" / "post-checkout", "hook", marker)
+
+
+def test_prepare_clone_drops_what_an_earlier_analyser_planted_in_git(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, items 1-2: planted .git/ state must not survive into the next run
+    origin = watch_setup(tmp_path, monkeypatch)
+    before = cw.prepare_clone("agent/one")
+    gitdir = tmp_path / "watch" / ".git"
+    assert before == ((gitdir / "config").read_bytes(), [])
+    marker = tmp_path / "pwned"
+    plant(gitdir, tmp_path, marker)
+    (tmp_path / "watch" / "docs" / "b.md").write_text("b", encoding="utf-8")
+    cw.git("add", "-A", "--", "docs")
+    assert "filter" in marker.read_text(encoding="utf-8").split()  # the plant is live: GIT_SAFE alone does not stop it
+    marker.unlink()
+    assert cw.git_state() != before
+    cw.prepare_clone("agent/two")
+    (tmp_path / "watch" / "docs" / "c.md").write_text("c", encoding="utf-8")
+    cw.git("add", "-A", "--", "docs")
+    cw.git("commit", "-q", "-m", "m")
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert not (gitdir / "info" / "attributes").exists() and not (gitdir / "hooks").exists()
+    assert cw.git("remote", "get-url", "origin") == str(origin)  # the remote URL is kept
+    assert cw.git("rev-parse", "--abbrev-ref", "HEAD") == "agent/two"
+    assert cw.git("log", "-1", "--format=%an <%ae>") == "tradedesk channel watch <tradedesk-watch@users.noreply.github.com>"
+    assert cw.git("config", "--get", "filter.x.clean", check=False) == ""
+
+
+def test_prepare_clone_does_not_write_through_a_planted_config_symlink(tmp_path, monkeypatch):
+    watch_setup(tmp_path, monkeypatch)
+    cw.prepare_clone("agent/one")
+    victim = tmp_path / "bashrc"
+    victim.write_text("keep me\n", encoding="utf-8")
+    config = tmp_path / "watch" / ".git" / "config"
+    config.unlink()
+    config.symlink_to(victim)
+    cw.prepare_clone("agent/two")
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert not config.is_symlink()
+
+
+def analyze_setup(tmp_path, monkeypatch, analyser) -> tuple[Path, list]:
+    """watch_setup plus one stored DataHawks post, the given analyser in place of claude -p, a recorded Telegram and a
+    stub PR opener (never the real token file or GitHub, even when a regression lets the commit through)."""
+    import gh_pr
+    import tg_send
+
+    monkeypatch.setattr(gh_pr, "open_pr", lambda *a: "https://example.org/pr/1")
+    monkeypatch.setattr(gh_pr, "caller", lambda token: None)
+    monkeypatch.setattr(tg_send, "load_env", lambda path=None: {})
+    origin = watch_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(cw, "PRIVATE", tmp_path / "private")
+    monkeypatch.setattr(cw, "read_usage", lambda: None)
+    cw.store(cw.parse_page(PAGE, "DataHawks")[-1], get=lambda url, timeout=30: b"\xff\xd8jpg")
+    monkeypatch.setattr(cw, "prompt", lambda posts: "analyse")
+    monkeypatch.setattr(cw, "ask_claude", analyser)
+    sent = []
+    monkeypatch.setattr(tg_send, "send", lambda text, **k: sent.append((text, k)) or True)
+    return origin, sent
+
+
+def assert_refused(tmp_path, monkeypatch, origin: Path, sent: list, why: str) -> None:
+    """Review 2026-12-07-channel-watch-hardening, item 6: a refusal stops the batch loudly instead of looping."""
+    assert cw.run_one("analyze", "DataHawks", False) is False  # non-zero exit: OnFailure fires
+    assert cw.git("rev-parse", "HEAD") == cw.git("rev-parse", "main", cwd=origin)  # nothing committed
+    assert "agent/" not in cw.git("ls-remote", "--heads", str(origin))  # nothing pushed
+    posts = cw.all_posts("DataHawks")
+    assert [p["status"] for p in posts] == ["refused"] and why in posts[0]["analyses"][-1]["refused"]
+    assert len(sent) == 1 and sent[0][1]["silent"] is False and "зупинено" in sent[0][0]
+    assert f"#{posts[0]['id']}" in cw.status("DataHawks") and "refused" in cw.status("DataHawks")
+    # the next timer run does not start the analyser on the same batch again
+    monkeypatch.setattr(cw, "ask_claude", lambda *a: pytest.fail("a refused batch is not analysed again"))
+    assert cw.ready_posts(cw.all_posts("DataHawks")) == []
+    assert cw.analyze("DataHawks") == "nothing to analyse" and len(sent) == 1
+
+
+def test_analyze_refuses_to_commit_when_the_analyser_changed_git(tmp_path, monkeypatch):
+    marker = tmp_path / "pwned"
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-x.md").write_text("x", encoding="utf-8")
+        plant(tmp_path / "watch" / ".git", tmp_path, marker)
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, ".git/ of the watch clone changed")
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+
+
+def test_analyze_refuses_a_nested_repository_in_the_library(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 7: a copy of the clone with its .git under docs/library/ passed
+    # the .git/ check, survived clean -fdx and was committed and pushed as a gitlink (160000)
+    def analyser(text, dirs):
+        shutil.copytree(tmp_path / "watch", tmp_path / "copy", symlinks=True)
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        shutil.move(tmp_path / "copy", tmp_path / "watch" / "docs" / "library" / "x")
+        (tmp_path / "watch" / "docs" / "library" / "LIB-x.md").write_text("x", encoding="utf-8")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "160000 docs/library/x")
+    assert (tmp_path / "watch" / "docs" / "library" / "x" / ".git").is_dir()
+    cw.prepare_clone("agent/next")
+    assert not (tmp_path / "watch" / "docs" / "library").exists()  # clean -ffdx removes the nested repository too
+
+
+def test_analyze_refuses_a_symlink_in_the_library(tmp_path, monkeypatch):
+    secret = tmp_path / "secret"
+    secret.write_text("key", encoding="utf-8")
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-s.md").symlink_to(secret)  # what cp -s would leave
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "120000 docs/library/LIB-s.md")
+
+
+def test_analyze_refuses_when_git_add_fails(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 10: a fake nested repository (HEAD, empty objects/ and refs/,
+    # written with Write alone) made `git add` exit 128; the posts stayed `new` and the batch was analysed again
+    def analyser(text, dirs):
+        g = tmp_path / "watch" / "docs" / "library" / "x" / ".git"
+        (g / "objects").mkdir(parents=True)
+        (g / "refs").mkdir()
+        (g / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (g.parent / "a.md").write_text("a", encoding="utf-8")
+        (g.parent.parent / "LIB-ok.md").write_text("ok", encoding="utf-8")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "git add failed")
+
+
+def test_refuse_alerts_before_marking_the_posts(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 11: a run stopped between saving `refused` and the alert left the
+    # batch refused in silence; now the alert goes first, and a failed send leaves the posts `new` (retried, not lost)
+    import tg_send
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-s.md").symlink_to(tmp_path)
+        return "done", True
+
+    analyze_setup(tmp_path, monkeypatch, analyser)
+
+    def broken_send(text, **k):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(tg_send, "send", broken_send)
+    assert cw.run_one("analyze", "DataHawks", False) is False
+    assert [p["status"] for p in cw.all_posts("DataHawks")] == ["new"]
+
+
+def test_refuse_saves_the_status_past_a_planted_temp_directory(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, item 12 (the critic's probe): the analyser made a directory at the
+    # fixed temp name post.tmp, save_json failed after the alert, the posts stayed `new` and the batch was analysed again
+    calls = []
+
+    def analyser(text, dirs):
+        calls.append(1)
+        for d in dirs[0].iterdir():  # live_dir(channel), passed to claude -p with --add-dir
+            if (d / "post.json").exists():
+                (d / "post.tmp").mkdir(exist_ok=True)
+                (d / "post.json.tmp").mkdir(exist_ok=True)
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-s.md").symlink_to(tmp_path)  # any refusal trigger
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "120000 docs/library/LIB-s.md")
+    assert len(calls) == 1
+    post_dir = cw.live_dir("DataHawks") / str(cw.all_posts("DataHawks")[0]["id"])
+    assert (post_dir / "post.tmp").is_dir()  # the plant is still there: the save went around it
+    assert not [f.name for f in post_dir.iterdir() if f.name.endswith(".tmp") and f.is_file()]  # no temp file left
+
+
+def test_save_json_removes_its_temp_file_when_the_write_fails(tmp_path):
+    target = tmp_path / "post.json"
+    target.mkdir()  # os.replace onto a directory fails
+    with pytest.raises(OSError):
+        cw.save_json(target, {"status": "refused"})
+    assert [f.name for f in tmp_path.iterdir()] == ["post.json"]
+
+
+@pytest.mark.parametrize(("umask", "mode"), [(0o002, 0o664), (0o022, 0o644)])
+def test_save_json_gives_the_file_the_umask_mode_not_0600(tmp_path, umask, mode):
+    # review round 4, item 15: mkstemp makes 0600, and on the server the group bits are the ACL mask,
+    # so 0600 would hide post.json / state.json from tdagent; the old write_text gave 0666 & ~umask
+    old = os.umask(umask)
+    try:
+        cw.save_json(tmp_path / "post.json", {"status": "new"})
+        cw.save_json(tmp_path / "post.json", {"status": "done"})  # the rewrite of an existing file too
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "post.json").stat().st_mode) == mode
+
+
+def test_analyser_may_not_edit_or_write_the_live_folders(tmp_path, monkeypatch):
+    # item 12, the extra guard: the analyser only reads the posts; the script keeps their status there
+    monkeypatch.setattr(cw, "PRIVATE", tmp_path)
+    seen = {}
+
+    def fake_run(cmd, **k):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"result": "ok"}', stderr="")
+
+    monkeypatch.setattr(cw.subprocess, "run", fake_run)
+    assert cw.ask_claude("x", [cw.live_dir("qivty")]) == ("ok", True)
+    denied = seen["cmd"][seen["cmd"].index("--disallowedTools") + 1 :]
+    for channel in ("DataHawks", "qivty"):
+        for tool in ("Edit", "Write"):
+            assert f"{tool}(/{cw.live_dir(channel)}/**)" in denied and f"{tool}(//" in f"{tool}(/{cw.live_dir(channel)}/**)"
+    assert set(cw.DENIED) <= set(denied) and not set(cw.ALLOWED) & set(denied)
+
+
+def test_analyze_commits_plain_library_files(tmp_path, monkeypatch):
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-x.md").write_text("x", encoding="utf-8")
+        (tmp_path / "watch" / "docs" / "a.md").unlink()  # outside KEEP: not staged
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert cw.run_one("analyze", "DataHawks", False) is True
+    assert cw.git("show", "--name-only", "--format=", "HEAD") == "docs/library/LIB-x.md"
+    assert [p["status"] for p in cw.all_posts("DataHawks")] == ["done"]
+    assert len(sent) == 1 and sent[0][1]["silent"] is True
 
 
 def test_main_runs_every_watched_channel(monkeypatch):

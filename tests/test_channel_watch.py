@@ -663,7 +663,104 @@ def test_analyze_refuses_an_index_entry_that_is_not_a_blob(tmp_path, monkeypatch
         return "done", True
 
     origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
-    assert_refused(tmp_path, monkeypatch, origin, sent, "100644 docs/odd.bin (staged blob unreadable)")
+    assert_refused(tmp_path, monkeypatch, origin, sent, "100644 docs/odd.bin (staged object is a commit, not a blob)")
+
+
+def test_analyze_refuses_an_index_entry_that_is_a_tag_of_a_blob(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-big-blob, round 3, item 6: `cat-file -s <tag>^{blob}` peels an annotated tag to
+    # the blob it wraps and gives that blob's size, so a deliberately built index entry with a tag id passed the check
+    def analyser(text, dirs):
+        lib = tmp_path / "watch" / "docs" / "library"
+        lib.mkdir(parents=True)
+        (lib / "LIB-g.md").write_text("ok", encoding="utf-8")
+        payload = tmp_path / "payload.bin"
+        payload.write_bytes(b"small")
+        blob = cw.git("hash-object", "-w", str(payload))
+        cw.git("tag", "-a", "-m", "t", "wrapped", blob)
+        tag = cw.git("rev-parse", "wrapped")
+        assert cw.git("cat-file", "-t", tag) == "tag" and cw.git("cat-file", "-s", f"{tag}^{{blob}}") == "5"
+        cw.git("update-index", "--add", "--cacheinfo", f"100644,{tag},docs/tagged.bin")  # outside KEEP: add -A keeps it
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "100644 docs/tagged.bin (staged object is a tag, not a blob)")
+
+
+def plant_replace(old: str, new: str, where: str) -> None:
+    """What cp into .git/ could leave: refs/replace/<old> -> <new>, as a loose ref file or as a line in packed-refs
+    (the second is not in GIT_PLANTS, so only core.useReplaceRefs=false in GIT_SAFE stops it)."""
+    gitdir = cw.WATCH_DIR / ".git"
+    if where == "loose":
+        (gitdir / "refs" / "replace").mkdir(parents=True, exist_ok=True)
+        (gitdir / "refs" / "replace" / old).write_text(new + "\n", encoding="utf-8")
+    else:
+        cw.git("update-ref", f"refs/replace/{old}", new)
+        cw.git("pack-refs", "--all")
+        if (gitdir / "refs" / "replace").exists():
+            (gitdir / "refs" / "replace").rmdir()  # empty after pack-refs: only packed-refs holds the ref
+    # the plant is live for git without the -c: it reads the replacement instead of the staged object
+    seen = subprocess.run(["git", "cat-file", "-s", old], cwd=cw.WATCH_DIR, capture_output=True, text=True, check=True)
+    assert seen.stdout.strip() == cw.git("cat-file", "-s", new)
+
+
+# review 2026-12-07-channel-watch-git-hardening, item 1: `cat-file -t/-s` followed a planted refs/replace/<sha>, so a
+# tag or a big blob in the index passed as the small blob it was replaced with, and the real object went to origin
+REPLACE_REFUSALS = {"loose": ".git/ of the watch clone changed", "packed": None}
+
+
+@pytest.mark.parametrize("where", ["loose", "packed"])
+def test_analyze_refuses_a_tag_of_a_blob_behind_a_replace_ref(tmp_path, monkeypatch, where):
+    def analyser(text, dirs):
+        lib = tmp_path / "watch" / "docs" / "library"
+        lib.mkdir(parents=True)
+        (lib / "LIB-g.md").write_text("ok", encoding="utf-8")
+        payload = tmp_path / "payload.bin"
+        payload.write_bytes(b"small")
+        blob = cw.git("hash-object", "-w", str(payload))
+        cw.git("tag", "-a", "-m", "t", "wrapped", blob)
+        tag = cw.git("rev-parse", "wrapped")
+        cw.git("update-index", "--add", "--cacheinfo", f"100644,{tag},docs/tagged.bin")  # outside KEEP: add -A keeps it
+        plant_replace(tag, blob, where)
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    why = REPLACE_REFUSALS[where] or "100644 docs/tagged.bin (staged object is a tag, not a blob)"
+    assert_refused(tmp_path, monkeypatch, origin, sent, why)
+
+
+@pytest.mark.parametrize("where", ["loose", "packed"])
+def test_analyze_refuses_a_big_blob_replaced_by_a_small_one(tmp_path, monkeypatch, where):
+    monkeypatch.setattr(cw, "MAX_BLOB_BYTES", 1000)
+    monkeypatch.setattr(cw, "MAX_PUSH_BYTES", 1500)
+
+    def analyser(text, dirs):
+        lib = tmp_path / "watch" / "docs" / "library"
+        lib.mkdir(parents=True)
+        (lib / "LIB-v.md").write_text("ok", encoding="utf-8")
+        (lib / "video.mp4").write_bytes(b"\0" * 2000)  # over both limits; `git add -A` stages exactly this blob
+        big = cw.git("hash-object", "-w", str(lib / "video.mp4"))
+        payload = tmp_path / "payload.bin"
+        payload.write_bytes(b"small")
+        plant_replace(big, cw.git("hash-object", "-w", str(payload)), where)
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    why = REPLACE_REFUSALS[where] or "100644 docs/library/video.mp4 (2000 bytes > 1000)"
+    assert_refused(tmp_path, monkeypatch, origin, sent, why)
+    if where == "packed":
+        assert "total staged 2002 bytes > 1500" in cw.all_posts("DataHawks")[0]["analyses"][-1]["refused"]
+
+
+def test_unsafe_staged_refuses_an_executable_file(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-git-hardening, item 2: 100755 is outside SAFE_MODES, so far without a test
+    watch_setup(tmp_path, monkeypatch)
+    cw.prepare_clone("agent/one")
+    lib = tmp_path / "watch" / "docs" / "library"
+    lib.mkdir(parents=True)
+    (lib / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (lib / "run.sh").chmod(0o755)
+    cw.git("add", "-A", "--", "docs")
+    assert cw.unsafe_staged() == ["100755 docs/library/run.sh"]
 
 
 def test_analyze_refuses_when_the_staged_total_is_over_the_push_limit(tmp_path, monkeypatch):

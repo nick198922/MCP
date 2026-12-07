@@ -630,8 +630,15 @@ def make_transports(state: State) -> dict:
         # (tests/test_market_flow.py); here they only keep every other test off the real network.
         return httpx.Response(404, text="not mocked")
 
+    def binance_web(req: httpx.Request) -> httpx.Response:
+        # real margin borrow / repay rows (2026-12-07, trimmed), calculated 5 min before NOW
+        body = json.loads((Path(__file__).parent / "fixtures" / "binance_margin_borrow_repay_2026-12-07.json").read_text(encoding="utf-8"))
+        body["data"]["calculationTime"] = int(NOW.timestamp() - 300) * 1000
+        return httpx.Response(200, json=body)
+
     return {
         "binance_spot": httpx.MockTransport(not_mocked),
+        "binance_spot:web": httpx.MockTransport(binance_web),
         "coinbase": httpx.MockTransport(not_mocked),
         # The collector's traders job (any runtime with collector_enabled and a lifespan) reads these two: without a mock
         # tests/test_pm_gap.py downloaded the real Hyperliquid leaderboard, up to ~30 s a test (tests/test_traders.py

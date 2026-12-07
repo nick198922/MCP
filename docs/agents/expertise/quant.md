@@ -1,7 +1,6 @@
 # Quant expertise file
 
-Maintained by the quant itself: at the end of each run, append new verified facts and fix wrong ones, and keep this file at 150 lines or fewer.
-The code wins over this file. If they disagree, trust the code and correct the line here.
+Maintained by the quant itself: at the end of each run, append new verified facts and fix wrong ones, and keep this file at 150 lines or fewer. The code wins over this file. If they disagree, trust the code and correct the line here.
 
 Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BACKLOG «З розбору IndyDevDan»: experiment; judged by `scripts/agent_tool_calls.py quant` after 5 runs). Paths are relative to the repo root, and `rt` comes from `_, rt = build_server()` (`tradedesk.server`, used by `scripts/verify_carry_alts.py`).
 
@@ -9,8 +8,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
 
 - Binance USDT-M candles, deep history, including delisted symbols: `rt.binance_vision.um_klines_monthly(sym, interval, y, m)` and `um_klines_daily(sym, interval, "YYYY-MM-DD")` in `src/tradedesk/providers/binance_vision.py`. Use the monthly files for old history and the daily files for the current month.
   - Spot has `spot_klines_monthly` and `spot_klines_daily`.
-  - Taker-buy volume has `um_klines_taker_monthly` and `spot_klines_taker_monthly`.
-  - Symbol lists come from `um_symbols()` and `spot_symbols()`.
+  - Taker-buy volume has `um_klines_taker_monthly` and `spot_klines_taker_monthly`; symbol lists come from `um_symbols()` and `spot_symbols()`.
 - Binance premium-index and mark-price klines: `um_premium_index_monthly`, `um_premium_index_daily` and `um_mark_price_monthly` in `binance_vision.py`.
 - Binance 5-minute OI and long/short archive (`metrics`): `um_metrics_daily(sym, day)`, `um_metrics_ratios_daily` and `parse_metrics_zip`. It is documented in `docs/knowledge/data-sources.md`, including a `create_time` semantics change around 2024-03-04 and empty top-trader columns in most files from 2022.
 - Binance depth archive: `um_book_depth_daily`. Daily features of the top-200 are cached in `~/.cache/tradedesk-agents/market_makers_depth/depth/<SYM>/<YYYY-MM>.json` (`n_snap`, `d1`/`d2` mean AND `d1_med`/`d2_med` median, ±1/±2 % only, no ±0.2 %): 2023-01…2024-04 and 2024-09…2026-09; 2024-05…08 missing (count 06.12, `docs/verification/2026-12-06-oi-depth-fragility-count.md`). `universe.json` there: point-in-time top-200, 648 members.
@@ -52,6 +50,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `trader_snapshot`: HL/Polymarket top-trader snapshots.
   - `demo_trade`: demo-account journal. Its `closed_ts` is the sync time, not the stop time.
   - `ohlcv_hist` exists in the schema but had 0 rows on 2026-12-06, so fetch candles from the providers above.
+- X-traders card (`docs/ideas/IDEA-20261113-x-traders.md`, item 5): blocked since 25.11 (no open 4b specs; KX-6, DOC-5, BCX-3 forward only). Before any batch, check for 2026-11 in `done_months` with Grep on `docs/library/courses/x-*/state.json` and the git log of the four `docs/library/LIB-*-x-*.md` profiles; the card is huge, so Grep `^- \[ \] 5\.` and read only its sub-bullets.
 - Library items made by the channel watcher: provenance is the git author `tradedesk channel watch` (`git log --author=channel.watch --diff-filter=A -- docs/library/`), not the «Джерело» field (some DataHawks items lack the «автоматичне стеження» marker); `docs/calls/calls.csv` starts with `#` comment lines, skip them before `csv.DictReader` (`docs/verification/2026-12-06-channel-watch-yield.md`).
 
 ## 2. Pagination, caching, pacing (reuse, do not rewrite)

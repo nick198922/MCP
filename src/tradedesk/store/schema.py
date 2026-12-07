@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 
 # Each migration is a list of SQL statements executed in a single transaction.
 # `PRAGMA user_version` is bumped by Store.init() inside the same explicit transaction,
@@ -1186,5 +1186,23 @@ MIGRATIONS: dict[int, list[str]] = {
         )
         """,
         "CREATE INDEX IF NOT EXISTS journal_stop_moves_trade ON journal_stop_moves (journal_id)",
+    ],
+    48: [
+        # Binance margin borrow / repay of the trailing 24 h, every margin asset, one snapshot per UTC hour
+        # (collector/margin_borrow.py, analytics/margin_borrow.py). The website serves only the current rolling window, so
+        # this table is the only history. Gross flows, not outstanding loans; snapshots less than 24 h apart overlap.
+        # ~510 assets x 24 a day (~0.6 MB). TRADEDESK_RETENTION_MARGIN_BORROW_DAYS, 0 = never pruned. Read-only data.
+        """
+        CREATE TABLE IF NOT EXISTS margin_borrow_snapshot (
+            ts INTEGER NOT NULL,                   -- unix seconds of Binance's calculationTime (end of the 24 h window)
+            asset TEXT NOT NULL,                   -- Binance asset as shown (untrusted text, cleaned; some are Chinese)
+            borrow REAL NOT NULL,                  -- borrowed in the 24 h to ts, coins
+            repay REAL NOT NULL,                   -- repaid in the 24 h to ts, coins
+            borrow_usd REAL NOT NULL,              -- the same in USDT, Binance's own conversion
+            repay_usd REAL NOT NULL,
+            fetched_ts INTEGER NOT NULL,           -- unix seconds when the answer was in
+            PRIMARY KEY (ts, asset)
+        ) WITHOUT ROWID
+        """,
     ],
 }

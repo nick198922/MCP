@@ -291,7 +291,7 @@ def test_imports_nested_in_statements_are_found():
     ("script", "missing", "call", "needs"),
     [
         ("tg_export", "bs4", lambda m, p: m.parse(p), "beautifulsoup4"),
-        ("tg_videos", "imageio_ffmpeg", lambda m, p: m.duration(p / "v.mp4"), "imageio-ffmpeg"),
+        ("tg_videos", "imageio_ffmpeg", lambda m, p: m.media_info(p / "v.mp4"), "imageio-ffmpeg"),
         ("yt_asr", "imageio_ffmpeg", lambda m, p: m.decode(p / "a.m4a"), "imageio-ffmpeg"),
         ("yt_frames", "PIL", lambda m, p: m.differences([p / "f.jpg"], 6.0), "pillow"),
         ("yt_frames", "imageio_ffmpeg", lambda m, p: m.extract_at(p / "v.mp4", p, [1.0]), "imageio-ffmpeg"),

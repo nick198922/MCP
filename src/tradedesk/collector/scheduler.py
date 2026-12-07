@@ -874,6 +874,7 @@ async def _retention_sweep(rt: "Runtime") -> int:
         ("option_xvenue_snapshot", s.retention_option_xvenue_days),
         ("coinalyze_history", s.retention_coinalyze_history_days),
         ("tradfi_spread", s.retention_tradfi_spread_days),
+        ("margin_borrow_snapshot", s.retention_margin_borrow_days),
     )
     for table, days in pairs:
         if days <= 0:
@@ -951,6 +952,10 @@ def build_default_scheduler(rt: "Runtime") -> Scheduler | None:
         from .hl_oi_cap import collect_hl_oi_cap  # noqa: PLC0415
 
         jobs.append(PeriodicJob(name="hl_oi_cap", period_seconds=s.collect_hl_oi_cap_seconds, fn=collect_hl_oi_cap))
+    if s.collect_margin_borrow_enabled:
+        from .margin_borrow import collect_margin_borrow  # noqa: PLC0415
+
+        jobs.append(PeriodicJob(name="margin_borrow", period_seconds=s.collect_margin_borrow_seconds, fn=collect_margin_borrow))
     if s.collect_flow_snapshot_enabled:
         from .flow_snapshot import collect_flow_snapshot  # noqa: PLC0415
 

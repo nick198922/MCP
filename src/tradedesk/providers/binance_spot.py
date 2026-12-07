@@ -1,5 +1,6 @@
 """Binance spot public market data (no key): klines with the taker-buy split; the depth snapshot that seeds the spot
-book of the book-walls collector (``depth``).
+book of the book-walls collector (``depth``); market-wide margin borrow / repay flows of the last 24 h from the website
+(``margin_borrow_repay``, another host: ``WEB_URL``).
 
 ccxt's unified OHLCV drops the taker-buy columns that spot CVD needs, so `/api/v3/klines` is read directly through
 our own `Http` (retries, rate limit, cache, health, `Evidence`). Rows are Binance's as-is:
@@ -18,6 +19,10 @@ from ..core.errors import ProviderError
 from ..core.http import Http
 
 BASE_URL = "https://api.binance.com"
+WEB_URL = "https://www.binance.com"
+MARGIN_PATH = "/bapi/margin/v1/public/margin/statistics/24h-borrow-and-repay"
+MARGIN_FIELDS = ("asset", "totalBorrow", "totalRepay", "totalBorrowInUsdt", "totalRepayInUsdt")
+MIN_CALC_MS, MAX_CALC_MS = 1_577_836_800_000, 4_102_444_800_000  # 2020-01-01 .. 2100-01-01: unix ms, not seconds or garbage
 KLINES_PAGE = 1000
 INTERVAL_MS = {
     "1m": 60_000,
@@ -97,11 +102,48 @@ async def walk_klines(
     return Fetched({"rows": [rows[k] for k in sorted(rows)], "complete": complete}, ev)
 
 
+def margin_body_problem(body: Any) -> tuple[str, str] | None:
+    """Why the margin statistics answer is not usable (an HTTP 200 body), or None. The endpoint is undocumented, so a code
+    other than "000000", an absent field (top level or in any coin row) or another shape is a failure of the provider,
+    never a guess. Field values are checked by `analytics.margin_borrow.parse_snapshot`, row by row."""
+    if not isinstance(body, dict):
+        return "backend_error", f"unexpected margin statistics shape: {type(body).__name__}"
+    if body.get("code") != "000000":
+        return "backend_error", f"margin statistics code {str(body.get('code'))[:20]}: {str(body.get('message'))[:120]}"
+    data = body.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("coins"), list):
+        return "backend_error", "unexpected margin statistics shape: no data.coins list"
+    calc = data.get("calculationTime")
+    if not isinstance(calc, int) or isinstance(calc, bool) or not MIN_CALC_MS <= calc <= MAX_CALC_MS:
+        return "backend_error", "unexpected margin statistics shape: calculationTime is not unix ms"
+    for row in data["coins"]:
+        absent = [k for k in MARGIN_FIELDS if k not in row] if isinstance(row, dict) else list(MARGIN_FIELDS)
+        if absent:
+            return "backend_error", f"unexpected margin statistics shape: a coin row without {', '.join(absent)}"
+    return None
+
+
 class BinanceSpot:
     name = "binance_spot"
 
-    def __init__(self, http: Http) -> None:
+    def __init__(self, http: Http, web: Http | None = None) -> None:
         self.http = http
+        self.web = web  # www.binance.com host
+
+    async def aclose(self) -> None:
+        await self.http.aclose()
+        if self.web is not None:
+            await self.web.aclose()
+
+    async def margin_borrow_repay(self) -> Fetched:
+        """Margin borrowing and repayment of the trailing 24 h per asset, all Binance margin users: ``{"calculationTime":
+        unix ms, "coins": [{"asset", "totalBorrow", "totalRepay" (coins), "totalBorrowInUsdt", "totalRepayInUsdt"}]}``.
+        Gross flows, not outstanding loans. The website's own endpoint, not part of the documented API: no key, ~70 KB,
+        ~510 assets, recomputed every 5 min, 2-5 min behind the clock (checked live 2026-12-07); it has no history."""
+        if self.web is None:
+            raise ProviderError(self.name, "config", "www.binance.com client not configured")
+        f = await self.web.get_json(MARGIN_PATH, ttl=60, tool="margin/24h-borrow-and-repay", args={}, check=margin_body_problem)
+        return Fetched(f.data["data"], f.evidence)
 
     async def klines(self, symbol: str, interval: str, start_ms: int, end_ms: int, limit: int = KLINES_PAGE) -> Fetched:
         """One page of `/api/v3/klines` with open time in [start_ms, end_ms] (both inclusive), at most 1000 rows."""

@@ -285,7 +285,9 @@ def stage_report(cache: Path, syms: list[str]) -> None:
     if ci is None or d["ci"] is None:
         raise SystemExit("not enough trades for the registered test")
     code, why = verdict(m, ci, d["diff"], d["ci"])
-    emit(f"\n**Вердикт за реєстрацією: {code}** — {why}")
+    g = diff(main, plc, "r_gross")["ci"]
+    note = "; CI різниці gross містить 0: перевагу години над плацебо без витрат не показано" if g[0] <= 0 <= g[1] else ""
+    emit(f"\n**Вердикт за реєстрацією: {code}** — {why}{note}")
 
     emit(f"\n## Стійкість (вердикту не змінює)\n{HDR}")
     if set(syms) != set(CORE):

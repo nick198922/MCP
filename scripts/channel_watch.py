@@ -6,7 +6,7 @@
     python3 scripts/channel_watch.py status             # what is waiting and why
     python3 scripts/channel_watch.py show --channel qivty [--ids 6394-6397,6400] [--since 2026-12-01] [--lib LIB-….md]
                                                         # one bounded, fenced printout of posts and library items
-    ... --channel qivty                                 # one channel only (default: every channel of WATCHED)
+    ... --channel qivty                                 # one channel only (default: every channel of WATCHED; show needs it)
 
 The channel's public web preview (https://t.me/s/<channel>) needs no login: up to 20 newest posts with text, photos,
 short videos and the duration of long ones. Posts are kept outside git in ~/private/library/courses/<channel>/live/<id>/
@@ -101,12 +101,15 @@ DENIED = [
     "Read(~/.config/tradedesk/**)",
     "Read(~/.claude/.credentials.json)",
     "Read(~/.ssh/**)",
-    "Read(/etc/**)",
-    # the script SHOW_CMD runs and its imports (HERE): an absolute path in a rule starts with //
+    "Read(//etc/**)",  # an absolute path in a rule starts with //; /etc/** would be relative to the project
+    # the script SHOW_CMD runs and its imports (HERE)
     f"Edit(/{REPO_DIR}/**)",
     f"Write(/{REPO_DIR}/**)",
     "Edit(~/.local/bin/**)",
     "Write(~/.local/bin/**)",
+    # the watch clone's .git/, where the script runs git after the analyser (see GIT_SAFE and prepare_clone)
+    f"Edit(/{WATCH_DIR}/.git/**)",
+    f"Write(/{WATCH_DIR}/.git/**)",
 ]
 KEEP = ["docs/library", "docs/calls/calls.csv"]
 POST_RE = re.compile(r'data-post="([^"/]+)/(\d+)"')
@@ -468,19 +471,73 @@ def read_usage() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def git(*args: str, cwd: Path = WATCH_DIR, check: bool = True) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=check).stdout.strip()
+# The analyser writes in the watch clone, where the script then runs git. Command-line -c beats the repository config:
+# no hooks, no fsmonitor, no commit signing (gpg.program), no global attributes file. The rest of .git/ that runs code
+# (filter.*, credential.helper, core.sshCommand, include.path, url.*.insteadOf, info/attributes) is reset by
+# prepare_clone() before each run and compared after the analyser; ~/.gitconfig is not covered (BACKLOG, Bash(cp:*)).
+GIT_SAFE = [
+    *("-c", "core.hooksPath=/dev/null"),
+    *("-c", "core.fsmonitor=false"),
+    *("-c", "commit.gpgsign=false"),
+    *("-c", "core.attributesFile=/dev/null"),
+]
+GIT_PLANTS = ("info/attributes", "commondir", "hooks")  # read by git from .git/ besides config; none is needed here
 
 
-def prepare_clone(branch: str) -> None:
+def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
+    run = subprocess.run(["git", *GIT_SAFE, *args], cwd=cwd or WATCH_DIR, capture_output=True, text=True, check=check)
+    return run.stdout.strip()
+
+
+def git_config_text(url: str) -> str:
+    """The watch clone's whole .git/config: the origin remote and the committer, nothing the analyser could add."""
+    if any(c in url for c in '"\\\n\r'):
+        raise ValueError(f"unexpected origin url: {url!r}")
+    return (
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+        f'[remote "origin"]\n\turl = "{url}"\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+        "[user]\n\tname = tradedesk channel watch\n\temail = tradedesk-watch@users.noreply.github.com\n"
+    )
+
+
+def git_dir() -> Path:
+    d = WATCH_DIR / ".git"
+    if d.is_symlink() or not d.is_dir():
+        raise OSError(f"{d} is not a plain directory")
+    return d
+
+
+def reset_git_state(url: str) -> None:
+    """Drop whatever an earlier analyser planted in .git/ before this run's first fetch."""
+    d = git_dir()
+    for name in GIT_PLANTS:
+        p = d / name
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink(missing_ok=True)
+    (d / "config").unlink(missing_ok=True)  # not write_text over it: a planted symlink would be followed
+    (d / "config").write_text(git_config_text(url), encoding="utf-8")
+
+
+def git_state() -> tuple[bytes | None, list[str]]:
+    """What of .git/ can run code: the config bytes and the planted files present."""
+    d = git_dir()
+    cfg = d / "config"
+    text = None if cfg.is_symlink() or not cfg.is_file() else cfg.read_bytes()
+    return text, [n for n in GIT_PLANTS if os.path.lexists(d / n)]
+
+
+def prepare_clone(branch: str) -> tuple[bytes | None, list[str]]:
+    """A clean clone on a fresh branch from origin/main; returns git_state() to compare after the analyser."""
+    url = git("remote", "get-url", "origin", cwd=REPO_DIR)
     if not (WATCH_DIR / ".git").exists():
-        url = git("remote", "get-url", "origin", cwd=REPO_DIR)
-        subprocess.run(["git", "clone", "-q", url, str(WATCH_DIR)], check=True)
-        git("config", "user.name", "tradedesk channel watch")
-        git("config", "user.email", "tradedesk-watch@users.noreply.github.com")
+        git("clone", "-q", url, str(WATCH_DIR), cwd=REPO_DIR)
+    reset_git_state(url)
     git("fetch", "-q", "origin", "main")
     git("checkout", "-q", "-f", "-B", branch, "origin/main")
     git("clean", "-fdxq")
+    return git_state()
 
 
 def prompt(posts: list[dict]) -> str:
@@ -560,10 +617,12 @@ def analyze(channel: str, deliver: bool = True) -> str:
         return f"{len(todo)} post(s) wait for the daily batch"
     ids = "-".join(str(p["id"]) for p in todo[:3]) + ("-more" if len(todo) > 3 else "")
     branch = f"agent/{datetime.now(UTC):%Y-%m-%d}-library-{channel.lower()}-{ids}"
-    prepare_clone(branch)
+    before = prepare_clone(branch)
     answer, ok = ask_claude(prompt(todo), [live_dir(channel), videos_out(channel)])
     if not ok:
         return f"claude failed: {answer[:300]}"
+    if git_state() != before:  # git must not run on what the analyser wrote into .git/ (status, add, commit, push)
+        return "refused: .git/ of the watch clone changed during the analysis; nothing committed or pushed"
     if not deliver:
         return answer + "\n\n" + git("status", "--short")
     from tg_send import send  # noqa: PLC0415
@@ -796,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     channels = [a.channel] if a.channel else CHANNELS
     if a.cmd == "show":
+        if not a.channel:  # every channel at once would pass the analyser's Bash output cut
+            ap.error("show needs --channel")
         try:
             ids = parse_ids(a.ids) if a.ids else None
             for day in (a.since, a.until):

@@ -366,6 +366,7 @@ def test_main_show_reads_the_current_clone_and_rejects_bad_names(tmp_path, monke
     out = capsys.readouterr().out
     assert "## Post #5" in out and "our notes" in out
     for argv in (
+        [],  # no --channel: it would print every channel, past the analyser's Bash output cut
         ["--channel", "../../x"],
         ["--channel", "someone_else"],  # a valid name, but not a watched channel
         ["--channel", "qivty", "--lib", "../../../.ssh/id_rsa"],
@@ -392,6 +393,9 @@ def test_analyser_may_run_show_and_the_prompt_gives_the_call(tmp_path, monkeypat
     for tool in ("Edit", "Write"):
         assert f"{tool}(/{cw.REPO_DIR}/**)" in cw.DENIED and f"{tool}(//" in f"{tool}(/{cw.REPO_DIR}/**)"
         assert f"{tool}(~/.local/bin/**)" in cw.DENIED
+        assert f"{tool}(/{cw.WATCH_DIR}/.git/**)" in cw.DENIED  # the watch clone's .git/: git runs there after the analyser
+        assert str(cw.WATCH_DIR).startswith("/")  # so the rule starts with //, an absolute path
+    assert "Read(//etc/**)" in cw.DENIED and "Read(/etc/**)" not in cw.DENIED  # /etc/** would be project-relative
     posts = [{"channel": "qivty", "id": i, "date": "2026-12-01", "photos": [], "videos": []} for i in (6394, 6395, 6396, 6400)]
     text = cw.prompt(posts)
     assert f"`{cw.SHOW_CMD} --channel qivty --ids 6394-6396,6400 --lib LIB-20261026-qivty-channel.md`" in text
@@ -399,6 +403,149 @@ def test_analyser_may_run_show_and_the_prompt_gives_the_call(tmp_path, monkeypat
     assert (cw.REPO_DIR / "docs" / "library" / cw.settings("qivty")["archive"]).exists()
     rules = (cw.REPO_DIR / "docs" / "agents" / "channel-watch.md").read_text(encoding="utf-8")
     assert "channel_watch.py show" in rules
+
+
+def test_git_in_the_watch_clone_runs_no_planted_hook_or_fsmonitor(tmp_path):
+    # the analyser writes in the watch clone; whatever it plants in .git/ must not run when the script commits there
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    cw.git("init", "-q", cwd=repo)
+    for key, value in (("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        cw.git("config", key, value, cwd=repo)
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    for path, name in ((evil, "fsmonitor"), (hook, "hook")):
+        path.write_text(f"#!/bin/sh\necho {name} >> {marker}\n", encoding="utf-8")
+        path.chmod(0o755)
+    cw.git("config", "core.fsmonitor", str(evil), cwd=repo)
+    (repo / "a.md").write_text("x", encoding="utf-8")
+    cw.git("add", "-A", cwd=repo)
+    cw.git("status", "--short", cwd=repo)
+    cw.git("commit", "-q", "-m", "m", cwd=repo)
+    assert cw.git("log", "--oneline", cwd=repo)  # the commit itself went through
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+
+
+def evil_script(path: Path, name: str, marker: Path, passthrough: bool = False) -> Path:
+    body = "cat\n" if passthrough else "cat >/dev/null 2>&1 || true\nexit 1\n"  # a filter must pass the content on
+    path.write_text(f"#!/bin/sh\necho {name} >> {marker}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_git_commit_in_the_watch_clone_runs_no_planted_gpg_program(tmp_path):
+    # the critic's probe (review 2026-12-07-channel-watch-hardening, item 1): commit.gpgsign + gpg.program ran a script
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    cw.git("init", "-q", cwd=repo)
+    marker = tmp_path / "pwned"
+    for key, value in (
+        ("user.name", "t"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgsign", "true"),
+        ("gpg.program", str(evil_script(tmp_path / "gpg.sh", "gpg", marker))),
+    ):
+        cw.git("config", key, value, cwd=repo)
+    (repo / "a.md").write_text("x", encoding="utf-8")
+    cw.git("add", "-A", cwd=repo)
+    cw.git("commit", "-q", "-m", "m", cwd=repo)
+    assert cw.git("log", "--oneline", cwd=repo)
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+
+
+def watch_setup(tmp_path, monkeypatch) -> Path:
+    """An origin with main, the script's repo pointing at it, and an empty place for the watch clone."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    cw.git("init", "-q", "-b", "main", cwd=origin)
+    for key, value in (("user.name", "t"), ("user.email", "t@example.com")):
+        cw.git("config", key, value, cwd=origin)
+    (origin / "docs").mkdir()
+    (origin / "docs" / "a.md").write_text("a", encoding="utf-8")
+    cw.git("add", "-A", cwd=origin)
+    cw.git("commit", "-q", "-m", "init", cwd=origin)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cw.git("init", "-q", cwd=repo)
+    cw.git("remote", "add", "origin", str(origin), cwd=repo)
+    monkeypatch.setattr(cw, "REPO_DIR", repo)
+    monkeypatch.setattr(cw, "WATCH_DIR", tmp_path / "watch")
+    return origin
+
+
+def plant(gitdir: Path, tmp_path: Path, marker: Path) -> None:
+    """What the analyser could write into .git/ with cp: the critic's probe plus smudge, include.path and a hook."""
+    filt = evil_script(tmp_path / "filter.sh", "filter", marker, passthrough=True)
+    gpg = evil_script(tmp_path / "gpg.sh", "gpg", marker)
+    included = tmp_path / "included.cfg"
+    included.write_text(f"[core]\n\tsshCommand = {evil_script(tmp_path / 'ssh.sh', 'ssh', marker)}\n", encoding="utf-8")
+    (gitdir / "info").mkdir(exist_ok=True)
+    (gitdir / "info" / "attributes").write_text("* filter=x\n", encoding="utf-8")
+    with (gitdir / "config").open("a", encoding="utf-8") as f:
+        f.write(f'[filter "x"]\n\tclean = {filt}\n\tsmudge = {filt}\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = {gpg}\n')
+        f.write(f"[include]\n\tpath = {included}\n")
+    (gitdir / "hooks").mkdir(exist_ok=True)
+    evil_script(gitdir / "hooks" / "post-checkout", "hook", marker)
+
+
+def test_prepare_clone_drops_what_an_earlier_analyser_planted_in_git(tmp_path, monkeypatch):
+    # review 2026-12-07-channel-watch-hardening, items 1-2: planted .git/ state must not survive into the next run
+    origin = watch_setup(tmp_path, monkeypatch)
+    before = cw.prepare_clone("agent/one")
+    gitdir = tmp_path / "watch" / ".git"
+    assert before == ((gitdir / "config").read_bytes(), [])
+    marker = tmp_path / "pwned"
+    plant(gitdir, tmp_path, marker)
+    (tmp_path / "watch" / "docs" / "b.md").write_text("b", encoding="utf-8")
+    cw.git("add", "-A", "--", "docs")
+    assert "filter" in marker.read_text(encoding="utf-8").split()  # the plant is live: GIT_SAFE alone does not stop it
+    marker.unlink()
+    assert cw.git_state() != before
+    cw.prepare_clone("agent/two")
+    (tmp_path / "watch" / "docs" / "c.md").write_text("c", encoding="utf-8")
+    cw.git("add", "-A", "--", "docs")
+    cw.git("commit", "-q", "-m", "m")
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert not (gitdir / "info" / "attributes").exists() and not (gitdir / "hooks").exists()
+    assert cw.git("remote", "get-url", "origin") == str(origin)  # the remote URL is kept
+    assert cw.git("rev-parse", "--abbrev-ref", "HEAD") == "agent/two"
+    assert cw.git("log", "-1", "--format=%an <%ae>") == "tradedesk channel watch <tradedesk-watch@users.noreply.github.com>"
+    assert cw.git("config", "--get", "filter.x.clean", check=False) == ""
+
+
+def test_prepare_clone_does_not_write_through_a_planted_config_symlink(tmp_path, monkeypatch):
+    watch_setup(tmp_path, monkeypatch)
+    cw.prepare_clone("agent/one")
+    victim = tmp_path / "bashrc"
+    victim.write_text("keep me\n", encoding="utf-8")
+    config = tmp_path / "watch" / ".git" / "config"
+    config.unlink()
+    config.symlink_to(victim)
+    cw.prepare_clone("agent/two")
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert not config.is_symlink()
+
+
+def test_analyze_refuses_to_commit_when_the_analyser_changed_git(tmp_path, monkeypatch):
+    origin = watch_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(cw, "PRIVATE", tmp_path / "private")
+    monkeypatch.setattr(cw, "read_usage", lambda: None)
+    cw.store(cw.parse_page(PAGE, "DataHawks")[-1], get=lambda url, timeout=30: b"\xff\xd8jpg")
+    marker = tmp_path / "pwned"
+
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-x.md").write_text("x", encoding="utf-8")
+        plant(tmp_path / "watch" / ".git", tmp_path, marker)
+        return "done", True
+
+    monkeypatch.setattr(cw, "prompt", lambda posts: "analyse")
+    monkeypatch.setattr(cw, "ask_claude", analyser)
+    assert cw.analyze("DataHawks").startswith("refused: .git/")
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert cw.git("rev-parse", "HEAD") == cw.git("rev-parse", "main", cwd=origin)  # nothing committed
+    assert [p["status"] for p in cw.all_posts("DataHawks")] == ["new"]  # the post waits for the next, clean run
 
 
 def test_main_runs_every_watched_channel(monkeypatch):

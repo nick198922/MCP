@@ -238,6 +238,33 @@ def test_collector_refuses_a_trading_key_and_hides_errors(tmp_path):
     assert "secret" not in text and json.loads(text)["status"] == "error"
 
 
+@pytest.mark.parametrize(("fails", "status", "tries"), [(1, "ok", 2), (2, "ok", 3), (99, "error", 3)])
+def test_collector_retries_a_lost_key_check(tmp_path, capsys, fails, status, tries):
+    """07.12.2026: the unit failed once at 04:51 and worked again the next minutes; one lost answer must not fail it."""
+    asked, slept = [], []
+
+    class Flaky(FakeEx):
+        def privateGetV5UserQueryApi(self):  # noqa: N802
+            asked.append(1)
+            if len(asked) <= fails:
+                raise TimeoutError("boom secret=abc")
+            return super().privateGetV5UserQueryApi()
+
+    out = tmp_path / "live.json"
+    assert bl.run(Flaky(), out, 0, 10, 30, sleep=slept.append) == status
+    assert len(asked) == tries and len(slept) == tries - 1
+    d = json.loads(out.read_text())
+    assert d["status"] == status and d["detail"] == ("" if status == "ok" else "user/query-api: TimeoutError")
+    assert "secret" not in out.read_text() + capsys.readouterr().out
+
+
+def test_collector_asks_a_trading_key_only_once(tmp_path):
+    slept = []
+    ex = FakeEx(read_only="0")
+    assert bl.run(ex, tmp_path / "live.json", 55, 10, 30, sleep=slept.append) == "key_not_read_only"
+    assert slept == [] and ex.calls == []
+
+
 def test_collector_loop_refreshes_tickers_often_and_positions_less(tmp_path):
     t = [0.0]
     ex = FakeEx()

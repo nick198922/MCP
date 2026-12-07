@@ -34,6 +34,7 @@ import bybit_options_positions as bop  # noqa: E402
 from tradedesk.collector.assistant_snapshot import write_atomic  # noqa: E402
 
 SCHEMA = 1
+KEY_TRIES, KEY_RETRY_S = 3, 3.0  # at ccxt's 10 s timeout all three take ≤ 36 s of the 55 s run
 OUT_DEFAULT = Path("/var/lib/tradedesk-mcp/assistant/live_positions.json")
 POSITION_FIELDS = (
     "symbol",
@@ -77,13 +78,21 @@ def empty(status: str, detail: str = "") -> dict[str, Any]:
             "positions": [], "tickers": {}, "wallet": {}, "rv": {}, "errors": []}  # fmt: skip
 
 
-def key_ok(ex: Any) -> str | None:
-    """None when the key is read-only, else the status to write."""
-    try:
-        res = (ex.privateGetV5UserQueryApi() or {}).get("result") or {}
-    except Exception:  # noqa: BLE001 - a refused key is a status, not a crash
-        return "error"
-    return None if str(res.get("readOnly")) == "1" else "key_not_read_only"
+def key_ok(ex: Any, sleep=time.sleep) -> tuple[str | None, str]:
+    """(None, "") when the key is read-only, else the status and detail to write. A failed request is tried again: one
+    lost answer must not blank the page for a minute and fail the unit. An answer without read-only is final."""
+    detail = "user/query-api"
+    for attempt in range(1, KEY_TRIES + 1):
+        try:
+            res = (ex.privateGetV5UserQueryApi() or {}).get("result") or {}
+        except Exception as e:  # noqa: BLE001 - a refused key is a status, not a crash
+            detail = f"user/query-api: {type(e).__name__}"
+            print(f"{detail} (try {attempt}/{KEY_TRIES})", flush=True)  # the class name only: the journal must name the cause
+            if attempt < KEY_TRIES:
+                sleep(KEY_RETRY_S)
+            continue
+        return (None, "") if str(res.get("readOnly")) == "1" else ("key_not_read_only", detail)
+    return "error", detail
 
 
 def fetch_positions(ex: Any) -> tuple[list[dict[str, Any]] | None, list[str]]:
@@ -172,11 +181,11 @@ def fetch_rv(ex: Any, positions: list[dict[str, Any]]) -> tuple[dict[str, dict[s
 
 def run(ex: Any, out: Path, run_for: float, tickers_every: float, positions_every: float, clock=time.monotonic, sleep=time.sleep) -> str:
     """Refresh the file until ``run_for`` seconds have passed (one pass when 0). Returns the last status. Never raises."""
-    bad = key_ok(ex)
+    start, last_pos = clock(), -1e18  # before the key check: its retries must not push the run past the next minute's start
+    bad, detail = key_ok(ex, sleep)
     if bad:
-        write_atomic(out, empty(bad, "user/query-api"))
+        write_atomic(out, empty(bad, detail))
         return bad
-    start, last_pos = clock(), -1e18
     state = empty("ok")
     while True:
         t = clock()

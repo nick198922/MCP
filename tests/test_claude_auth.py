@@ -56,7 +56,13 @@ def test_no_alerts_while_all_is_well():
 def test_login_soon_and_ended():
     soon = ca.alerts(True, NOW + dt.timedelta(days=2, hours=3), None, NOW)
     assert [k for k, _ in soon] == ["login-soon"]
-    assert "через 2 дн." in soon[0][1] and "/login" in soon[0][1]
+    assert "через 2 дн." in soon[0][1] and "/login" in soon[0][1] and "claude-token.sh" in soon[0][1]
+
+    # 2026-12-07: the CLI said the sign-in may end any time until 10.12, three days before `loginExpiresAt`
+    end = ca.parse_status(json.dumps(STATUS))[1]
+    early = ca.alerts(True, end, NOW + dt.timedelta(days=200), dt.datetime(2026, 12, 4, 9, 0, tzinfo=dt.UTC))
+    assert [k for k, _ in early] == ["login-soon"]
+    assert "claude-token.sh" not in early[0][1]
 
     ended = ca.alerts(True, NOW - dt.timedelta(hours=1), None, NOW)
     assert [k for k, _ in ended] == ["login-ended"]

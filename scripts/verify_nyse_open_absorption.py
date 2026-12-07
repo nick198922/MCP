@@ -3,7 +3,7 @@ perps, 5m, NYSE days 2021-01-04 .. 2026-11-30. The card's «Попередня �
 
     uv run python scripts/verify_nyse_open_absorption.py --stage fetch
     uv run python scripts/verify_nyse_open_absorption.py --stage count
-    uv run python scripts/verify_nyse_open_absorption.py --stage report --symbols <the registered list>
+    uv run python scripts/verify_nyse_open_absorption.py --stage report
 
 ``count`` (stage 0) counts entries, sides and stop widths; it never computes an exit. ``report`` is the one registered
 run with outcomes. Data: 5m kline zips of data.binance.vision through rt.binance_vision (monthly, or daily when a month
@@ -339,11 +339,11 @@ def main() -> None:
     ap.add_argument("--stage", choices=("fetch", "count", "report"), required=True)
     ap.add_argument("--cache-dir", type=Path, default=root / "nyse_open_absorption")
     ap.add_argument("--old-cache", type=Path, default=root / "session_stop_hunt/k5m", help="read only, for the OHLC comparison")
-    ap.add_argument("--symbols", default=",".join(CORE + EXTRA))
+    ap.add_argument("--symbols", help="default: BTC, ETH, SOL for report (stage 0 kept the card's list), all six otherwise")
     a = ap.parse_args()
     cache = a.cache_dir.expanduser()
     cache.mkdir(parents=True, exist_ok=True)
-    syms = [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
+    syms = [s.strip().upper() for s in (a.symbols or ",".join(CORE if a.stage == "report" else CORE + EXTRA)).split(",") if s.strip()]
     with (cache / f"{a.stage}.md").open("w") as fh:
         ssh.OUT["fh"] = fh
         t0 = time.time()

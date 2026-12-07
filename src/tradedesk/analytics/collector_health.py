@@ -158,6 +158,10 @@ SPECS: tuple[Spec, ...] = (
         note="one snapshot per UTC hour (ts = its start), job ticks every 10 min",
     ),
     Spec(
+        "margin_borrow", "TRADEDESK_COLLECT_MARGIN_BORROW_ENABLED", "margin_borrow_snapshot", "ts", HOUR, HOUR + 20 * MINUTE,
+        note="one snapshot per UTC hour of Binance's calculationTime (~5 min behind the clock), job ticks every 10 min",
+    ),
+    Spec(
         "pm_cpi_snapshot", "TRADEDESK_COLLECT_PM_CPI_ENABLED", "pm_cpi_snapshot", _DAY_TS.format("day"), DAY, 17 * HOUR,
         where="n_quoted > 0 AND cf_last_day_year IS NOT NULL AND cf_last_day_month IS NOT NULL",
         note="one row per UTC day, weekends and US holidays included (status 'stale'), from the 15:30-17:00 window "

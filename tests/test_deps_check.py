@@ -1,10 +1,13 @@
 """scripts/deps_check.py (item 156 of docs/ideas/IDEA-20261102-standing-improvements.md): imports vs pyproject dependencies."""
 
+import ast
 import importlib
 import sys
 from pathlib import Path
 
 import pytest
+
+from conftest import parse_once
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -84,6 +87,7 @@ def test_imports_of_tops_and_conditions():
     assert found["pandas"][0].conditional  # if TYPE_CHECKING
     assert not found["pytest"][0].conditional  # lazy import inside a function still runs
     assert found["yaml"][0] == dc.Use("m.py", 5, False)
+    assert dc.imports_of(ast.parse(SOURCE), "m.py") == found  # an already parsed tree gives the same uses
 
 
 def test_check_scope_classifies():
@@ -148,8 +152,11 @@ def test_main_on_repository(tmp_path, monkeypatch):
     The scripts/ scope is read from the report `main` builds (the same `load_scope` sources and local names, the same
     pyproject), so the repository is parsed once, not once more for that check."""
     reports = []
-    real_check = dc.check
+    real_check, real_imports_of = dc.check, dc.imports_of
     monkeypatch.setattr(dc, "check", lambda scopes, declared: reports.append(real_check(scopes, declared)) or reports[-1])
+    # the trees the other repository scanners parse too (tests/conftest.py, item 587); a SyntaxError still reaches
+    # check_scope, which lists the file as unparsable
+    monkeypatch.setattr(dc, "imports_of", lambda source, file: real_imports_of(parse_once(source, file), file))
     out = tmp_path / "deps.md"
     assert dc.main(["--root", str(ROOT), "--out", str(out)]) == 0
     assert out.read_text(encoding="utf-8").startswith("# deps_check:")
@@ -284,7 +291,7 @@ def test_imports_nested_in_statements_are_found():
     ("script", "missing", "call", "needs"),
     [
         ("tg_export", "bs4", lambda m, p: m.parse(p), "beautifulsoup4"),
-        ("tg_videos", "imageio_ffmpeg", lambda m, p: m.duration(p / "v.mp4"), "imageio-ffmpeg"),
+        ("tg_videos", "imageio_ffmpeg", lambda m, p: m.media_info(p / "v.mp4"), "imageio-ffmpeg"),
         ("yt_asr", "imageio_ffmpeg", lambda m, p: m.decode(p / "a.m4a"), "imageio-ffmpeg"),
         ("yt_frames", "PIL", lambda m, p: m.differences([p / "f.jpg"], 6.0), "pillow"),
         ("yt_frames", "imageio_ffmpeg", lambda m, p: m.extract_at(p / "v.mp4", p, [1.0]), "imageio-ffmpeg"),

@@ -1,0 +1,166 @@
+{
+ "_source": "LIVE: GET https://www.binance.com/bapi/margin/v1/public/margin/statistics/24h-borrow-and-repay, no key, taken from the server 2026-12-07 17:35 UTC; trimmed from 511 coins to 22, rows and envelope as sent. Undocumented website endpoint.",
+ "code": "000000",
+ "message": null,
+ "messageDetail": null,
+ "data": {
+  "calculationTime": 1796664599000,
+  "coins": [
+   {
+    "asset": "USDT",
+    "totalBorrow": 356142632.8068892,
+    "totalRepay": 456425649.28079134,
+    "totalBorrowInUsdt": 356142632.8068892,
+    "totalRepayInUsdt": 456425649.28079134
+   },
+   {
+    "asset": "USDC",
+    "totalBorrow": 87020297.49308667,
+    "totalRepay": 123939982.56793542,
+    "totalBorrowInUsdt": 87075432.90357216,
+    "totalRepayInUsdt": 124017089.82417853
+   },
+   {
+    "asset": "BTC",
+    "totalBorrow": 1618.56530477,
+    "totalRepay": 1244.7340204,
+    "totalBorrowInUsdt": 76445210.55468471,
+    "totalRepayInUsdt": 58835343.49496929
+   },
+   {
+    "asset": "ETH",
+    "totalBorrow": 10169.4665482,
+    "totalRepay": 17520.67729353,
+    "totalBorrowInUsdt": 14867838.109265093,
+    "totalRepayInUsdt": 25768718.78867486
+   },
+   {
+    "asset": "SOL",
+    "totalBorrow": 192973.55968253,
+    "totalRepay": 219132.59526683,
+    "totalBorrowInUsdt": 11909935.555039806,
+    "totalRepayInUsdt": 13511673.441628674
+   },
+   {
+    "asset": "STRK",
+    "totalBorrow": 132225357.42611343,
+    "totalRepay": 134509930.72605434,
+    "totalBorrowInUsdt": 7807370.803591573,
+    "totalRepayInUsdt": 7650452.132165117
+   },
+   {
+    "asset": "U",
+    "totalBorrow": 6812050.3776167,
+    "totalRepay": 8569197.85428465,
+    "totalBorrowInUsdt": 6815061.53977976,
+    "totalRepayInUsdt": 8572786.425863365
+   },
+   {
+    "asset": "XRP",
+    "totalBorrow": 3784032.50951231,
+    "totalRepay": 3989693.22273818,
+    "totalBorrowInUsdt": 2997385.705862357,
+    "totalRepayInUsdt": 3136746.0308826086
+   },
+   {
+    "asset": "ALGO",
+    "totalBorrow": 17636616.18725821,
+    "totalRepay": 23650598.50956803,
+    "totalBorrowInUsdt": 2185497.7394639836,
+    "totalRepayInUsdt": 2919314.281514384
+   },
+   {
+    "asset": "ZEC",
+    "totalBorrow": 2715.17491857,
+    "totalRepay": 2662.70370978,
+    "totalBorrowInUsdt": 2135414.1761633083,
+    "totalRepayInUsdt": 2099997.449603345
+   },
+   {
+    "asset": "PEPE",
+    "totalBorrow": 586761060003.82,
+    "totalRepay": 919975860833.65,
+    "totalBorrowInUsdt": 2125152.549580433,
+    "totalRepayInUsdt": 3301109.9928526045
+   },
+   {
+    "asset": "NEAR",
+    "totalBorrow": 651545.68770699,
+    "totalRepay": 551017.9562975,
+    "totalBorrowInUsdt": 1866571.7078097533,
+    "totalRepayInUsdt": 1584013.0433676646
+   },
+   {
+    "asset": "LINEA",
+    "totalBorrow": 880185684.4083624,
+    "totalRepay": 643922761.2154254,
+    "totalBorrowInUsdt": 1471455.7529157505,
+    "totalRepayInUsdt": 1078019.2512649298
+   },
+   {
+    "asset": "PAXG",
+    "totalBorrow": 214.19580662,
+    "totalRepay": 228.10417821,
+    "totalBorrowInUsdt": 802106.3474560677,
+    "totalRepayInUsdt": 853068.1882834445
+   },
+   {
+    "asset": "ARB",
+    "totalBorrow": 5724066.01402076,
+    "totalRepay": 1789623.85408956,
+    "totalBorrowInUsdt": 612264.3622489375,
+    "totalRepayInUsdt": 191646.80580329403
+   },
+   {
+    "asset": "TRUMP",
+    "totalBorrow": 600106.10298239,
+    "totalRepay": 166491.15257477,
+    "totalBorrowInUsdt": 445271.17873437365,
+    "totalRepayInUsdt": 123338.57744959886
+   },
+   {
+    "asset": "USDS",
+    "totalBorrow": 73098.0,
+    "totalRepay": 77098.88802086,
+    "totalBorrowInUsdt": 73140.99591056662,
+    "totalRepayInUsdt": 77145.19101676345
+   },
+   {
+    "asset": "FDUSD",
+    "totalBorrow": 0,
+    "totalRepay": 1.25446111,
+    "totalBorrowInUsdt": 0.0,
+    "totalRepayInUsdt": 1.2485893975769253
+   },
+   {
+    "asset": "币安人生",
+    "totalBorrow": 391406.42752277,
+    "totalRepay": 336451.58715668,
+    "totalBorrowInUsdt": 186738.53308619594,
+    "totalRepayInUsdt": 161890.56891339412
+   },
+   {
+    "asset": "WBTC",
+    "totalBorrow": 0,
+    "totalRepay": 0,
+    "totalBorrowInUsdt": 0,
+    "totalRepayInUsdt": 0
+   },
+   {
+    "asset": "AAOIB",
+    "totalBorrow": 0,
+    "totalRepay": 0,
+    "totalBorrowInUsdt": 0,
+    "totalRepayInUsdt": 0
+   },
+   {
+    "asset": "2Z",
+    "totalBorrow": 0,
+    "totalRepay": 66500.0,
+    "totalBorrowInUsdt": 0.0,
+    "totalRepayInUsdt": 866.6860408123405
+   }
+  ]
+ },
+ "success": true
+}

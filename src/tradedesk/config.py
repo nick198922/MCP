@@ -155,6 +155,13 @@ class Settings:
     # history (~180 listed perps, ~4.3k rows a day). Off by default.
     collect_hl_oi_cap_enabled: bool = False
     collect_hl_oi_cap_seconds: int = 600
+    # Binance margin borrow / repay of the trailing 24 h (collector/margin_borrow.py): one snapshot per UTC hour of every
+    # margin asset (1 request to the website's undocumented endpoint, which keeps no history). Ticks every `_seconds`,
+    # fetches only while the current hour has no snapshot. ~510 rows an hour, ~0.6 MB a day; retention 0 = never pruned.
+    # Off by default.
+    collect_margin_borrow_enabled: bool = False
+    collect_margin_borrow_seconds: int = 600
+    retention_margin_borrow_days: int = 0
     # Hourly flow snapshot (collector/flow_snapshot.py; IDEA-20261028-market-flow-reader, step 2): book depth +-0.1/0.5/1 %,
     # OI, funding and long/short of BTC/ETH on Binance/Bybit/OKX (spot + perp) and Hyperliquid, ~40 requests an hour, 14
     # rows. Ticks every `_seconds`, fetches only the keys the current hour lacks. No retention (forward-only history).
@@ -285,6 +292,9 @@ class Settings:
             retention_tradfi_spread_days=int(_float("TRADEDESK_RETENTION_TRADFI_SPREAD_DAYS", 365)),
             collect_hl_oi_cap_enabled=os.environ.get("TRADEDESK_COLLECT_HL_OI_CAP_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_hl_oi_cap_seconds=int(_float("TRADEDESK_COLLECT_HL_OI_CAP_SECONDS", 600)),
+            collect_margin_borrow_enabled=os.environ.get("TRADEDESK_COLLECT_MARGIN_BORROW_ENABLED", "").lower() in ("1", "true", "yes"),
+            collect_margin_borrow_seconds=int(_float("TRADEDESK_COLLECT_MARGIN_BORROW_SECONDS", 600)),
+            retention_margin_borrow_days=int(_float("TRADEDESK_RETENTION_MARGIN_BORROW_DAYS", 0)),
             collect_flow_snapshot_enabled=os.environ.get("TRADEDESK_COLLECT_FLOW_SNAPSHOT_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_flow_snapshot_seconds=int(_float("TRADEDESK_COLLECT_FLOW_SNAPSHOT_SECONDS", 600)),
             collect_cycle_regime_enabled=os.environ.get("TRADEDESK_COLLECT_CYCLE_REGIME_ENABLED", "").lower() in ("1", "true", "yes"),

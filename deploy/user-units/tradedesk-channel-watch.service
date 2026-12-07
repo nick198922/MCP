@@ -9,5 +9,8 @@ Type=oneshot
 WorkingDirectory=/home/tradedesk/tradedesk-mcp
 ExecStart=/usr/bin/python3 -I scripts/channel_watch.py run
 TimeoutStartSec=3h
+# Out of memory, the kernel takes Whisper first (first_oom_victim in scripts/yt_asr.py): the run goes on without that
+# transcript and the next one retries it, instead of the whole unit failing.
+OOMPolicy=continue
 Nice=10
 NoNewPrivileges=true

@@ -15,6 +15,7 @@ misheard: check prices against the video's frames (scripts/yt_frames.py).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import shutil
@@ -26,6 +27,7 @@ from pathlib import Path
 MODEL = "mlx-community/whisper-large-v3-turbo"
 CPU_MODEL = "large-v3-turbo"
 RATE = 16_000
+PIECE_S = 600.0  # seconds of audio given to faster-whisper at once (see transcribe_cpu)
 NEED = (
     "yt_asr.py needs imageio-ffmpeg and a recogniser (mlx-whisper on Apple Silicon, else faster-whisper): uv run --no-project "
     "--with 'yt-dlp[default]' --with imageio-ffmpeg --with faster-whisper python -I scripts/yt_asr.py ... (see its docstring)"
@@ -76,6 +78,42 @@ def decode(audio: Path):
     return np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
 
 
+def first_oom_victim() -> None:
+    """When the server runs out of memory, the kernel should kill this process, not a live service (Linux; no root)."""
+    with contextlib.suppress(OSError):
+        Path("/proc/self/oom_score_adj").write_text("1000", encoding="ascii")
+
+
+def piece_bounds(samples, rate: int = RATE, piece_s: float = PIECE_S, search_s: float = 20.0) -> list[tuple[int, int]]:
+    """[start, end) sample ranges that cover the audio, each at most piece_s long. A cut goes to the middle of the
+    quietest half second in the last search_s of the piece, so that it seldom falls inside a word."""
+    import numpy as np  # noqa: PLC0415
+
+    size, search, win = int(piece_s * rate), int(search_s * rate), rate // 2
+    bounds, start = [], 0
+    while len(samples) - start > size:
+        tail = samples[start + size - search : start + size]
+        loud = np.abs(tail[: len(tail) // win * win]).reshape(-1, win).mean(axis=1)
+        end = start + size - search + int(loud.argmin()) * win + win // 2
+        bounds.append((start, end))
+        start = end
+    if len(samples) > start:
+        bounds.append((start, len(samples)))
+    return bounds
+
+
+def transcribe_cpu(model, samples, language: str | None, **options) -> dict:
+    """faster-whisper over the audio piece by piece. It builds the features of everything it is given at once, about
+    62 MiB per minute (measured 07.12): a two-hour recording took 8 GB and the OOM killer hit the live services."""
+    first_oom_victim()
+    segments: list[dict] = []
+    for start, end in piece_bounds(samples):
+        found, info = model.transcribe(samples[start:end], language=language, vad_filter=True, **options)
+        segments += [{"start": s.start + start / RATE, "text": s.text} for s in found]
+        language = language or info.language  # 'auto': detected on the first piece, kept for the rest
+    return {"language": language, "segments": segments}
+
+
 def recognise(audio: Path, language: str | None) -> dict:
     """{"language", "segments": [{"start", "text"}]}: mlx-whisper on Apple Silicon, else faster-whisper on the CPU."""
     if importlib.util.find_spec("mlx_whisper"):
@@ -88,8 +126,7 @@ def recognise(audio: Path, language: str | None) -> dict:
         sys.exit(NEED)
 
     model = WhisperModel(CPU_MODEL, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(decode(audio), language=language, vad_filter=True)
-    return {"language": info.language, "segments": [{"start": s.start, "text": s.text} for s in segments]}
+    return transcribe_cpu(model, decode(audio), language)
 
 
 def main(argv: list[str] | None = None) -> int:

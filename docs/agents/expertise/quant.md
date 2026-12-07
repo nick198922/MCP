@@ -49,6 +49,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `option_leg_snapshot`: daily BTC/ETH legs, with `strike`, `spot`, `forward` and `tau_days`.
   - `trader_snapshot`: HL/Polymarket top-trader snapshots.
   - `demo_trade`: demo-account journal. Its `closed_ts` is the sync time, not the stop time.
+  - Demo-vs-passport gate counts (S38/S39/S14/S3...): `scripts/verify_s38_demo_vs_passport.py --stage smoke --setup S --cutoff T --seen-cutoff T0` prints exact closed n, seen/new, turnover, no R (~20 s); rerun with the old cutoff to confirm the reviewed sample is unchanged. S14 got its first 1d demo trades after 02.12.
   - `ohlcv_hist` exists in the schema but had 0 rows on 2026-12-06, so fetch candles from the providers above.
 - X-traders card (`docs/ideas/IDEA-20261113-x-traders.md`, item 5): blocked since 25.11 (no open 4b specs; KX-6, DOC-5, BCX-3 forward only). Before any batch, check for 2026-11 in `done_months` with Grep on `docs/library/courses/x-*/state.json` and the git log of the four `docs/library/LIB-*-x-*.md` profiles; the card is huge, so Grep `^- \[ \] 5\.` and read only its sub-bullets.
 - Library items made by the channel watcher: provenance is the git author `tradedesk channel watch` (`git log --author=channel.watch --diff-filter=A -- docs/library/`), not the «Джерело» field (some DataHawks items lack the «автоматичне стеження» marker); `docs/calls/calls.csv` starts with `#` comment lines, skip them before `csv.DictReader` (`docs/verification/2026-12-06-channel-watch-yield.md`).

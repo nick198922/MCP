@@ -10,6 +10,7 @@
 - **Hyperliquid HIP-4 (outcomes, без провайдера):** публічний `POST /info`: `outcomeMeta` (лише живі outcomes), `l2Book` / `recentTrades` / `candleSnapshot` для `#<10·outcome+side>` — тільки поки контракт не розраховано, далі HTTP 500 «null» (як для неіснуючої монети); через info минуле — лише `userFillsByTime` окремих рахунків (ліміт 10 000 останніх fills на рахунок); архів S3 (requester-pays, ключі AWS) не перевіряли ([крок 0, 26.11](../verification/2026-11-26-hip4-step0.md)).
 - **CoinGecko** (безкоштовний; щоденні знімки пропозиції в колекторі); **DefiLlama** (TVL, fees/revenue, статичний датасет анлоків); **Alternative.me** (Fear & Greed).
 - **Колектор:** знімки пропозиції, рейтинги й позиції топ-трейдерів Hyperliquid і Polymarket.
+- **Маржинальні позики Binance (з 07.12, перевірено з сервера):** `GET https://www.binance.com/bapi/margin/v1/public/margin/statistics/24h-borrow-and-repay`, без ключа, ≈ 510 монет, перерахунок кожні 5 хв; провайдер `rt.binance_spot.margin_borrow_repay`, інструмент `margin_borrow_scan`, колектор `margin_borrow` → таблиця `margin_borrow_snapshot` (щогодини, коли ввімкнено). Лише ковзні 24 год: історія є тільки та, яку зібрали самі. Це валові потоки (позичено / повернуто), а не залишок боргу; позика буває й для переказу, хеджу чи арбітражу (07.12 у DUSK позичено в 3.7 раза більше за доларовий спотовий обіг). Ендпоінт сайту, не API: може змінитися або закритися. Сигналом не перевірено.
 
 ## Корисні зовнішні джерела з курсу
 

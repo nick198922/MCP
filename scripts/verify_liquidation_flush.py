@@ -21,9 +21,11 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import statistics
 import sys
 import time
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -113,9 +115,15 @@ class Fetcher:
                     return  # transient: leave uncached so a rerun retries
                 data = None
         await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        await asyncio.to_thread(tmp.write_text, json.dumps(data, separators=(",", ":")))
-        await asyncio.to_thread(tmp.replace, path)
+        # unique per process and per write: two fetch processes (or two jobs) on the same file must not share one temp
+        # file, or the second rename finds it gone (FileNotFoundError) and a reader may catch it half-written
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            await asyncio.to_thread(tmp.write_text, json.dumps(data, separators=(",", ":")))
+            await asyncio.to_thread(tmp.replace, path)
+        except BaseException:
+            await asyncio.to_thread(tmp.unlink, missing_ok=True)  # unique names would otherwise pile up
+            raise
         self.done += 1
 
     async def many(self, label: str, jobs: list[tuple[Path, Callable[[], Awaitable[Any]]]]) -> None:

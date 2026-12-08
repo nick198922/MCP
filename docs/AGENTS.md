@@ -133,7 +133,7 @@
 - змінні оточення, які читають лише скрипти (шляхи, бінарники, моделі; усі зі значенням за замовчуванням): [ENV-SCRIPTS.md](ENV-SCRIPTS.md);
 - база: `/var/lib/tradedesk-mcp/tradedesk.sqlite`, резервні копії: `/var/lib/tradedesk-mcp/backups/`;
 - логи й підсумки агентів: `~/.local/state/tradedesk-agents/`; журнал служб: `journalctl -u tradedesk-mcp -u tradedesk-agents`;
-- пробний прогін з Mac: `bash scripts/server/agents-dryrun.sh`; робота на сервері: `ssh -t tradedesk@169.58.169.184`, далі `cd tradedesk-mcp && claude`;
+- пробний прогін з Mac: `bash scripts/server/agents-dryrun.sh`; робота на сервері: `ssh tradedesk@169.58.169.184` — Claude відкривається сам у `~/tradedesk-mcp` (блок у кінці `~/.profile` на сервері, з 08.12; через tmux з `~/.config/tradedesk/claude-tmux.conf`: після обриву зв'язку новий вхід повертає в ту саму розмову; друга оболонка поруч — `ssh -t … bash`; вихід з Claude лишає звичайну оболонку, команди `ssh … <команда>` і `scp` не зачеплено);
 - сповіщення в Telegram (група «MCP»): `~/.config/tradedesk/agents.env` з `TELEGRAM_BOT_TOKEN` і `TELEGRAM_CHAT_ID` (0600); налаштування — `bash scripts/server/telegram-setup.sh` у Terminal на Mac (питає токен, сама знаходить групу);
 - захист: вхід лише за ключем, фаєрвол лише SSH, deploy-ключ сервера не може пушити в `main` (правило `protect-main` на GitHub).
 
@@ -145,7 +145,7 @@
 - За розкладом: `scripts/install_nightly_agents.sh` ставить launchd-задачу на 02:30 щоночі. Вимкнути: `launchctl bootout gui/$(id -u)/com.tradedesk.agents`.
 - Агенти працюють в окремій копії репозиторію `../tradedesk-agents` (git worktree), ваша робоча тека не зачіпається.
 - Логи й підсумки: `~/Library/Logs/tradedesk-agents/`.
-- Розмова агентів (що координатор доручив, що кожен агент робив і відповів, рішення критика): `uv run python scripts/agents_transcript.py` (останній прогін) або з id сесії; сирі записи — `~/.claude/projects/-Users-nick-MCP-tradedesk-agents/`.
+- Розмова агентів (що координатор доручив, що кожен агент робив і відповів, рішення критика): `uv run python scripts/agents_transcript.py` (останній прогін) або з id сесії; сирі записи — `~/.claude/projects/-home-tradedesk-tradedesk-agents/` (прогони до переходу на `tdagent` 06.12 — у сусідній теці з суфіксом `.before-tdagent`).
 - Git-доставку робить скрипт, а не модель: агенти лише індексують зміни і пишуть у `.agent/` назву гілки й повідомлення; скрипт приймає лише гілки `agent/РРРР-ММ-ДД-…`, ще раз проганяє lint і тести, комітить і пушить. Так ваші глобальні правила «питати перед `git commit`/`git push`» лишаються недоторканими.
 - PR створюються через `gh`, якщо він встановлений і авторизований (`brew install gh`, `gh auth login`); інакше в підсумку є посилання «створити PR».
 - Кожен прогін витрачає ліміт вашого плану Claude.

@@ -61,6 +61,17 @@ def test_server_that_ignores_the_window_does_not_loop():
     assert len(rows) == 999 and len(calls) == 2
 
 
+def test_time_error_ends_the_history_only_after_some_rows():
+    # Real answer of the spot depth endpoint to a window before its first day, 2026-12-08.
+    bad = httpx.Response(200, json={"code": "400", "msg": "time error"})
+    ok = daily(958, [])
+    first = TODAY - 957 * DAY
+    rows = run(lambda r: ok(r) if int(r.url.params["end_time"]) >= first else bad, lambda h: cg.fetch_series(h, DEPTH, NOW))
+    assert len(rows) == 957 and rows[0]["time"] == first
+    with pytest.raises(ProviderError):
+        run(lambda r: bad, lambda h: cg.fetch_series(h, DEPTH, NOW))
+
+
 def test_intraday_stays_inside_the_plan_history():
     calls: list = []
     s = cg.Series("d", DEPTH.path, {}, "4h")

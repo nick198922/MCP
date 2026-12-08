@@ -8,8 +8,10 @@ Key: COINGLASS_API_KEY from the environment, else ~/.config/tradedesk/coinglass.
 header and is never printed. Output: ~/private/data/coinglass/<series>.json.gz = {"path", "params", "fetched_at", "rows"
 or "data"}. Outside git: the data is for personal use and is not redistributed.
 
-Taken from the official reference (github.com/coinglass-official/coinglass-api-skills, read 2026-12-08), NOT yet checked
-on live answers: paths, parameters, 1000 rows a page, 30 requests a minute, history by plan (Hobbyist: 1d all, 12h 360
+Live on 2026-12-08 (Hobbyist): daily spot depth of all exchanges for BTC since 2024-04-25, borrow rate since 2023-08-01.
+
+Taken from the official reference (github.com/coinglass-official/coinglass-api-skills, read 2026-12-08), the rest NOT
+checked live: paths, parameters, 1000 rows a page, 30 requests a minute, history by plan (Hobbyist: 1d all, 12h 360
 days, 4h 180 days). ``time`` comes in seconds on some endpoints and milliseconds on others; saved as milliseconds (bar
 open by their examples). Values are saved as received, the units differ by endpoint: check ``interest_rate`` ("daily
 Interest rate") against Binance before using it. The unfinished last bar is dropped. The borrow list is the coins that
@@ -142,7 +144,13 @@ async def fetch_series(http: Http, s: Series, now_ms: int) -> list[dict[str, Any
     while end > floor:
         start = max(floor, end - PAGE * step)
         params = {**s.params, "interval": s.interval, "limit": PAGE, "start_time": start, "end_time": end}
-        page = await get(http, s.path, params)
+        try:
+            page = await get(http, s.path, params)
+        except ProviderError as e:
+            # Live 2026-12-08: the depth endpoints answer "time error" to a window that ends before their history begins.
+            if rows and "time error" in e.detail:
+                break
+            raise
         fresh = {}
         for r in page or []:
             t = to_ms(r["time"])

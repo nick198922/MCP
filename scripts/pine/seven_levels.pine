@@ -1,5 +1,6 @@
 //@version=6
-// Seven reference levels: previous day high/low, previous week high/low, week open, month open, quarterly VWAP.
+// Seven reference levels: previous day high/low, previous week high/low, week open, month open, quarterly VWAP;
+// the day open is optional (off by default).
 // A map, not a signal: entries from these levels had no edge after costs in our test
 // (docs/library/LIB-20261208-doubletop-levels-indicator.md). Use on charts up to 1D.
 indicator("Tradedesk: 7 рівнів", "7 рівнів", overlay = true, max_lines_count = 20, max_labels_count = 20)
@@ -8,6 +9,7 @@ indicator("Tradedesk: 7 рівнів", "7 рівнів", overlay = true, max_lin
 string G_L = "Рівні"
 bool showPD = input.bool(true, "PDH / PDL (хай і лой минулого дня)", group = G_L)
 bool showPW = input.bool(true, "PWH / PWL (хай і лой минулого тижня)", group = G_L)
+bool showDO = input.bool(false, "DO (відкриття дня)", group = G_L)
 bool showWO = input.bool(true, "WO (відкриття тижня)", group = G_L)
 bool showMO = input.bool(true, "MO (відкриття місяця)", group = G_L)
 bool showQV = input.bool(true, "qVWAP (VWAP від початку кварталу)", group = G_L)
@@ -30,7 +32,7 @@ bool tfOk = timeframe.in_seconds() <= timeframe.in_seconds("1D")
 
 // [1] with lookahead_on = the last completed period, fixed for the whole current one: no repainting.
 // The open of the current period is known from its first tick, so lookahead_on leaks nothing there either.
-[pdh, pdl] = request.security(tid, "1D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pdh, pdl, dayOpen] = request.security(tid, "1D", [high[1], low[1], open], lookahead = barmerge.lookahead_on)
 [pwh, pwl, wo] = request.security(tid, "1W", [high[1], low[1], open], lookahead = barmerge.lookahead_on)
 float mo = request.security(tid, "1M", open, lookahead = barmerge.lookahead_on)
 
@@ -66,12 +68,12 @@ if barstate.islast
     if not tfOk
         label.new(time, high, "7 рівнів: таймфрейм до 1D", xloc = xloc.bar_time, style = label.style_label_down, color = color.gray, textcolor = color.white)
     else
-        array<string> names = array.from("PDH", "PDL", "PWH", "PWL", "WO", "MO", "qVWAP")
-        array<float> prices = array.from(pdh, pdl, pwh, pwl, wo, mo, qv)
-        array<int> starts = array.from(tDay, tDay, tWeek, tWeek, tWeek, tMonth, time)
-        array<color> cols = array.from(colPD, colPD, colPW, colPW, colPW, colMO, colQV)
-        array<bool> shown = array.from(showPD, showPD, showPW, showPW, showWO, showMO, showQV)
-        for i = 0 to 6
+        array<string> names = array.from("PDH", "PDL", "PWH", "PWL", "WO", "MO", "qVWAP", "DO")
+        array<float> prices = array.from(pdh, pdl, pwh, pwl, wo, mo, qv, dayOpen)
+        array<int> starts = array.from(tDay, tDay, tWeek, tWeek, tWeek, tMonth, time, tDay)
+        array<color> cols = array.from(colPD, colPD, colPW, colPW, colPW, colMO, colQV, colPD)
+        array<bool> shown = array.from(showPD, showPD, showPW, showPW, showWO, showMO, showQV, showDO)
+        for i = 0 to names.size() - 1
             float p = prices.get(i)
             if shown.get(i) and not na(p)
                 // Labels of levels closer than 0.15 % go side by side instead of on top of each other.
@@ -81,7 +83,7 @@ if barstate.islast
                         if shown.get(j) and math.abs(prices.get(j) / p - 1) < 0.0015
                             shift += 1
                 int xEnd = time + rightBars * barMs
-                bool isOpen = i == 4 or i == 5
+                bool isOpen = i == 4 or i == 5 or i == 7
                 line.new(starts.get(i), p, xEnd, p, xloc = xloc.bar_time, color = cols.get(i), style = isOpen ? line.style_dashed : line.style_solid)
                 float d = (p / close - 1) * 100
                 string txt = names.get(i) + " " + str.tostring(p, format.mintick)
@@ -103,6 +105,7 @@ bool hitPDH = approach(pdh)
 bool hitPDL = approach(pdl)
 bool hitPWH = approach(pwh)
 bool hitPWL = approach(pwl)
+bool hitDO = approach(dayOpen)
 bool hitWO = approach(wo)
 bool hitMO = approach(mo)
 bool hitQV = approach(qv)
@@ -110,6 +113,7 @@ notify(showPD and hitPDH, "PDH", pdh)
 notify(showPD and hitPDL, "PDL", pdl)
 notify(showPW and hitPWH, "PWH", pwh)
 notify(showPW and hitPWL, "PWL", pwl)
+notify(showDO and hitDO, "DO", dayOpen)
 notify(showWO and hitWO, "WO", wo)
 notify(showMO and hitMO, "MO", mo)
 notify(showQV and hitQV, "qVWAP", qv)

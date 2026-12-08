@@ -34,9 +34,9 @@ bool tfOk = timeframe.in_seconds() <= timeframe.in_seconds("1D")
 [pwh, pwl, wo] = request.security(tid, "1W", [high[1], low[1], open], lookahead = barmerge.lookahead_on)
 float mo = request.security(tid, "1M", open, lookahead = barmerge.lookahead_on)
 
-// Volume-weighted hlc3 since the first bar of the calendar quarter; na until a quarter start is in the data.
+// Volume-weighted hlc3 since the first bar of the calendar quarter (exchange time zone, UTC for crypto); na until a quarter start is in the data.
 quarterVwap() =>
-    int q = year(time_tradingday, "UTC") * 4 + int((month(time_tradingday, "UTC") - 1) / 3)
+    int q = year(time) * 4 + int((month(time) - 1) / 3)
     var float pv = na
     var float vol = na
     if not na(q[1]) and q != q[1]

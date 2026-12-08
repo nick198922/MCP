@@ -133,7 +133,7 @@
 - змінні оточення, які читають лише скрипти (шляхи, бінарники, моделі; усі зі значенням за замовчуванням): [ENV-SCRIPTS.md](ENV-SCRIPTS.md);
 - база: `/var/lib/tradedesk-mcp/tradedesk.sqlite`, резервні копії: `/var/lib/tradedesk-mcp/backups/`;
 - логи й підсумки агентів: `~/.local/state/tradedesk-agents/`; журнал служб: `journalctl -u tradedesk-mcp -u tradedesk-agents`;
-- пробний прогін з Mac: `bash scripts/server/agents-dryrun.sh`; робота на сервері: `ssh tradedesk@169.58.169.184` — Claude відкривається сам у `~/tradedesk-mcp` (блок у кінці `~/.profile` на сервері, з 08.12; вихід з Claude лишає звичайну оболонку, команди `ssh … <команда>` і `scp` не зачеплено);
+- пробний прогін з Mac: `bash scripts/server/agents-dryrun.sh`; робота на сервері: `ssh tradedesk@169.58.169.184` — Claude відкривається сам у `~/tradedesk-mcp` (блок у кінці `~/.profile` на сервері, з 08.12; через tmux з `~/.config/tradedesk/claude-tmux.conf`: після обриву зв'язку новий вхід повертає в ту саму розмову; друга оболонка поруч — `ssh -t … bash`; вихід з Claude лишає звичайну оболонку, команди `ssh … <команда>` і `scp` не зачеплено);
 - сповіщення в Telegram (група «MCP»): `~/.config/tradedesk/agents.env` з `TELEGRAM_BOT_TOKEN` і `TELEGRAM_CHAT_ID` (0600); налаштування — `bash scripts/server/telegram-setup.sh` у Terminal на Mac (питає токен, сама знаходить групу);
 - захист: вхід лише за ключем, фаєрвол лише SSH, deploy-ключ сервера не може пушити в `main` (правило `protect-main` на GitHub).
 

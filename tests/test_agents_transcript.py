@@ -43,3 +43,10 @@ def test_denied_report_counts_across_runs_and_subagents(tmp_path):
         path.write_text("\n".join(json.dumps(e) for e in EVENTS[:2]) + "\n")
     assert tr.denied_report(tmp_path, 24) == "- 2× `ps aux`"
     assert tr.denied_report(tmp_path / "missing", 24) == "none"
+
+
+def test_default_project_is_the_server_clone_of_the_agents():
+    # a missing folder reads as "none" refused calls, so a stale default (the Mac path until 08.12) hid every refusal
+    import agent_tool_calls
+
+    assert tr.DEFAULT_PROJECT == agent_tool_calls.PROJECT.name

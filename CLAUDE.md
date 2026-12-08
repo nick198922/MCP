@@ -11,7 +11,7 @@
 ## Команди
 ```bash
 make install   # uv sync --extra dev
-make test      # pytest -n auto (xdist), 1700+ тестів, мережа не потрібна
+make test      # pytest -n auto (xdist), 13 000+ тестів (≈ 9 хв на сервері), мережа не потрібна
 make lint      # ruff check + format --check
 make fmt       # ruff format + --fix
 make smoke     # scripts/live_smoke.py: реальні біржі (сервер їх бачить)

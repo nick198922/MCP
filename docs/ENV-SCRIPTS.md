@@ -26,7 +26,7 @@
 | `TRADEDESK_REVIEW_MODEL` | `scripts/trader_review.py` | `opus` | Модель Claude для рев'ю (`tradedesk-trader-review`) |
 | `TRADEDESK_UV_BIN` | `scripts/channel_watch.py`, `scripts/tg_bridge.py` | `~/.local/bin/uv` | Шлях до `uv` |
 | `TRADEDESK_WATCH_CHANNEL` | `scripts/channel_watch.py` | `DataHawks` | Канал Telegram за замовчуванням у функціях скрипта, коли канал не передано (теки live/відео, розбір сторінки) |
-| `TRADEDESK_WATCH_CHANNELS` | `scripts/channel_watch.py` | усі канали словника `WATCHED` у скрипті, через кому | Список каналів, які обходить `run` |
+| `TRADEDESK_WATCH_CHANNELS` | `scripts/channel_watch.py` | канали словника `WATCHED` без позначки `off`, через кому | Список каналів, які обходить `run` |
 | `TRADEDESK_WATCH_DIR` | `scripts/channel_watch.py` | `~/tradedesk-watch` | Окремий клон, у якому `claude -p` розбирає нові пости |
 | `TRADEDESK_WATCH_MODEL` | `scripts/channel_watch.py` | `opus` | Модель Claude для розбору постів |
 | `TRADEDESK_YT_PROXY` | `scripts/yt_transcript.py` | не задано (без проксі) | URL http(s)-проксі для запитів до YouTube, коли той блокує IP сервера. Може містити облікові дані: лише в оточенні, не в git |

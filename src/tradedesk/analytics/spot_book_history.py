@@ -56,10 +56,10 @@ USD_KEYS = ("usd_025", "usd_05", "usd_1", "usd_2")
 WARM_MS = 3_600_000  # provisional (card item 2b): one hour of warm-up before rows and walls count
 # Version of the fold's output (rows, wall events, stats): bump it on any change that alters them (bands, warm-up rule,
 # a trade feed for ``consumed``), so scripts/spot_book_fold.py never mixes hours folded by different code on resume.
-FOLD_VERSION = 1
+FOLD_VERSION = 2  # 2: rows of a file that go backwards in time are re-sorted (see in_time_order)
 STAT_KEYS = (
     "rows", "bad_rows", "events", "bad_events", "snapshots", "updates", "skipped", "gaps", "gap_ids", "warm_starts",
-    "untrusted_events", "no_mid_cuts", "ts_backwards", "minute_rows", "walls",
+    "untrusted_events", "no_mid_cuts", "ts_backwards", "minute_rows", "walls", "resorted",
 )  # fmt: skip
 
 # (received_time ns, event_type 'snapshot' | 'update', first_update_id U, final_update_id u, last_update_id L,
@@ -109,6 +109,30 @@ def iter_events(rows: Iterable[Row], stats: dict[str, int]) -> Iterator[Event]:
         (cur.bids if side == "bid" else cur.asks).append((price, qty))
     if cur is not None:
         yield cur
+
+
+def in_time_order(rows: Iterable[Row], stats: dict[str, int] | None = None) -> Iterable[Row]:
+    """Some hours (BTCUSDT 2025-06-30T13 … 07-03T18) hold rows ordered by side and price, not by time, so every row
+    would read as its own event with a gap. A file whose receive times go backwards is stably re-sorted by
+    (update id, snapshot before update, receive time): the ids follow the exchange's sequence, so a small time jitter
+    does not break it. A sorted file is returned as is; ``stats['resorted']`` counts the re-sorted files (FOLD_VERSION 2)."""
+    data = rows if isinstance(rows, list) else list(rows)
+    prev = 0
+    for r in data:
+        t = r[0]
+        if not isinstance(t, int) or t < prev:
+            break
+        prev = t
+    else:
+        return data
+    if stats is not None:
+        stats["resorted"] = stats.get("resorted", 0) + 1
+
+    def key(r: Row) -> tuple[int, int, int]:
+        ident = r[4] if r[1] == "snapshot" else r[3]
+        return ident if isinstance(ident, int) else 0, r[1] != "snapshot", r[0] if isinstance(r[0], int) else -1
+
+    return sorted(data, key=key)
 
 
 def _apply(side: dict[float, float], levels: list[tuple[float, float]]) -> None:
@@ -224,6 +248,7 @@ class SpotBookFold:
         """(minute rows, wall events) from ``rows`` (one hour, in file order)."""
         out_rows: list[dict[str, Any]] = []
         out_events: list[dict[str, Any]] = []
+        rows = in_time_order(rows, self.stats)
         for ev in iter_events(rows, self.stats):
             self._event(ev, out_rows, out_events)
         self.stats["minute_rows"] += len(out_rows)

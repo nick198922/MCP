@@ -11,7 +11,7 @@ import pyarrow  # noqa: F401  (dev extra; iter_orderbook_rows needs it: a missin
 import pytest
 
 from tradedesk.analytics import book_walls as bw
-from tradedesk.analytics.spot_book_history import USD_KEYS, IndexedBook, SpotBookFold, iter_events
+from tradedesk.analytics.spot_book_history import USD_KEYS, IndexedBook, SpotBookFold, in_time_order, iter_events
 from tradedesk.providers.cryptohftdata import iter_orderbook_rows
 
 T0 = 1_796_652_000_000_000_000  # 2026-12-07 14:00 UTC in ns
@@ -263,3 +263,29 @@ def test_fixture_fold_matches_independent_book():
     snap_rows = [r for r in rows if r[1] == "snapshot"]
     mid = (max(r[6] for r in snap_rows if r[5] == "bid") + min(r[6] for r in snap_rows if r[5] == "ask")) / 2
     assert out[0]["mid"] == pytest.approx(mid) and mid == pytest.approx(46619.145)
+
+
+def test_rows_ordered_by_side_and_price_give_the_same_result_as_time_order():
+    stream = (
+        snap(T0, 100, BIDS, ASKS)
+        + upd(T0 + 30 * S, 101, 103, bids=[(99.9, 1.0), (99.6, 3.0)], asks=[(100.9, 0.0)])
+        + upd(T0 + 61 * S, 104, 104, asks=[(100.4, 2.0)])
+    )
+    shuffled = sorted(stream, key=lambda r: (r[5], r[6]))  # as the BTC files of 2025-06-30 ... 07-03: by side, then price
+    assert [r[0] for r in shuffled] != sorted(r[0] for r in shuffled)
+    want = SpotBookFold("BTCUSDT").feed(stream)
+    fold = SpotBookFold("BTCUSDT")
+    assert fold.feed(shuffled) == want
+    assert fold.stats["gaps"] == 0 and want[0] and fold.stats["resorted"] == 1
+
+
+def test_sorted_file_is_untouched_and_a_single_backward_step_keeps_the_id_sequence():
+    stream = snap(T0, 100, BIDS, ASKS) + upd(T0 + 30 * S, 101, 103, bids=[(99.9, 1.0)]) + upd(T0 + 40 * S, 104, 104, asks=[(100.4, 2.0)])
+    assert in_time_order(stream, {}) is stream
+    stats: dict[str, int] = {}
+    jitter = snap(T0, 100, BIDS, ASKS) + upd(T0 + 41 * S, 101, 103, bids=[(99.9, 1.0)]) + upd(T0 + 40 * S, 104, 104, asks=[(100.4, 2.0)])
+    out = list(in_time_order(jitter, stats))
+    assert stats["resorted"] == 1 and [r[3] for r in out if r[1] == "update"][0] == 103
+    fold = SpotBookFold("BTCUSDT")
+    fold.feed(jitter)
+    assert fold.stats["gaps"] == 0

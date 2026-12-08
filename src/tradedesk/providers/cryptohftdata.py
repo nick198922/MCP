@@ -129,8 +129,8 @@ def _store(blob: bytes, dest: Path) -> dict[str, Any]:
 def iter_orderbook_rows(path: str | Path, *, batch_rows: int = 65_536) -> Iterator[tuple[Any, ...]]:
     """One tuple per row of a plain Parquet hour, in file order, streamed by record batches: the values of
     ``ORDERBOOK_COLUMNS`` in that order, with ``price`` and ``quantity`` parsed to float (the fold's ``Row``). Needs
-    pyarrow (the ``history`` extra). A file without one of the columns, a price or size that is not a number, or a file
-    pyarrow cannot read raises ``backend_error``."""
+    pyarrow (the ``history`` extra). A price or size that is not a number, or a file pyarrow cannot read, raises
+    ``backend_error``; a file without one of the columns raises ``config`` (the schema changed)."""
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -141,12 +141,13 @@ def iter_orderbook_rows(path: str | Path, *, batch_rows: int = 65_536) -> Iterat
         names = set(pf.schema_arrow.names)
         lost = [c for c in ORDERBOOK_COLUMNS if c not in names]
         if lost:
-            raise _bad(f"Parquet file without columns {lost}")
+            # A vendor schema change, not one broken file: 'config' stops the run instead of marking hours bad
+            raise ProviderError(_NAME, "config", f"Parquet file without columns {lost} (schema changed?)")
         for b in pf.iter_batches(batch_size=batch_rows, columns=list(ORDERBOOK_COLUMNS)):
             # Arrow parses the decimal strings (correctly rounded, as float() does) much faster than Python
             cols = [(b.column(c).cast(pa.float64()) if c in _FLOAT_COLUMNS else b.column(c)).to_pylist() for c in ORDERBOOK_COLUMNS]
             yield from zip(*cols, strict=True)
-    except ProviderError:
+    except (ProviderError, MemoryError):  # MemoryError (incl. pa.ArrowMemoryError) is ours, not a broken file
         raise
     except Exception as e:  # pyarrow raises its own ArrowInvalid / OSError family on a broken untrusted file
         raise _bad(f"bad Parquet file: {type(e).__name__}") from None

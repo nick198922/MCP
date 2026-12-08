@@ -9,7 +9,9 @@ For each UTC hour in [start, end): download the hour (``rt.cryptohftdata.orderbo
 ``stats``: counters of that hour, ``file``: what was downloaded) and delete the raw file (``--keep-raw`` keeps it, for
 the item 2 checks).
 
-Resume-friendly: an hour whose output exists with the same ``fold_version`` and ``params`` is skipped. If any hour in
+Resume-friendly: an hour whose output exists with the same ``fold_version`` and ``params`` is skipped, except hours
+written as ``missing`` or ``bad``, which are tried again. ``--end`` later than now minus 2 h is refused (exit 2); 3 bad
+hours in a row stop the run (exit 1); a file without the expected columns stops it too (exit 1). If any hour in
 the range was written by another fold version or other parameters, the run stops before any download (exit 2), so one
 output directory never mixes the two; ``--refold`` folds those hours again and overwrites them. The book is carried
 from hour to hour within a run; when the run starts, or resumes after skipped hours, the ``--warm-hours`` hours before
@@ -45,6 +47,8 @@ from tradedesk.providers.cryptohftdata import iter_orderbook_rows
 from tradedesk.runtime import Runtime
 
 EXCHANGE = "binance_spot"
+PUBLISH_LAG_H = 2  # --end must be at least this many hours before now (the vendor publishes hours with a delay)
+MAX_BAD_RUN = 3  # stop after this many unreadable hours in a row
 DEFAULT_OUT = Path.home() / ".cache" / "tradedesk-agents" / "spot_book"
 
 
@@ -82,6 +86,14 @@ def same_fold(path: Path, params: dict[str, Any]) -> bool:
     return isinstance(doc, dict) and doc.get("fold_version") == FOLD_VERSION and doc.get("params") == params
 
 
+def is_final(path: Path, params: dict[str, Any]) -> bool:
+    """True when the hour is done for good: same fold, and neither ``missing`` (not published yet?) nor ``bad``."""
+    if not same_fold(path, params):
+        return False
+    doc = json.loads(path.read_text())
+    return "missing" not in doc and "bad" not in doc
+
+
 async def fold_hour(rt: Runtime, fold: SpotBookFold, symbol: str, h: datetime, raw_dir: Path, keep_raw: bool) -> dict[str, Any]:
     """Download (unless already there) and fold one hour. Returns the output document (without version and params);
     raises ProviderError on a failure other than a missing hour or a file that cannot be read."""
@@ -116,8 +128,17 @@ async def fold_hour(rt: Runtime, fold: SpotBookFold, symbol: str, h: datetime, r
     return {**head, "file": info, "stats": stats, "rows": rows, "walls": walls}
 
 
-async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None) -> int:
+async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None, now: datetime | None = None) -> int:
     start, end = parse_hour(args.start), parse_hour(args.end)
+    now = now or datetime.now(UTC)
+    latest_end = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=PUBLISH_LAG_H)
+    if end > latest_end:
+        print(
+            f"stopped: --end {end:%Y-%m-%dT%H} is later than {latest_end:%Y-%m-%dT%H} "
+            f"(now minus {PUBLISH_LAG_H} h): those hours may not be published yet and would be written as missing.",
+            file=sys.stderr,
+        )
+        return 2
     raw_dir = out / "raw"
     hours = []
     h = start
@@ -135,6 +156,9 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None) ->
         )
         return 2
     redo = set(other)
+    # 'missing' and 'bad' hours are not final: retried on every resume (one request each), never counted in `other`
+    redo |= {h for h in hours if out_path(out, args.symbol, h).exists() and not is_final(out_path(out, args.symbol, h), params)}
+    bad_run = 0
     rt = rt if rt is not None else Runtime()
     fold: SpotBookFold | None = None
     prev: datetime | None = None  # the last hour this run's fold has seen
@@ -142,6 +166,7 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None) ->
         for h in hours:
             dest = out_path(out, args.symbol, h)
             if dest.exists() and h not in redo:
+                bad_run = 0  # only adjacent bad hours count: a final hour in between breaks the streak
                 continue
             if fold is None or prev != h - timedelta(hours=1):
                 fold = SpotBookFold(args.symbol, min_warm_ms=params["min_warm_ms"], keep=params["keep"])
@@ -152,6 +177,7 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None) ->
             doc = await fold_hour(rt, fold, args.symbol, h, raw_dir, args.keep_raw)
             write_json(dest, {"fold_version": FOLD_VERSION, "params": params, **doc})
             prev = h
+            bad_run = bad_run + 1 if "bad" in doc else 0
             s = doc["stats"]
             note = f"missing: {doc['missing']} " if "missing" in doc else f"bad: {doc['bad']} " if "bad" in doc else ""
             print(
@@ -159,6 +185,9 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None) ->
                 f"gaps {s.get('gaps', 0)} snapshots {s.get('snapshots', 0)} file {doc.get('file')}",
                 flush=True,
             )
+            if bad_run >= MAX_BAD_RUN:
+                print(f"stopped: {bad_run} bad hours in a row (last {h:%Y-%m-%dT%H}); check the vendor's files.", file=sys.stderr)
+                return 1
     except ProviderError as e:
         print(f"stopped: {e}", file=sys.stderr)
         return 1

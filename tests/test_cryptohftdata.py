@@ -189,4 +189,4 @@ def test_iter_orderbook_rows_missing_column(tmp_path):
     pq.write_table(pa.table({"received_time": [1], "price": ["1.0"]}), path)
     with pytest.raises(ProviderError) as e:
         list(chd.iter_orderbook_rows(path))
-    assert e.value.reason == "backend_error" and "without columns" in e.value.detail
+    assert e.value.reason == "config" and "without columns" in e.value.detail

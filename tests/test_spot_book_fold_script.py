@@ -32,9 +32,12 @@ def _runtime(body: bytes, hits: list[str]) -> Runtime:
     return rt
 
 
-async def _run(out: Path, body: bytes, hits: list[str], *extra: str) -> int:
-    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", "2026-12-07T15", "--warm-hours", "0", *extra])
-    return await sbf.run(args, out, rt=_runtime(body, hits))
+NOW = datetime(2026, 12, 8, 12, 30, tzinfo=UTC)
+
+
+async def _run(out: Path, body: bytes, hits: list[str], *extra: str, end: str = "2026-12-07T15", now: datetime = NOW) -> int:
+    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", end, "--warm-hours", "0", *extra])
+    return await sbf.run(args, out, rt=_runtime(body, hits), now=now)
 
 
 async def test_resume_skips_only_the_same_version_and_params(tmp_path, capsys):
@@ -81,6 +84,77 @@ async def test_broken_vendor_file_is_dropped_and_marked(tmp_path):
     doc = json.loads((tmp_path / "BTCUSDT" / "2026-12-07" / "14.json").read_text())
     assert doc["bad"].startswith("bad Parquet file") and doc["rows"] == [] and doc["walls"] == []
     assert doc["fold_version"] == FOLD_VERSION
-    assert not list((tmp_path / "raw").iterdir())  # not folded again and again on every resume
-    assert await _run(tmp_path, broken, hits, "--min-warm-min", "0") == 0
-    assert len(hits) == 1  # the marked hour is done
+    assert not list((tmp_path / "raw").iterdir())  # the broken file is gone
+    # a bad hour is not final: the next run asks again, and writes the real fold once the vendor's file is fine
+    assert await _run(tmp_path, FIXTURE.read_bytes(), hits, "--min-warm-min", "0") == 0
+    assert len(hits) == 2
+    doc = json.loads((tmp_path / "BTCUSDT" / "2026-12-07" / "14.json").read_text())
+    assert "bad" not in doc and len(doc["rows"]) == 1
+    assert await _run(tmp_path, FIXTURE.read_bytes(), hits, "--min-warm-min", "0") == 0
+    assert len(hits) == 2  # now final
+
+
+async def test_missing_hour_is_retried_when_published(tmp_path):
+    state = {"code": 404}
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(req.url.params.get("file", ""))
+        return httpx.Response(404) if state["code"] == 404 else httpx.Response(200, content=FIXTURE.read_bytes())
+
+    def rt() -> Runtime:
+        r = Runtime(Settings(http_retries=0, cache_scale=0.0), transports={"cryptohftdata": httpx.MockTransport(handler)})
+        r.now = lambda: NOW
+        return r
+
+    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", "2026-12-07T15", "--warm-hours", "0", "--min-warm-min", "0"])
+    dest = tmp_path / "BTCUSDT" / "2026-12-07" / "14.json"
+    assert await sbf.run(args, tmp_path, rt=rt(), now=NOW) == 0
+    assert "missing" in json.loads(dest.read_text())
+    state["code"] = 200
+    assert await sbf.run(args, tmp_path, rt=rt(), now=NOW) == 0
+    doc = json.loads(dest.read_text())
+    assert "missing" not in doc and len(doc["rows"]) == 1 and len(hits) == 2
+
+
+async def test_end_too_close_to_now_is_refused(tmp_path, capsys):
+    hits: list[str] = []
+    # now 12:30 -> latest end 10:00 on the 8th
+    assert await _run(tmp_path, b"", hits, end="2026-12-08T11") == 2
+    assert hits == [] and not list(tmp_path.iterdir())
+    assert "may not be published" in capsys.readouterr().err
+    assert await _run(tmp_path, FIXTURE.read_bytes(), hits, "--min-warm-min", "0", end="2026-12-08T10") == 0
+
+
+async def test_schema_change_stops_the_run_without_marking_hours(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    renamed = tmp_path / "renamed.parquet"
+    pq.write_table(pa.table({"received_time": [1], "qty": ["1.0"]}), renamed)
+    hits: list[str] = []
+    out = tmp_path / "out"
+    assert await _run(out, renamed.read_bytes(), hits, "--min-warm-min", "0") == 1
+    assert not (out / "BTCUSDT").exists()  # nothing written, nothing to repair by hand
+
+
+async def test_scattered_bad_hours_do_not_stop_a_resume(tmp_path):
+    broken = b"PAR1" + b"\x00garbage row group\x00" * 8 + b"PAR1"
+    out = tmp_path / "BTCUSDT" / "2026-12-07"
+    out.mkdir(parents=True)
+    params = sbf.fold_params(sbf.parse_args(["--start", "x", "--end", "x", "--warm-hours", "0", "--min-warm-min", "0"]))
+    for hh in range(14, 21):  # final hours, except bad at 15, 17 and 19
+        doc = {"fold_version": FOLD_VERSION, "params": params, "rows": [], "walls": [], "stats": {}}
+        if hh in (15, 17, 19):
+            doc["bad"] = "bad Parquet file: X"
+        (out / f"{hh}.json").write_text(json.dumps(doc))
+    hits: list[str] = []
+    assert await _run(tmp_path, broken, hits, "--min-warm-min", "0", end="2026-12-07T22") == 0  # 21 is new
+    assert len(hits) == 4  # three retries + hour 21
+
+
+async def test_three_bad_hours_in_a_row_stop_the_run(tmp_path):
+    broken = b"PAR1" + b"\x00garbage row group\x00" * 8 + b"PAR1"
+    hits: list[str] = []
+    assert await _run(tmp_path, broken, hits, "--min-warm-min", "0", end="2026-12-07T20") == 1
+    assert len(hits) == 3

@@ -251,13 +251,20 @@ def classify(*, traded: float, size_max: float, dist_close: float | None, techni
     return "pulled_near" if dist_close is not None and dist_close <= NEAR_DIST else "withdrawn"
 
 
-def depth_bands(book: Book, mid: float, bands: Iterable[float] = DEPTH_BANDS) -> dict[str, float]:
-    """Coins resting within each band of the mid, per side (``bid_05`` ... ``ask_2``); only the visible book counts."""
+def depth_bands(
+    book: Book, mid: float, bands: Iterable[float] = DEPTH_BANDS, keys: Iterable[str] = DEPTH_KEYS, *, usd: bool = False
+) -> dict[str, float]:
+    """Coins resting within each band of the mid, per side (``bid_05`` ... ``ask_2``); only the visible book counts.
+    ``usd``: quote value (price x size, USD for a USDT pair) instead of coins; ``keys`` name the bands."""
     out: dict[str, float] = {}
-    for band, key in zip(bands, DEPTH_KEYS, strict=True):
+    for band, key in zip(bands, keys, strict=True):
         lo, hi = mid * (1 - band), mid * (1 + band)
-        out[f"bid_{key}"] = sum(q for p, q in book.bids.items() if p >= lo)
-        out[f"ask_{key}"] = sum(q for p, q in book.asks.items() if p <= hi)
+        if usd:
+            out[f"bid_{key}"] = sum(p * q for p, q in book.bids.items() if p >= lo)
+            out[f"ask_{key}"] = sum(p * q for p, q in book.asks.items() if p <= hi)
+        else:
+            out[f"bid_{key}"] = sum(q for p, q in book.bids.items() if p >= lo)
+            out[f"ask_{key}"] = sum(q for p, q in book.asks.items() if p <= hi)
     return out
 
 
@@ -372,15 +379,20 @@ class WallTracker:
                 self._close(w, ts_ms, size, None)
             else:
                 w.size_max, w.last_seen_ms, w.dist_min = max(w.size_max, size), ts_ms, min(w.dist_min, dist)
-        candidates = [(p, q) for p, q in levels.items() if q >= self.min_qty and (side, p) not in self.open]
+        reach = min(self.band, VIEW_MARGIN * distance(side, view[0] if side == "bid" else view[1], mid))
+        # Out-of-reach levels are dropped before the median: a big level parked beyond reach (a round price 2-2.5 % away
+        # in a full book) would otherwise cost a top-N scan on every update, for a level that can never open.
+        candidates = [
+            (p, q, d)
+            for p, q in levels.items()
+            if q >= self.min_qty and (side, p) not in self.open and (d := distance(side, p, mid)) <= reach
+        ]
         if not candidates:
             return  # the bar is never below the coin minimum: skip the median
         top = heapq.nlargest(self.top_n, levels) if side == "bid" else heapq.nsmallest(self.top_n, levels)
         bar = wall_threshold((levels[p] for p in top), self.k, self.min_qty)
-        reach = min(self.band, VIEW_MARGIN * distance(side, view[0] if side == "bid" else view[1], mid))
-        for p, q in candidates:
-            dist = distance(side, p, mid)
-            if q < bar or dist > reach:
+        for p, q, dist in candidates:
+            if q < bar:
                 continue
             self.open[(side, p)] = Wall(
                 side=side, price=p, open_ms=ts_ms, threshold=bar, size_open=q, size_max=q, last_seen_ms=ts_ms,

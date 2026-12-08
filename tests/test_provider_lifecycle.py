@@ -20,6 +20,7 @@ import random
 import zipfile
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -84,6 +85,7 @@ BODIES: dict[str, Any] = {
     "binance_vision": _kline_zip(),
     "binance_vision:s3": S3_LISTING,
     "bybit_history": _book_zip(),
+    "cryptohftdata": b"PAR1" + bytes(4) + b"PAR1",  # the shape check only reads the magic at both ends
     "alternative_me": {"data": []},
     "forexfactory": [],
     "clevelandfed": [{"chart": {"subcaption": "2013-7"}, "categories": [{"category": []}], "dataset": []}],
@@ -107,6 +109,7 @@ BODIES: dict[str, Any] = {
 }
 
 Call = Callable[[Runtime], Awaitable[Fetched]]
+_DEST: list[Path] = []  # where the cryptohftdata call writes its file (the test's tmp_path)
 
 # One call per Http client of each provider (by Runtime attribute), so every client goes through a close.
 CALLS: dict[str, list[Call]] = {
@@ -125,6 +128,7 @@ CALLS: dict[str, list[Call]] = {
         lambda rt: rt.binance_vision.um_klines_daily("BTCUSDT", "1h", "2026-10-10"),
     ],
     "bybit_history": [lambda rt: rt.bybit_history.orderbook_day("linear", "BTCUSDT", "2026-10-10", every_ms=3_600_000, levels=5)],
+    "cryptohftdata": [lambda rt: rt.cryptohftdata.orderbook_hour("binance_spot", "BTCUSDT", "2026-10-10", 0, _DEST[0])],
     "alternative_me": [lambda rt: rt.alternative_me.fear_greed(1)],
     "forexfactory": [lambda rt: rt.forexfactory.this_week()],
     "clevelandfed": [lambda rt: rt.clevelandfed.nowcast("year")],
@@ -203,7 +207,8 @@ def clients(obj: Any) -> list[Http]:
     return [v for v in vars(obj).values() if isinstance(v, Http)]
 
 
-async def test_every_provider_survives_runtime_aclose():
+async def test_every_provider_survives_runtime_aclose(tmp_path):
+    _DEST[:] = [tmp_path / "cryptohftdata.parquet"]
     hits: Counter = Counter()
     made: list[ClosableEx] = []
     leaks: list[str] = []
@@ -219,6 +224,7 @@ async def test_every_provider_survives_runtime_aclose():
     with patch("tradedesk.core.http.TokenBucket", lambda rate, burst: TokenBucket(1_000.0, 1_000)):
         rt = Runtime(settings, transports=_Routes(hits), exchange_factory=lambda ex_id: ClosableEx(ex_id, made))
         _ = rt.bybit_history  # built lazily (see Runtime.bybit_history); inside the patch so it gets the fast bucket
+        _ = rt.cryptohftdata  # built lazily too
     rt.now = lambda: NOW
     provs = providers(rt)
     assert set(provs) == set(CALLS), "every provider in Runtime needs a lifecycle call in CALLS (and nothing else)"

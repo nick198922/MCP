@@ -20,7 +20,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-xdist>=3.5", "ruff>=0.6"]
+# pyarrow and zstandard are in dev too, so the tests of the history reader run wherever the tests run (CI included).
+# The MCP server never imports pyarrow. httpx imports zstandard on its own once it is installed and would then ask
+# every host for zstd: core.http.Http pins Accept-Encoding to "gzip, deflate" (tests/test_http_headers_redirects.py).
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-xdist>=3.5", "ruff>=0.6", "pyarrow>=17", "zstandard>=0.23"]
+# Research scripts (scripts/spot_book_fold.py: CryptoHFTData order-book history) on an install without dev.
+history = ["pyarrow>=17", "zstandard>=0.23"]
 
 [project.scripts]
 tradedesk-mcp = "tradedesk.server:main"

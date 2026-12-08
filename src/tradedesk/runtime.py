@@ -120,6 +120,7 @@ class Runtime:
         )
         self._tr = tr
         self._bybit_history: Any = None
+        self._cryptohftdata: Any = None
         self.alternative_me = AlternativeMe(http("alternative_me", altme_mod.BASE_URL, rate=2, burst=4))
         self.forexfactory = ForexFactory(http("forexfactory", ff_mod.BASE_URL, rate=0.5, burst=2))
         # Cleveland Fed inflation nowcast files (collector job pm_cpi_snapshot, no tool): two ~7.7 MB files a few times a
@@ -293,6 +294,33 @@ class Runtime:
             )
         return self._bybit_history
 
+    @property
+    def cryptohftdata(self) -> Any:
+        """CryptoHFTData order-book history, one Parquet file per hour (research scripts, not tools; card
+        IDEA-20261208-spot-book-history). Built lazily with a local import, like ``bybit_history``: the MCP server path
+        never loads it, and it shows up in ``system_health`` only after a script has used it."""
+        if self._cryptohftdata is None:
+            from .providers import cryptohftdata as mod
+
+            s = self.settings
+            self._cryptohftdata = mod.CryptoHFTData(
+                Http(
+                    "cryptohftdata",
+                    mod.BASE_URL,
+                    rate=mod.RATE_PER_SECOND,
+                    burst=mod.BURST,
+                    timeout=max(s.http_timeout, mod.TIMEOUT_S),
+                    retries=s.http_retries,
+                    backoff_base=s.http_retry_backoff,
+                    cache=self.cache,
+                    cache_scale=s.cache_scale,
+                    health=self.health,
+                    transport=self._tr.get("cryptohftdata"),
+                    follow_redirects=True,  # /download answers with a redirect to the file's storage
+                )
+            )
+        return self._cryptohftdata
+
     async def aclose(self) -> None:
         await self.deribit.http.aclose()
         await self.deribit_history.http.aclose()
@@ -304,6 +332,8 @@ class Runtime:
         await self.binance_vision.aclose()
         if self._bybit_history is not None:
             await self._bybit_history.aclose()
+        if self._cryptohftdata is not None:
+            await self._cryptohftdata.aclose()
         await self.alternative_me.http.aclose()
         await self.forexfactory.http.aclose()
         await self.clevelandfed.http.aclose()

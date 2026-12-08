@@ -7,6 +7,7 @@ Every provider talks to its API through `Http`, so failures are classified the s
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json as jsonlib
 import random
 import re
@@ -75,6 +76,26 @@ def _header_secrets(headers: dict[str, str] | None) -> tuple[str, ...]:
     return tuple(out)
 
 
+class _RedirectRefused(Exception):
+    """A redirect to a target ``_refuse_unsafe_redirect`` does not follow."""
+
+
+async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
+    """Response hook of a client that follows redirects: only to https, never to localhost or a non-global IP literal
+    (the unauthenticated HTTP mode of this server listens on 127.0.0.1). A host name that resolves to a private address
+    is not checked."""
+    if not resp.has_redirect_location:
+        return
+    url = resp.request.url.join(resp.headers["location"])
+    host = (url.host or "").lower().rstrip(".")
+    try:
+        private = not ipaddress.ip_address(host).is_global
+    except ValueError:
+        private = host == "localhost" or host.endswith(".localhost")
+    if url.scheme != "https" or private:
+        raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (https to a public host only)")
+
+
 class Http:
     def __init__(
         self,
@@ -93,6 +114,7 @@ class Http:
         backoff_base: float = 0.4,
         secrets: tuple[str, ...] = (),
         retry_unsent_only: bool = False,
+        follow_redirects: bool = False,
     ) -> None:
         self.provider = provider
         # Exact strings (API keys sent in headers) scrubbed from every error detail, before health and ProviderError see it.
@@ -100,8 +122,14 @@ class Http:
         self._client_args: dict[str, Any] = {
             "base_url": base_url,
             "timeout": timeout,
-            "headers": {"User-Agent": "tradedesk-mcp/0.1", **(headers or {})},
+            # Accept-Encoding pinned: httpx adds "zstd" (or "br") on its own whenever the zstandard (brotli) package is
+            # installed, and zstandard is in the dev extra for the research scripts; every provider keeps asking for
+            # what it always got.
+            "headers": {"User-Agent": "tradedesk-mcp/0.1", "Accept-Encoding": "gzip, deflate", **(headers or {})},
             "transport": transport,
+            # Off by default (httpx's own default); on for a download endpoint that answers with a redirect to storage.
+            "follow_redirects": follow_redirects,
+            "event_hooks": {"response": [_refuse_unsafe_redirect]} if follow_redirects else {},
         }
         self._client_obj: httpx.AsyncClient | None = None
         self._limiter = TokenBucket(rate, burst)
@@ -165,6 +193,8 @@ class Http:
                 # client; the message names only codec and positions). CookieConflict is defensive: httpx 0.28 raises
                 # it only from Cookies.get(), never while sending. Not ValueError broadly: it would hide parsing bugs.
                 raise self._fail("config", f"{type(e).__name__}: {e}") from None
+            except _RedirectRefused as e:
+                raise self._fail("backend_error", str(e)) from None  # the same answer on every attempt: no retry
             except (httpx.HTTPError, httpx.StreamError) as e:
                 # StreamError (a RuntimeError, not an HTTPError in httpx) is a body that was consumed or closed early.
                 last = ProviderError(self.provider, "network", f"{type(e).__name__}: {e}")

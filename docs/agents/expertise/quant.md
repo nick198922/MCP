@@ -74,6 +74,7 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - Deribit `RATE_PER_SECOND = 0.8` (burst 4), `deribit_history` 5
   - Coinalyze 40/60, mempool 1, Coinbase 3
   - These limits are enforced by `core.http.Http`, so call providers and never use raw `httpx`.
+- `Path.home()` inside an agent's `uv run` is NOT `/home/tradedesk`: `~/.cache/tradedesk-agents` resolves, `~/private/...` does not (a default `Path.home() / "private/..."` silently found nothing on 08.12); pass `/home/tradedesk/private/...` as an argument. CoinGlass BTC ETF flows: `/home/tradedesk/private/data/coinglass/etf_flows_bitcoin.json.gz` (`data[]` of `{timestamp` ms at 00:00 UTC of the flow day, `flow_usd}`, from 2024-01-11).
 - Memory: at most 3 GB per script. Print `rss_mb()` (or `ru_maxrss`) in progress lines. Analyse the cache file by file, as `load_5m` and `load_1m` in `verify_liquidation_flush.py` do.
 - Most reused statistics and analysis helpers (import counts from `scripts/verify_*.py`):
   - `analytics.liquidation_flush.holm`, `cluster_bootstrap_means` and `without_top_days`
@@ -134,12 +135,11 @@ The critic reviews are in `docs/reviews/` (1093 files, in Ukrainian).
 ## 5. Closed areas (do not re-test variants; report path in `docs/verification/`)
 
 - Ranges, SFP, sweeps: ✗ mechanically and out of sample: `2026-10-12-doubletop-ranges-sfp.md`, `2026-10-12-sfp-oos-and-15m.md`. Session opens: London sweep `2026-10-16-session-stop-hunt.md`, NYSE-open false move and break of the 08:30–09:30 block `2026-12-07-nyse-open-absorption.md`: ✗, gross ≈ 0 and no better than other hours; only the 09:30–10:00 range entry had gross CI > 0 (+0.096R), net −0.035R.
-- Trend EMA 13/34 after an impulse (S14): ✗ (−0.086R net): `2026-10-17-course-s14-ema.md`.
-- Liquidation-cascade bounce: ✗ `2026-10-14-liquidation-flush.md`. The OI-confirmed version is ◯ for power: `2026-10-24-oi-confirmed-liquidation-flush.md`.
+- Trend EMA 13/34 after an impulse (S14): ✗ (−0.086R net): `2026-10-17-course-s14-ema.md`. Liquidation-cascade bounce: ✗ `2026-10-14-liquidation-flush.md`. The OI-confirmed version is ◯ for power: `2026-10-24-oi-confirmed-liquidation-flush.md`.
 - Top-trader versus crowd long/short divergence: ✗ `2026-10-24-toptrader-vs-crowd-divergence.md`.
 - OI-turnover leverage short basket: ✗ `2026-10-28-oi-turnover-leverage-short-basket.md`.
-- Token unlock short: ✗ `2026-10-15-token-unlock-short-drift.md`. Revenue collapse: ✗ `2026-10-15-holders-revenue-collapse-lag.md`.
-- Alt downside-beta basket: ✗ `2026-10-15-alt-downside-beta-basket.md`. BTC-shock alt lag: ✗ `2026-10-25-btc-shock-alt-lag.md`.
+- Token unlock short: ✗ `2026-10-15-token-unlock-short-drift.md`. Revenue collapse: ✗ `2026-10-15-holders-revenue-collapse-lag.md`. Alt downside-beta basket: ✗ `2026-10-15-alt-downside-beta-basket.md`. BTC-shock alt lag: ✗ `2026-10-25-btc-shock-alt-lag.md`.
+- Savage four-factor score (taker shift, ±1 % ask tilt, account L/S, POC break) on the NYSE-open POC trades: ✗ kill criterion, +0.057R per SD [−0.013; +0.123], top third −0.21R net; only the book tilt alone +0.096R/SD (exploratory, < costs 0.19R): `2026-12-08-savage-confluence.md`. Outcomes with factors: `~/.cache/tradedesk-agents/savage_confluence/report_rows.json`.
 - Market-flow model (spot/perp CVD, OI, funding, Coinbase premium): ✗ `2026-10-28-market-flow-reader.md`.
 - Cross-sectional volume and liquidity factors (Amihud, volume shock): ✗ `2026-10-25-xs-volume-liquidity-factors.md`. The price-factor panel is `2026-10-18-xs-factor-ic-panel.md`.
 - BTC perp book imbalance ±1 %, 2 d → next 3 d: ✗ `2026-12-07-book-delta-multiday.md` (+0.13 % [−0.62; +0.86]; corr −0.41 with the same days' return; aggregated spot untested, no history). Order-book liquidity exit ("market makers' depth"): ✗ `2026-10-18-market-makers-depth.md`. OI / depth ±1 % as a next-day range predictor beyond OI / turnover: ✗ `2026-12-06-oi-depth-fragility.md` (depth adds +0.011 < 0.02, all from 2023, ≈ 0 since 2024-10; OI / turnover itself carries +0.095, exploratory and unstable, IS +0.075 → OOS +0.155; a new card must control turnover anomaly t vs 7/30 d, listing age, coin type). `leverage-tail-risk-forecast` was rejected at triage for power, never tested on data.

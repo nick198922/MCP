@@ -1,2 +1,2 @@
-- Savage confluence (картка `IDEA-20261208-savage-confluence`): передреєстрація H1 / H2 і стадія 0 без результатів; хеш вибірки зафіксовано.
-- Нове: `analytics/savage_confluence.py`, `scripts/verify_savage_confluence.py` (етапи `fetch`, `sample`, `count`), 11 тестів.
+- Savage confluence (картка `IDEA-20261208-savage-confluence`): прогін за реєстрацією дав ✗ (H1: нахил +0.057R, CI [−0.013; +0.123] < 0.15R; H2: −0.209R net). Картка `rejected`, критик B схвалив.
+- Нове: `analytics/savage_confluence.py`, `scripts/verify_savage_confluence.py` (етапи `fetch`, `sample`, `count`, `report`, `etf`), 11 тестів; звіт у `docs/verification/`.

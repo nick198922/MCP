@@ -61,15 +61,22 @@ def test_server_that_ignores_the_window_does_not_loop():
     assert len(rows) == 999 and len(calls) == 2
 
 
-def test_time_error_ends_the_history_only_after_some_rows():
-    # Real answer of the spot depth endpoint to a window before its first day, 2026-12-08.
-    bad = httpx.Response(200, json={"code": "400", "msg": "time error"})
-    ok = daily(958, [])
-    first = TODAY - 957 * DAY
-    rows = run(lambda r: ok(r) if int(r.url.params["end_time"]) >= first else bad, lambda h: cg.fetch_series(h, DEPTH, NOW))
-    assert len(rows) == 957 and rows[0]["time"] == first
-    with pytest.raises(ProviderError):
-        run(lambda r: bad, lambda h: cg.fetch_series(h, DEPTH, NOW))
+def test_depth_is_one_request_for_the_whole_history():
+    # Live 2026-12-08: a depth window that ends long ago gets "time error", one that ends now returns everything.
+    calls: list = []
+    times = [TODAY - i * DAY for i in range(2100)][::-1]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.params)
+        if int(req.url.params["end_time"]) < NOW - 700 * DAY:
+            return httpx.Response(200, json={"code": "400", "msg": "time error"})
+        return httpx.Response(200, json={"code": "0", "data": [{"time": t} for t in times]})
+
+    s = next(s for s in cg.fixed_series() if s.name == "depth_futures_all_BTC_r1_1d")
+    rows = run(handler, lambda h: cg.fetch_series(h, s, NOW))
+    assert len(rows) == 2099 and len(calls) == 1 and int(calls[0]["start_time"]) == cg.FLOOR_MS
+    with pytest.raises(ProviderError):  # paged, the same endpoint fails aloud instead of losing the older part
+        run(handler, lambda h: cg.fetch_series(h, cg.Series("d", s.path, {}, "1d"), NOW))
 
 
 def test_intraday_stays_inside_the_plan_history():

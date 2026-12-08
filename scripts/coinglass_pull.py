@@ -8,7 +8,11 @@ Key: COINGLASS_API_KEY from the environment, else ~/.config/tradedesk/coinglass.
 header and is never printed. Output: ~/private/data/coinglass/<series>.json.gz = {"path", "params", "fetched_at", "rows"
 or "data"}. Outside git: the data is for personal use and is not redistributed.
 
-Live on 2026-12-08 (Hobbyist): daily spot depth of all exchanges for BTC since 2024-04-25, borrow rate since 2023-08-01.
+Live on 2026-12-08 (Hobbyist): the depth endpoints refuse a window that ends long ago ("time error": 600 days back works,
+720 does not) but return the whole history in one request that ends now, ignoring ``limit``; hence ``Series.whole``. The
+other series are paged. Days before a series began can come as ZEROS, not as missing rows (futures depth before 2024-04-25,
+liquidations before 2020-12-23): drop them before any statistics. BTC depth starts 2024-04-25 at 1 %, June to September
+2024 at 0.5 % and 2 %.
 
 Taken from the official reference (github.com/coinglass-official/coinglass-api-skills, read 2026-12-08), the rest NOT
 checked live: paths, parameters, 1000 rows a page, 30 requests a minute, history by plan (Hobbyist: 1d all, 12h 360
@@ -48,17 +52,21 @@ HISTORY_DAYS = {"4h": 180, "12h": 360}  # 1d: everything since FLOOR_MS
 FLOOR_MS = int(datetime(2019, 1, 1, tzinfo=UTC).timestamp() * 1000)
 PAIRS_PATH = "/api/spot/supported-exchange-pairs"
 BORROW_PATH = "/api/borrow-interest-rate/history"
+# "ALL" gives no rows on the taker and liquidation endpoints (it works on depth), so the venues are named.
+SPOT_VENUES = "Binance,OKX,Bybit,Coinbase"
+PERP_VENUES = "Binance,OKX,Bybit"
 INTERVALS = ("1d", "12h", "4h")
 
 
 @dataclass(frozen=True)
 class Series:
-    """``interval`` set: a paged time series. None: one request, the answer is saved whole."""
+    """``interval`` set: a time series. None: one request, the answer is saved as it is."""
 
     name: str
     path: str
     params: dict[str, str] = field(default_factory=dict)
     interval: str | None = None
+    whole: bool = False  # one request for the whole history instead of pages
 
 
 def fixed_series() -> list[Series]:
@@ -75,13 +83,15 @@ def fixed_series() -> list[Series]:
                                 f"/api/{market}/orderbook/aggregated-ask-bids-history",
                                 {"exchange_list": venues, "symbol": coin, "range": rng},
                                 interval,
+                                whole=True,
                             )
                         )
-            sym, everywhere = {"symbol": coin}, {"symbol": coin, "exchange_list": "ALL"}
+            sym = {"symbol": coin}
+            spot, perp = {**sym, "exchange_list": SPOT_VENUES}, {**sym, "exchange_list": PERP_VENUES}
             out += [
-                Series(f"taker_spot_{coin}_{interval}", "/api/spot/aggregated-taker-buy-sell-volume/history", everywhere, interval),
-                Series(f"taker_futures_{coin}_{interval}", "/api/futures/aggregated-taker-buy-sell-volume/history", everywhere, interval),
-                Series(f"liquidations_{coin}_{interval}", "/api/futures/liquidation/aggregated-history", everywhere, interval),
+                Series(f"taker_spot_{coin}_{interval}", "/api/spot/aggregated-taker-buy-sell-volume/history", spot, interval),
+                Series(f"taker_futures_{coin}_{interval}", "/api/futures/aggregated-taker-buy-sell-volume/history", perp, interval),
+                Series(f"liquidations_{coin}_{interval}", "/api/futures/liquidation/aggregated-history", perp, interval),
                 Series(f"oi_{coin}_{interval}", "/api/futures/open-interest/aggregated-history", sym, interval),
             ]
     for interval in INTERVALS:
@@ -142,23 +152,17 @@ async def fetch_series(http: Http, s: Series, now_ms: int) -> list[dict[str, Any
     rows: dict[int, dict[str, Any]] = {}
     end = now_ms
     while end > floor:
-        start = max(floor, end - PAGE * step)
+        start = floor if s.whole else max(floor, end - PAGE * step)
         params = {**s.params, "interval": s.interval, "limit": PAGE, "start_time": start, "end_time": end}
-        try:
-            page = await get(http, s.path, params)
-        except ProviderError as e:
-            # Live 2026-12-08: the depth endpoints answer "time error" to a window that ends before their history begins.
-            if rows and "time error" in e.detail:
-                break
-            raise
+        page = await get(http, s.path, params)
         fresh = {}
         for r in page or []:
             t = to_ms(r["time"])
             if t <= end and t not in rows:
                 fresh[t] = {**r, "time": t}
-        if not fresh:
-            break
         rows |= fresh
+        if not fresh or s.whole:
+            break
         end = min(fresh) - 1
     return [rows[t] for t in sorted(rows) if t + step <= now_ms]
 

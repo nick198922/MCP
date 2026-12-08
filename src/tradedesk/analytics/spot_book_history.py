@@ -20,6 +20,8 @@ stale events skipped, the first after a snapshot must cover L + 1, every later o
   book on each update, so it gets the part within ``FULL_BOOK_KEEP`` (+-2.5 %) of the mid, re-cut from the full book
   at the first update of each minute (the collector does the same with Coinbase's full snapshots). Walls are looked for
   within +-2 % (``BAND``); the collector's Binance spot book only reaches +-0.3-0.6 %, so compare the two inside that.
+  That part is an ``IndexedBook``: the tracker's per-update best price and wall candidates come from an index, not a
+  scan of all its levels (same results; a warm July-2025 hour folds in 11-14 s instead of 250-300 s, card item 3).
 * **No trades** in these files: the tracker's trade feed is down from the start, so every wall has ``gaps`` >= 1 and
   ``traded`` = 0. A wall eaten by trades then closes as ``pulled_near`` (the mid is at its price), not ``consumed``:
   the cause cannot be told without a trade stream.
@@ -31,6 +33,7 @@ depth in USD (quote value, price x size) at +-0.25 / 0.5 / 1 / 2 % (``bid_usd_02
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -53,10 +56,10 @@ USD_KEYS = ("usd_025", "usd_05", "usd_1", "usd_2")
 WARM_MS = 3_600_000  # provisional (card item 2b): one hour of warm-up before rows and walls count
 # Version of the fold's output (rows, wall events, stats): bump it on any change that alters them (bands, warm-up rule,
 # a trade feed for ``consumed``), so scripts/spot_book_fold.py never mixes hours folded by different code on resume.
-FOLD_VERSION = 1
+FOLD_VERSION = 2  # 2: rows of a file that go backwards in time are re-sorted (see in_time_order)
 STAT_KEYS = (
     "rows", "bad_rows", "events", "bad_events", "snapshots", "updates", "skipped", "gaps", "gap_ids", "warm_starts",
-    "untrusted_events", "no_mid_cuts", "ts_backwards", "minute_rows", "walls",
+    "untrusted_events", "no_mid_cuts", "ts_backwards", "minute_rows", "walls", "resorted",
 )  # fmt: skip
 
 # (received_time ns, event_type 'snapshot' | 'update', first_update_id U, final_update_id u, last_update_id L,
@@ -87,7 +90,14 @@ def iter_events(rows: Iterable[Row], stats: dict[str, int]) -> Iterator[Event]:
     key: tuple[Any, ...] | None = None
     for ts, kind, first, final, last, side, price, qty in rows:
         stats["rows"] += 1
-        if kind not in ("snapshot", "update") or side not in ("bid", "ask") or type(ts) is not int or not _ok_level(price, qty):
+        # Hot loop (2.4M rows an hour, card item 3): the provider's floats take the inline check, anything else _ok_level
+        if type(price) is float and type(qty) is float:
+            ok_level = 0 < price < math.inf and 0 <= qty < math.inf
+        else:
+            ok_level = _ok_level(price, qty)
+            if ok_level:
+                price, qty = float(price), float(qty)
+        if kind not in ("snapshot", "update") or side not in ("bid", "ask") or type(ts) is not int or not ok_level:
             stats["bad_rows"] += 1
             continue
         k = (kind, ts, final, last) if kind == "snapshot" else (kind, ts, first, final)
@@ -96,9 +106,33 @@ def iter_events(rows: Iterable[Row], stats: dict[str, int]) -> Iterator[Event]:
                 yield cur
             cur, key = Event(kind, ts, first, final, last), k
         assert cur is not None
-        (cur.bids if side == "bid" else cur.asks).append((float(price), float(qty)))
+        (cur.bids if side == "bid" else cur.asks).append((price, qty))
     if cur is not None:
         yield cur
+
+
+def in_time_order(rows: Iterable[Row], stats: dict[str, int] | None = None) -> Iterable[Row]:
+    """Some hours (BTCUSDT 2025-06-30T13 … 07-03T18) hold rows ordered by side and price, not by time, so every row
+    would read as its own event with a gap. A file whose receive times go backwards is stably re-sorted by
+    (update id, snapshot before update, receive time): the ids follow the exchange's sequence, so a small time jitter
+    does not break it. A sorted file is returned as is; ``stats['resorted']`` counts the re-sorted files (FOLD_VERSION 2)."""
+    data = rows if isinstance(rows, list) else list(rows)
+    prev = 0
+    for r in data:
+        t = r[0]
+        if not isinstance(t, int) or t < prev:
+            break
+        prev = t
+    else:
+        return data
+    if stats is not None:
+        stats["resorted"] = stats.get("resorted", 0) + 1
+
+    def key(r: Row) -> tuple[int, int, int]:
+        ident = r[4] if r[1] == "snapshot" else r[3]
+        return ident if isinstance(ident, int) else 0, r[1] != "snapshot", r[0] if isinstance(r[0], int) else -1
+
+    return sorted(data, key=key)
 
 
 def _apply(side: dict[float, float], levels: list[tuple[float, float]]) -> None:
@@ -107,6 +141,82 @@ def _apply(side: dict[float, float], levels: list[tuple[float, float]]) -> None:
             side[p] = q
         else:
             side.pop(p, None)
+
+
+class IndexedBook(Book):
+    """``Book(bounded=True)`` with the same answers, kept for a tracker that sees every update: ``best`` from a heap per
+    side (lazy deletion) and ``at_least`` from an index of the levels of size >= ``big_qty``, instead of a scan of every
+    level on each update. A warm BTCUSDT book holds up to ~20k levels within +-2.5 %, and those scans (``max``, ``min``
+    and the wall candidates, 36k updates an hour) took 90 % of the fold's time (profile of 14 July-2025 hours, card
+    item 3). ``at_least`` below ``big_qty`` falls back to the scan.
+
+    The book's dicts must change only through ``reset`` / ``apply`` / ``clear``, so the index stays in step."""
+
+    def __init__(self, big_qty: float) -> None:
+        super().__init__(bounded=True)
+        self.big_qty = big_qty
+        self._heap: dict[str, list[float]] = {"bid": [], "ask": []}  # bids as -price, asks as price
+        self._big: dict[str, dict[float, None]] = {"bid": {}, "ask": {}}  # ordered sets of prices with size >= big_qty
+
+    def _index(self) -> None:
+        self._heap = {"bid": [-p for p in self.bids], "ask": list(self.asks)}
+        for h in self._heap.values():
+            heapq.heapify(h)
+        self._big = {
+            "bid": {p: None for p, q in self.bids.items() if q >= self.big_qty},
+            "ask": {p: None for p, q in self.asks.items() if q >= self.big_qty},
+        }
+
+    def reset(self, bids: Iterable[tuple[float, float]], asks: Iterable[tuple[float, float]]) -> None:
+        super().reset(bids, asks)
+        self._index()
+
+    def clear(self) -> None:
+        super().clear()
+        self._index()
+
+    def apply(self, bids: Iterable[tuple[float, float]], asks: Iterable[tuple[float, float]]) -> None:
+        """``Book.apply`` of a bounded book (updates beyond the snapshot's floor / cap dropped), keeping the index."""
+        lo = self.bid_floor if self.bid_floor is not None else -math.inf
+        hi = self.ask_cap if self.ask_cap is not None else math.inf
+        for side, levels, book, sign in (("bid", bids, self.bids, -1.0), ("ask", asks, self.asks, 1.0)):
+            heap, big, big_qty = self._heap[side], self._big[side], self.big_qty
+            for p, q in levels:
+                if (p < lo) if sign < 0 else (p > hi):
+                    continue
+                if q > 0:
+                    if p not in book:
+                        heapq.heappush(heap, sign * p)
+                    book[p] = q
+                    if q >= big_qty:
+                        big[p] = None
+                    else:
+                        big.pop(p, None)
+                else:
+                    book.pop(p, None)
+                    big.pop(p, None)
+            if len(heap) > 2 * len(book) + 1024:  # deleted prices pile up below the top: rebuild now and then
+                heap[:] = [sign * p for p in book]
+                heapq.heapify(heap)
+
+    def _top(self, side: str) -> float:
+        heap, book = self._heap[side], self.bids if side == "bid" else self.asks
+        sign = -1.0 if side == "bid" else 1.0
+        while sign * heap[0] not in book:  # a deleted price: drop it (every price in the book is in the heap)
+            heapq.heappop(heap)
+        return sign * heap[0]
+
+    def best(self) -> tuple[float, float] | None:
+        if not self.bids or not self.asks:
+            return None
+        b, a = self._top("bid"), self._top("ask")
+        return (b, a) if b < a else None
+
+    def at_least(self, side: str, qty: float) -> Iterable[tuple[float, float]]:
+        if qty < self.big_qty:
+            return super().at_least(side, qty)
+        levels = self.bids if side == "bid" else self.asks
+        return [(p, q) for p in self._big[side] if (q := levels[p]) >= qty]
 
 
 class SpotBookFold:
@@ -125,7 +235,7 @@ class SpotBookFold:
         self.tracker.trades_feed(up=False)  # no trade stream in these files: ``traded`` is a lower bound (0)
         self.bids: dict[float, float] = {}  # the full book
         self.asks: dict[float, float] = {}
-        self.near = Book(bounded=True)  # the part the tracker scans (re-cut each minute)
+        self.near = IndexedBook(min_qty)  # the part the tracker scans (re-cut each minute)
         self.seq = DiffSequencer(spot=True)
         self.source: str | None = None  # 'snapshot' | 'warm'; None before the first event
         self.warm_from_ms: int | None = None
@@ -138,6 +248,7 @@ class SpotBookFold:
         """(minute rows, wall events) from ``rows`` (one hour, in file order)."""
         out_rows: list[dict[str, Any]] = []
         out_events: list[dict[str, Any]] = []
+        rows = in_time_order(rows, self.stats)
         for ev in iter_events(rows, self.stats):
             self._event(ev, out_rows, out_events)
         self.stats["minute_rows"] += len(out_rows)

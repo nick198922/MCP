@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from tradedesk.analytics.book_walls import MINUTE_MS, VIEW_MARGIN, DiffSequencer
-from tradedesk.analytics.spot_book_history import FOLD_VERSION, USD_BANDS, USD_KEYS, Event, SpotBookFold, iter_events
+from tradedesk.analytics.spot_book_history import FOLD_VERSION, USD_BANDS, USD_KEYS, Event, SpotBookFold, in_time_order, iter_events
 from tradedesk.core.errors import ProviderError
 
 EXCHANGE = "binance_spot"
@@ -148,7 +148,7 @@ class DayReplay:
         samples: list[list[float | int | None]] = []
         snaps: list[int] = []
         gaps0 = len(warm.gaps)
-        for ev in iter_events(rows, fold.stats):
+        for ev in iter_events(in_time_order(rows, fold.stats), fold.stats):
             fold._event(ev, out_rows, walls)  # SpotBookFold.feed, one event at a time (the samples need the book in step)
             warm.on(ev)
             ts = ev.ts_ns // 1_000_000

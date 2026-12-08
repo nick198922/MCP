@@ -18,6 +18,11 @@ from hour to hour within a run; when the run starts, or resumes after skipped ho
 the first hour it folds are folded first without output, so the book is warm (a file with a snapshot makes that moot).
 Walls still open when a run ends are not written; a resumed run finds them again with a later ``open_ms``.
 
+Parallel runs: several processes may fold disjoint ``[start, end)`` ranges (or different symbols) into the same
+``--out``; downloads by all of them are spaced one a second through the lock file ``<out>/.pace`` (the vendor's limit
+is per IP). Each range starts with its own ``--warm-hours`` warm-up, so the hours join without a hole, but walls open
+at a range's ``--end`` are not written: keep the range boundaries with the run's notes (card item 3).
+
 A raw file already in ``raw/`` (a run killed after its download) is folded without downloading it again. An hour the
 service does not have (404) is written with ``missing`` and no rows. A file that downloads whole but cannot be read
 (a broken row group) is deleted and its hour written with ``bad`` and no rows; the next hour then starts a new warm-up
@@ -32,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 import sys
@@ -43,10 +49,11 @@ from typing import Any
 from tradedesk.analytics.book_walls import FULL_BOOK_KEEP
 from tradedesk.analytics.spot_book_history import FOLD_VERSION, WARM_MS, SpotBookFold
 from tradedesk.core.errors import ProviderError
-from tradedesk.providers.cryptohftdata import iter_orderbook_rows
+from tradedesk.providers.cryptohftdata import RATE_PER_SECOND, iter_orderbook_rows
 from tradedesk.runtime import Runtime
 
 EXCHANGE = "binance_spot"
+PACE_FILE = ".pace"  # in --out: time of the last download by any process using this --out (see pace)
 PUBLISH_LAG_H = 2  # --end must be at least this many hours before now (the vendor publishes hours with a delay)
 MAX_BAD_RUN = 3  # stop after this many unreadable hours in a row
 DEFAULT_OUT = Path.home() / ".cache" / "tradedesk-agents" / "spot_book"
@@ -94,6 +101,27 @@ def is_final(path: Path, params: dict[str, Any]) -> bool:
     return "missing" not in doc and "bad" not in doc
 
 
+def pace(lock: Path, gap_s: float = 1.0 / RATE_PER_SECOND) -> None:
+    """Block until ``gap_s`` has passed since the last download by any fold process sharing ``lock`` (the vendor's
+    60 files a minute is per IP; each process's own limiter only spaces its own requests). The lock file holds the
+    time of the last request; it is held while waiting, so the processes take turns."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes
+        f.seek(0)
+        try:
+            last = float(f.read() or 0.0)
+        except ValueError:
+            last = 0.0
+        delay = last + gap_s - time.time()
+        if delay > 0:
+            time.sleep(min(delay, gap_s))  # a clock step back never blocks longer than one gap
+        f.seek(0)
+        f.truncate()
+        f.write(repr(time.time()))
+        f.flush()
+
+
 async def fold_hour(rt: Runtime, fold: SpotBookFold, symbol: str, h: datetime, raw_dir: Path, keep_raw: bool) -> dict[str, Any]:
     """Download (unless already there) and fold one hour. Returns the output document (without version and params);
     raises ProviderError on a failure other than a missing hour or a file that cannot be read."""
@@ -103,6 +131,7 @@ async def fold_hour(rt: Runtime, fold: SpotBookFold, symbol: str, h: datetime, r
     if raw.exists():
         info = {"kind": "local", "bytes": raw.stat().st_size}
     else:
+        await asyncio.to_thread(pace, raw_dir.parent / PACE_FILE)
         try:
             f = await rt.cryptohftdata.orderbook_hour(EXCHANGE, symbol, h.strftime("%Y-%m-%d"), h.hour, raw)
         except ProviderError as e:

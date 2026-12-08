@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -151,6 +153,27 @@ async def test_scattered_bad_hours_do_not_stop_a_resume(tmp_path):
     hits: list[str] = []
     assert await _run(tmp_path, broken, hits, "--min-warm-min", "0", end="2026-12-07T22") == 0  # 21 is new
     assert len(hits) == 4  # three retries + hour 21
+
+
+def test_pace_spaces_downloads_across_processes(tmp_path):
+    """Parallel fold processes share one request a second through <out>/.pace (card item 3): each thread here opens
+    the lock file on its own, as a separate process would."""
+    lock = tmp_path / sbf.PACE_FILE
+    lock.write_text("not a time")  # a torn file reads as 'long ago'
+    t0 = time.monotonic()
+    threads = [threading.Thread(target=sbf.pace, args=(lock, 0.2)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert time.monotonic() - t0 >= 0.55  # 4 requests: the first at once, then three gaps of 0.2 s
+    assert float(lock.read_text()) > 1e9  # the last request's wall-clock stamp, not the torn text
+
+
+async def test_run_writes_the_pace_file_next_to_the_output(tmp_path):
+    hits: list[str] = []
+    assert await _run(tmp_path, FIXTURE.read_bytes(), hits, "--min-warm-min", "0") == 0
+    assert len(hits) == 1 and float((tmp_path / sbf.PACE_FILE).read_text()) > 0
 
 
 async def test_three_bad_hours_in_a_row_stop_the_run(tmp_path):

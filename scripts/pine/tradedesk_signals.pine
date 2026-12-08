@@ -1,0 +1,455 @@
+//@version=6
+// Tradedesk: the pre-NYSE block with its volume POC (minute charts up to 30m) and the demo trader's setups (4h and 1D).
+// The rules are those of src/tradedesk/analytics/setup_signals.py and nyse_open_absorption.py (level "poc"); parity is
+// checked by scripts/pine/check_parity.py. Signals are decided on CLOSED bars only, so they do not repaint.
+// No setup here has a proven edge: docs/knowledge/setups.md.
+// Install: docs/PINE.md.
+indicator("Tradedesk: POC перед NYSE і сетапи", shorttitle = "Tradedesk", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 200, max_bars_back = 500)
+
+// ---------------------------------------------------------------- inputs
+string G1 = "POC блока перед NYSE (графік 1–30 хв, точно на 5 хв)"
+bool showBlock = input.bool(true, "Блок 08:30–09:30 Нью-Йорка і POC", group = G1)
+bool showNyse  = input.bool(true, "Винос блока і вхід на POC (стоп, ціль 1.5R)", group = G1)
+
+string G2 = "Сетапи демо (графік 4h і 1D)"
+bool demoOnly = input.bool(true, "Лише ті, що проходять відбір демо", group = G2, tooltip = "R:R після комісій ≥ 1.5, стоп ≤ 10 %, бал ≥ 2 (S28 ≥ 1). Бал: денний тренд монети, денний тренд BTC, R:R ≥ 2, R:R ≥ 3. Слоти й ліміт позицій демо тут не враховано.")
+bool on3  = input.bool(true, "S3 свип рейнджу", group = G2)
+bool on12 = input.bool(true, "S12 ретест FVG (4h)", group = G2)
+bool on14 = input.bool(true, "S14 свип у зоні EMA", group = G2)
+bool on16 = input.bool(true, "S16 девіація", group = G2)
+bool on17 = input.bool(true, "S17 ретест POB (1D, лімітка)", group = G2)
+bool on28 = input.bool(true, "S28 ордер-блок (4h, лонг, лімітка)", group = G2)
+bool on38 = input.bool(true, "S38 пробій і ретест (4h, шорт)", group = G2)
+bool on39 = input.bool(true, "S39 провалений свип (4h, шорт)", group = G2)
+bool on40 = input.bool(true, "S40 провалений свип (4h, лонг)", group = G2)
+int  levelBars = input.int(12, "Довжина ліній входу, стопу й цілі, свічок", minval = 1, maxval = 100, group = G2)
+string btcSym = input.symbol("BYBIT:BTCUSDT.P", "BTC для тренду", group = G2)
+
+// ---------------------------------------------------------------- types and helpers
+type Sig
+    string setup
+    int    side    // +1 long, -1 short
+    float  entry
+    float  stop
+    float  target
+    bool   rest    // the entry is a resting limit, not the close of the bar
+
+type Pob
+    int   q
+    float hi
+    float lo
+
+var array<Sig> sigs = array.new<Sig>()
+sigs.clear()
+
+color LONG = color.new(color.teal, 0)
+color SHORT = color.new(color.red, 0)
+
+// The detectors are written once, for a long; a short is the same code on negated prices, and its levels are flipped back.
+f_add(string setup, int side, float e, float st, float tg, bool rest) =>
+    sigs.push(Sig.new(setup, side, e * side, st * side, tg * side, rest))
+    true
+
+// S3 (one-bar sweep of the 30-bar range low) and S16 (3..10 closes below it, then a close back in).
+f_range(float h, float l, float c, float a) =>
+    float lr = ta.lowest(l, 30)[1]
+    float hr = ta.highest(h, 30)[1]
+    float mid = (lr + hr) / 2
+    float a1 = a[1]
+    bool narrow = not na(lr) and not na(hr) and not na(a1) and hr - lr <= 6.0 * a1
+    bool below = narrow and c < lr
+    var int lastDev = -1
+    float devStop = na
+    float devTarget = na
+    if barstate.isconfirmed and bar_index >= 50
+        for k = 10 to 3
+            if below[k] and bar_index - k > lastDev and c >= lr[k]
+                bool first = true
+                float ext = math.min(l, l[k])
+                for m = 1 to k - 1
+                    ext := math.min(ext, l[m])
+                    if c[m] >= lr[k]
+                        first := false
+                if first
+                    lastDev := bar_index
+                    if c < mid[k]
+                        devStop := ext - 0.5 * a
+                        devTarget := hr[k]
+                    break
+    bool sweep = narrow and l < lr and c >= lr and c < mid and lastDev != bar_index
+    [sweep, l - 0.5 * a, mid, devStop, devTarget]
+
+// S38 in the long frame: a close above the 30-bar range, then the first return to its edge within 6 bars closes above it.
+f_retest(float h, float l, float c, float a) =>
+    float lr = ta.lowest(l, 30)[1]
+    float hr = ta.highest(h, 30)[1]
+    float a1 = a[1]
+    var int start = na
+    var float edge = na
+    float stop = na
+    if barstate.isconfirmed
+        if not na(start)
+            if l <= edge + 0.25 * a
+                if c > edge
+                    stop := l - 0.5 * a
+                start := na
+            else if bar_index - start >= 6
+                start := na
+        else if not na(hr) and not na(a1) and hr - lr <= 6.0 * a1 and c > hr
+            start := bar_index
+            edge := hr
+    stop
+
+// S39 / S40 in the long frame: an opposite S3 (its stop and target in this frame) is closed beyond its stop within 6 bars.
+f_failed(float l, float c, float a, bool sweep, float s3stop, float s3target) =>
+    float stop = na
+    if barstate.isconfirmed and bar_index >= 50
+        for k = 6 to 1
+            if sweep[k] and c > s3stop[k]
+                bool alive = true
+                float ext = math.min(l, l[k])
+                if k > 1
+                    for m = 1 to k - 1
+                        ext := math.min(ext, l[m])
+                        if c[m] > s3stop[k] or l[m] <= s3target[k]
+                            alive := false
+                if alive
+                    stop := ext - 0.5 * a
+                    break
+    stop
+
+// S14: trend by EMA21, an impulse >= 3 ATR, then a sweep of a fractal low inside the EMA13..EMA34 zone.
+f_s14(float h, float l, float c, float a) =>
+    float e13 = ta.ema(c, 13)
+    float e21 = ta.ema(c, 21)
+    float e34 = ta.ema(c, 34)
+    float a1 = a[1]
+    int run = 0
+    run := c > e21 ? nz(run[1]) + 1 : 0
+    bool trend = run >= 10 and e21 > e21[1]
+    bool zone = l[2] < l[1] and l[2] < l and l[2] < l[3] and l[2] < l[4] and l[2] >= e34[3] and l[2] <= e13[3]
+    var int used = -1
+    float stop = na
+    float target = na
+    if barstate.isconfirmed and bar_index >= 101
+        int ko = 20
+        float top = h[20]
+        for j = 19 to 1
+            if h[j] > top
+                top := h[j]
+                ko := j
+        if bar_index - ko != used and c > e34[1] and trend[ko] and ko >= 4
+            int fo = 0
+            for j = 3 to ko - 1
+                if zone[j - 2]
+                    fo := j
+                    break
+            if fo > 0
+                float lf = l[fo]
+                bool first = true
+                for j = 1 to fo - 1
+                    if l[j] < lf
+                        first := false
+                float base = l[20]
+                for j = ko to 20
+                    base := math.min(base, l[j])
+                if first and l < lf and c > lf and top - base >= 3.0 * a1 and c < top
+                    used := bar_index - ko
+                    stop := l - 0.5 * a
+                    target := top - c >= 1.5 * (c - stop) ? top : c + 2.0 * (c - stop)
+    [stop, target]
+
+// S12: the first touch, within 20 bars, of the middle of a fair value gap that agrees with the daily trend.
+f_s12(float h, float l, float c, float a, bool trend) =>
+    float mid = trend and bar_index >= 100 and l > h[2] ? (l + h[2]) / 2 : na
+    float stop = na
+    float target = na
+    if barstate.isconfirmed and bar_index >= 101
+        float mn = na
+        for k = 1 to 20
+            float lv = mid[k]
+            if not na(lv) and l <= lv and (na(mn) or mn > lv)
+                float st = lv - a[k]
+                float tg = lv + 2.0 * a[k]
+                if l > st and c < tg
+                    stop := st
+                    target := tg
+                    break
+            mn := na(mn) ? l[k] : math.min(mn, l[k])
+    [stop, target]
+
+// A close above a 3-candle fractal high that is still untaken (break of structure up).
+f_bos(float h, float c) =>
+    var array<float> act = array.new<float>()
+    bool bos = false
+    if barstate.isconfirmed and bar_index >= 3
+        if h[2] > h[3] and h[2] > h[1]
+            act.push(h[2])
+        int i = act.size() - 1
+        while i >= 0
+            float p = act.get(i)
+            if h > p
+                if c > p
+                    bos := true
+                act.remove(i)
+            i -= 1
+    bos
+
+// S28: a bearish candle engulfed by an impulse, a gap after it and a BOS; a limit at the top of the bearish body.
+f_s28(float o, float h, float l, float c, float a, bool bos, bool on) =>
+    if on and barstate.isconfirmed and bar_index >= 100
+        float mn = na
+        for d = 1 to 19
+            mn := na(mn) ? l[d - 1] : math.min(mn, l[d - 1]) // lows of the bars after the engulfing candle
+            float lv = o[d + 1]
+            if c[d + 1] < o[d + 1] and c[d] > o[d] and c[d] > lv and c[d] - o[d] >= a[d + 1]
+                int gap = 0
+                if l[d - 1] > h[d + 1]
+                    gap := 1
+                else if d >= 2
+                    if l[d - 2] > h[d]
+                        gap := 2
+                int brk = -1
+                for m = 0 to d
+                    if bos[d - m]
+                        brk := m
+                        break
+                if gap > 0 and brk >= 0 and math.max(gap, brk) == d and mn > lv and c >= lv
+                    f_add("S28", 1, lv, lv - a[d], lv + 2.0 * a[d], true)
+    true
+
+// S17: the last high close before a drop of >= 10 % and 3 ATR (POB), broken impulsively upwards within 180 days; a limit
+// at its high.
+f_s17(float o, float h, float l, float c, float a, int side, bool on) =>
+    var array<Pob> pend = array.new<Pob>()
+    var int seen = -1
+    float a1 = a[1]
+    if on and barstate.isconfirmed and bar_index >= 101
+        int i = pend.size() - 1
+        while i >= 0
+            Pob p = pend.get(i)
+            if c > p.hi
+                if o <= p.lo or c - o >= a1
+                    float st = math.min(p.lo, p.hi - 0.5 * a) - 0.1 * a
+                    f_add("S17", side, p.hi, st, p.hi + 2.0 * (p.hi - st), true)
+                pend.remove(i)
+            else if bar_index - p.q >= 180
+                pend.remove(i)
+            i -= 1
+        int po = 1
+        for j = 2 to 5
+            if c[j] > c[po]
+                po := j
+        float drop = c[po] - l
+        if bar_index - po != seen and bar_index - po >= 100 and drop >= 0.10 * math.abs(c[po]) and drop >= 3.0 * a[po]
+            seen := bar_index - po
+            pend.push(Pob.new(bar_index, h[po], l[po]))
+    true
+
+// ---------------------------------------------------------------- daily trend, known at the close of this bar
+// Only finished days are requested ([1] with lookahead_on does not repaint); the bar that closes the UTC day adds it here.
+f_daily() =>
+    [close[1], ta.ema(close, 21)[1], ta.ema(close, 21)[2], ta.ema(close, 34)[1]]
+[dc, d21, d21p, d34] = request.security(syminfo.tickerid, "D", f_daily(), lookahead = barmerge.lookahead_on)
+[bc, b21, b21p, b34] = request.security(btcSym, "D", f_daily(), lookahead = barmerge.lookahead_on)
+float btcClose = request.security(btcSym, timeframe.period, close)
+
+bool is4h = timeframe.period == "240"
+bool is1d = timeframe.isdaily and timeframe.multiplier == 1
+bool dayEnd = is1d or time_close % 86400000 == 0
+f_next(float prev, float x, int n) => dayEnd ? prev + (x - prev) * 2.0 / (n + 1) : prev
+f_dir(float c, float e21, float e21p, float e34) => c > e34 and e21 > e21p ? 1 : c < e34 and e21 < e21p ? -1 : 0
+
+float dClose = dayEnd ? close : dc
+float dE21 = f_next(d21, close, 21)
+int coinDir = f_dir(dClose, dE21, dayEnd ? d21 : d21p, f_next(d34, close, 34))
+int btcDir = f_dir(dayEnd ? btcClose : bc, f_next(b21, btcClose, 21), dayEnd ? b21 : b21p, f_next(b34, btcClose, 34))
+bool isBtc = syminfo.basecurrency == "BTC"
+
+// ---------------------------------------------------------------- setups
+float atr = ta.atr(14)
+bool tfSetups = is4h or is1d
+
+[swL, swStopL, midL, devStopL, devTgtL] = f_range(high, low, close, atr)
+[swS, swStopS, midS, devStopS, devTgtS] = f_range(-low, -high, -close, atr)
+[s14StopL, s14TgtL] = f_s14(high, low, close, atr)
+[s14StopS, s14TgtS] = f_s14(-low, -high, -close, atr)
+[s12StopL, s12TgtL] = f_s12(high, low, close, atr, dClose > dE21)
+[s12StopS, s12TgtS] = f_s12(-low, -high, -close, atr, dClose < dE21)
+float s38Stop = f_retest(-low, -high, -close, atr)
+float s39Stop = f_failed(-high, -close, atr, swL, -swStopL, -midL)
+float s40Stop = f_failed(low, close, atr, swS, -swStopS, -midS)
+bool bosUp = f_bos(high, close)
+
+if tfSetups and barstate.isconfirmed and bar_index >= 50
+    if on3 and swL
+        f_add("S3", 1, close, swStopL, midL, false)
+    if on3 and swS
+        f_add("S3", -1, -close, swStopS, midS, false)
+    if on16 and not na(devStopL)
+        f_add("S16", 1, close, devStopL, devTgtL, false)
+    if on16 and not na(devStopS)
+        f_add("S16", -1, -close, devStopS, devTgtS, false)
+    if on14 and not na(s14StopL)
+        f_add("S14", 1, close, s14StopL, s14TgtL, false)
+    if on14 and not na(s14StopS)
+        f_add("S14", -1, -close, s14StopS, s14TgtS, false)
+if is4h and barstate.isconfirmed and bar_index >= 50
+    if on12 and not na(s12StopL)
+        f_add("S12", 1, close, s12StopL, s12TgtL, false)
+    if on12 and not na(s12StopS)
+        f_add("S12", -1, -close, s12StopS, s12TgtS, false)
+    if on38 and not na(s38Stop)
+        f_add("S38", -1, -close, s38Stop, -close + 2.0 * (-close - s38Stop), false)
+    if on39 and not na(s39Stop)
+        f_add("S39", -1, -close, s39Stop, -close + 2.0 * (-close - s39Stop), false)
+    if on40 and not na(s40Stop)
+        f_add("S40", 1, close, s40Stop, close + 2.0 * (close - s40Stop), false)
+f_s28(open, high, low, close, atr, bosUp, is4h and on28)
+f_s17(open, high, low, close, atr, 1, is1d and on17)
+f_s17(-open, -low, -high, -close, atr, -1, is1d and on17)
+
+// ---------------------------------------------------------------- the demo's selection and the drawing of signals
+f_rr(Sig s) =>
+    float fee = 0.00055
+    (math.abs(s.target - s.entry) - fee * (s.entry + s.target)) / (math.abs(s.entry - s.stop) + fee * (s.entry + s.stop))
+f_score(Sig s, float rr) =>
+    (coinDir == s.side ? 1 : 0) + (not isBtc and btcDir == s.side ? 1 : 0) + (rr >= 2 ? 1 : 0) + (rr >= 3 ? 1 : 0)
+f_name(string id) =>
+    switch id
+        "S3" => "свип рейнджу"
+        "S12" => "ретест FVG"
+        "S14" => "свип у зоні EMA"
+        "S16" => "девіація"
+        "S17" => "ретест POB"
+        "S28" => "ордер-блок"
+        "S38" => "пробій і ретест"
+        => "провалений свип"
+
+f_px(float x) => str.tostring(x, format.mintick)
+
+if barstate.isconfirmed and sigs.size() > 0
+    for s in sigs
+        float rr = f_rr(s)
+        int sc = f_score(s, rr)
+        bool pass = rr >= 1.5 and math.abs(s.entry - s.stop) <= 0.10 * s.entry and sc >= (s.setup == "S28" ? 1 : 2)
+        if pass or not demoOnly
+            color col = pass ? (s.side > 0 ? LONG : SHORT) : color.gray
+            string txt = s.setup + " " + f_name(s.setup) + (s.side > 0 ? ", лонг" : ", шорт") + "\n" + (s.rest ? "лімітка " : "вхід ") + f_px(s.entry) + "\nстоп " + f_px(s.stop) + "\nціль " + f_px(s.target) + "\nR:R після комісій " + str.tostring(rr, "0.0") + ", бал " + str.tostring(sc)
+            label.new(bar_index, s.side > 0 ? low : high, s.setup, style = s.side > 0 ? label.style_label_up : label.style_label_down, color = col, textcolor = color.white, size = size.small, tooltip = txt + "\nПеревагу не доведено, це сетап з демо.")
+            line.new(bar_index, s.entry, bar_index + levelBars, s.entry, color = color.gray, style = s.rest ? line.style_dashed : line.style_solid)
+            line.new(bar_index, s.stop, bar_index + levelBars, s.stop, color = SHORT, style = line.style_dotted)
+            line.new(bar_index, s.target, bar_index + levelBars, s.target, color = LONG, style = line.style_dotted)
+            if pass
+                alert(syminfo.ticker + " " + timeframe.period + ": " + txt, alert.freq_once_per_bar_close)
+
+// ---------------------------------------------------------------- the block before the NYSE open
+string NY = "America/New_York"
+int nyMin = hour(time, NY) * 60 + minute(time, NY)
+int nyDow = dayofweek(time, NY)
+bool tfNyse = timeframe.isminutes and timeframe.multiplier <= 30 and nyDow != dayofweek.saturday and nyDow != dayofweek.sunday
+bool inBlock = tfNyse and nyMin >= 510 and nyMin < 570 // 08:30-09:30
+bool inDay = tfNyse and nyMin >= 570 and nyMin < 960   // 09:30-16:00
+
+var array<float> bh = array.new<float>()
+var array<float> bl = array.new<float>()
+var array<float> bv = array.new<float>()
+var int blockStart = na
+var float blockHi = na
+var float blockLo = na
+var float poc = na
+var int phase = 0      // 0 no block, 1 waiting for the sweep, 2 waiting for the entry, 3 done
+var int nySide = 0     // +1 the block low was swept (long), -1 the block high (short)
+var float hiSince = na // extremes since 09:30, closed bars only
+var float loSince = na
+float nyEntry = na
+float nyStop = na
+float nyTarget = na
+
+// Middle of the fullest of 24 price bins; each bar's volume is spread evenly over its range.
+f_poc(float lo, float hi) =>
+    float w = (hi - lo) / 24
+    float best = 0.0
+    float res = na
+    if w > 0
+        for b = 0 to 23
+            float x0 = lo + b * w
+            float x1 = b == 23 ? hi : x0 + w
+            float sum = 0.0
+            for i = 0 to bh.size() - 1
+                float top = bh.get(i)
+                float bot = bl.get(i)
+                if top > bot
+                    sum += bv.get(i) * math.max(0.0, math.min(x1, top) - math.max(x0, bot)) / (top - bot)
+                else if bot >= x0 and (bot < x1 or b == 23)
+                    sum += bv.get(i)
+            if sum > best
+                best := sum
+                res := (x0 + x1) / 2
+    res
+
+if inBlock and not inBlock[1]
+    bh.clear()
+    bl.clear()
+    bv.clear()
+    blockStart := time
+    phase := 0
+if inBlock and barstate.isconfirmed
+    bh.push(high)
+    bl.push(low)
+    bv.push(nz(volume))
+
+if inDay and not inDay[1] and inBlock[1] and bh.size() > 0
+    blockHi := bh.max()
+    blockLo := bl.min()
+    poc := f_poc(blockLo, blockHi)
+    phase := na(poc) ? 3 : 1
+    hiSince := na
+    loSince := na
+    if showBlock and not na(poc)
+        int until = timestamp(NY, year(time, NY), month(time, NY), dayofmonth(time, NY), 16, 0)
+        box.new(blockStart, blockHi, time, blockLo, xloc = xloc.bar_time, border_color = color.new(color.blue, 40), bgcolor = color.new(color.blue, 88))
+        line.new(blockStart, poc, until, poc, xloc = xloc.bar_time, color = color.orange, width = 2)
+        line.new(time, blockHi, until, blockHi, xloc = xloc.bar_time, color = color.new(color.blue, 40), style = line.style_dotted)
+        line.new(time, blockLo, until, blockLo, xloc = xloc.bar_time, color = color.new(color.blue, 40), style = line.style_dotted)
+        label.new(time, poc, "POC " + f_px(poc), xloc = xloc.bar_time, style = label.style_label_left, color = color.orange, textcolor = color.white, size = size.tiny)
+
+if inDay and barstate.isconfirmed
+    if phase == 2 and nyMin < 660 // entries until 11:00
+        if nySide > 0 ? high >= poc : low <= poc
+            nyEntry := nySide > 0 ? math.max(poc, open) : math.min(poc, open)
+            nyStop := nySide > 0 ? loSince * 0.9995 : hiSince * 1.0005
+            phase := 3
+            if math.abs(nyEntry - nyStop) / nyEntry < 0.0028 // the round trip would cost more than 0.5R
+                nyEntry := na
+            else
+                nyTarget := nyEntry + 1.5 * (nyEntry - nyStop)
+    else if phase == 2
+        phase := 3
+    if phase == 1
+        bool up = high > blockHi
+        bool dn = low < blockLo
+        if nyMin >= 600 or (up and dn) // no sweep by 10:00, or both sides in one bar
+            phase := 3
+        else if up or dn
+            phase := 2
+            nySide := dn ? 1 : -1
+            if showNyse
+                label.new(bar_index, dn ? low : high, "винос", style = dn ? label.style_label_up : label.style_label_down, color = color.new(color.purple, 20), textcolor = color.white, size = size.tiny, tooltip = "Винесено " + (dn ? "низ" : "верх") + " блока. Вхід: " + (dn ? "лонг" : "шорт") + " стоп-ордером на POC " + f_px(poc) + " до 11:00 Нью-Йорка.")
+                alert(syminfo.ticker + ": винесено " + (dn ? "низ" : "верх") + " блока перед NYSE, чекаємо " + (dn ? "лонг" : "шорт") + " на POC " + f_px(poc), alert.freq_once_per_bar_close)
+    hiSince := na(hiSince) ? high : math.max(hiSince, high)
+    loSince := na(loSince) ? low : math.min(loSince, low)
+
+if showNyse and not na(nyEntry)
+    color nyCol = nySide > 0 ? LONG : SHORT
+    string nyTxt = (nySide > 0 ? "Лонг" : "Шорт") + " на POC блока\nвхід " + f_px(nyEntry) + "\nстоп " + f_px(nyStop) + "\nціль " + f_px(nyTarget) + " (1.5R), вихід до 16:00 Нью-Йорка"
+    label.new(bar_index, nySide > 0 ? low : high, "POC", style = nySide > 0 ? label.style_label_up : label.style_label_down, color = nyCol, textcolor = color.white, size = size.small, tooltip = nyTxt + "\nБектест: мінус після витрат, це контекст, а не сигнал.")
+    line.new(bar_index, nyEntry, bar_index + levelBars, nyEntry, color = color.gray)
+    line.new(bar_index, nyStop, bar_index + levelBars, nyStop, color = SHORT, style = line.style_dotted)
+    line.new(bar_index, nyTarget, bar_index + levelBars, nyTarget, color = LONG, style = line.style_dotted)
+    alert(syminfo.ticker + ": " + nyTxt, alert.freq_once_per_bar_close)
+
+// ---------------------------------------------------------------- a hint on the other timeframes
+if barstate.islast and not tfSetups and not (timeframe.isminutes and timeframe.multiplier <= 30)
+    var table hint = table.new(position.top_right, 1, 1)
+    table.cell(hint, 0, 0, "Tradedesk: сетапи на 4h і 1D, POC перед NYSE на 1–30 хв", text_color = color.gray, text_size = size.small)

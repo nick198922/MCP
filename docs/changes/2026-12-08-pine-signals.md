@@ -1,0 +1,1 @@
+- Індикатор для TradingView (`scripts/pine/tradedesk_signals.pine`, [опис](../PINE.md)): блок перед NYSE з POC і сигнали дев'яти сетапів демо на 4h і 1D. Звірка з нашими детекторами (`scripts/pine/check_parity.py`): 2 181 сигнал на чотирьох монетах, розбіжностей 0.

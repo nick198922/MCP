@@ -2,7 +2,7 @@
 
 `scripts/channel_watch.py analyze` runs you in the watch clone (~/tradedesk-watch, a fresh branch from origin/main)
 for the new posts of a public channel the owner follows. The channel and its mode are named in the prompt:
-- **@DataHawks** — a record per post: the weekly «Опціонний радар» of BTC / ETH / SPX (IV by expiry, IV Rank, 25Δ
+- **@DataHawks** (off since 2026-12-08, kept for a manual run) — a record per post: the weekly «Опціонний радар» of BTC / ETH / SPX (IV by expiry, IV Rank, 25Δ
   skew), the education options portfolio, market notes. Archive: `docs/library/LIB-20261018-datahawks-options.md`.
 - **qivty** («QG», FINANCIAL DIARY) — a **digest**: about five posts a day, many one-liners and TradingView charts
   (`tv-<id>.png` next to `post.md`); his market and macro views (liquidity, DXY, SPX, metals, BTC cycle), his own

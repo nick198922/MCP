@@ -1,4 +1,4 @@
-"""Watch public Telegram channels (DataHawks, qivty: WATCHED) and turn new posts into library items, without the owner.
+"""Watch public Telegram channels (WATCHED; DataHawks is off since 2026-12-08) and turn new posts into library items, without the owner.
 
     python3 scripts/channel_watch.py poll [--print]     # read t.me/s/<channel>, keep new posts (text, photos, videos)
     python3 scripts/channel_watch.py analyze            # Claude writes the library items; PR with automerge; Telegram
@@ -6,7 +6,7 @@
     python3 scripts/channel_watch.py status             # what is waiting and why
     python3 scripts/channel_watch.py show --channel qivty [--ids 6394-6397,6400] [--since 2026-12-01] [--lib LIB-….md]
                                                         # one bounded, fenced printout of posts and library items
-    ... --channel qivty                                 # one channel only (default: every channel of WATCHED; show needs it)
+    ... --channel qivty                                 # one channel only (default: every channel that is on; show needs it)
 
 The channel's public web preview (https://t.me/s/<channel>) needs no login: up to 20 newest posts with text, photos,
 short videos and the duration of long ones. Posts are kept outside git in ~/private/library/courses/<channel>/live/<id>/
@@ -56,11 +56,12 @@ CHANNEL = os.environ.get("TRADEDESK_WATCH_CHANNEL", "DataHawks")
 # Channels `run` goes through. notify: a Telegram notice per new post. batch_h / max_batch: analyse new posts together
 # once the oldest waiting one is batch_h hours old or max_batch posts wait (a busy channel -> one digest a day).
 # archive: the channel's study item in docs/library, which every analysis compares the new posts with.
+# off: not polled or analysed by default (the owner stopped DataHawks on 2026-12-08); `show` still reads its saved posts.
 WATCHED = {
-    "DataHawks": {"notify": True, "batch_h": 0, "max_batch": 0, "archive": "LIB-20261018-datahawks-options.md"},
+    "DataHawks": {"off": True, "notify": True, "batch_h": 0, "max_batch": 0, "archive": "LIB-20261018-datahawks-options.md"},
     "qivty": {"notify": False, "batch_h": 20, "max_batch": 30, "archive": "LIB-20261026-qivty-channel.md"},
 }
-CHANNELS = [c for c in os.environ.get("TRADEDESK_WATCH_CHANNELS", ",".join(WATCHED)).split(",") if c]
+CHANNELS = [c for c in os.environ.get("TRADEDESK_WATCH_CHANNELS", ",".join(c for c in WATCHED if "off" not in WATCHED[c])).split(",") if c]
 PRIVATE = Path(os.environ.get("TRADEDESK_PRIVATE_DIR", HOME / "private"))
 WATCH_DIR = Path(os.environ.get("TRADEDESK_WATCH_DIR", HOME / "tradedesk-watch"))
 AGENTS_STATE = Path(os.environ.get("TRADEDESK_AGENTS_STATE", HOME / ".local/state/tradedesk-agents"))

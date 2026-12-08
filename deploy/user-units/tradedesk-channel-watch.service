@@ -1,5 +1,5 @@
 [Unit]
-Description=tradedesk: new posts of @DataHawks into the library (scripts/channel_watch.py run)
+Description=tradedesk: new posts of the watched Telegram channels into the library (scripts/channel_watch.py run)
 # Off while this file is absent ("rm" it to stop; the directory belongs to tradedesk, as for the other Telegram jobs).
 ConditionPathExists=/var/lib/tradedesk-mcp/assistant/channel-watch.on
 OnFailure=tradedesk-failed@%n.service

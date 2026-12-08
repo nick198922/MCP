@@ -56,4 +56,5 @@
 ## Що з цього взяли
 
 - Висновок — у [indicators](../knowledge/indicators.md), «Що показали наші перевірки».
+- Власний індикатор на Pine v6 з 7 рівнями з рекомендованого набору: [seven_levels.pine](../../scripts/pine/seven_levels.pine). Квартальний VWAP рахується з 1h-свічок на будь-якому таймфреймі до 1D; рівні минулих періодів не перемальовуються.
 - Скрипт і повний вивід (поза git): `~/.cache/tradedesk-agents/level_confluence/` (`lv.py`, `chk.py`, `out_005.txt`, `out_015.txt`).

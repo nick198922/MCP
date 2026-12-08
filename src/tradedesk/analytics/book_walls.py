@@ -189,6 +189,12 @@ class Book:
         hi = self.ask_cap if self.ask_cap is not None else max(self.asks)
         return lo, hi
 
+    def at_least(self, side: str, qty: float) -> Iterable[tuple[float, float]]:
+        """(price, size) of the levels of ``side`` with size >= ``qty`` (the wall candidates). A scan of the side here;
+        ``analytics.spot_book_history.IndexedBook`` answers from an index instead."""
+        levels = self.bids if side == "bid" else self.asks
+        return [(p, q) for p, q in levels.items() if q >= qty]
+
 
 class DiffSequencer:
     """Binance diff-depth sequencing (docs "How to manage a local order book correctly"). USD-M: after a REST snapshot
@@ -383,9 +389,7 @@ class WallTracker:
         # Out-of-reach levels are dropped before the median: a big level parked beyond reach (a round price 2-2.5 % away
         # in a full book) would otherwise cost a top-N scan on every update, for a level that can never open.
         candidates = [
-            (p, q, d)
-            for p, q in levels.items()
-            if q >= self.min_qty and (side, p) not in self.open and (d := distance(side, p, mid)) <= reach
+            (p, q, d) for p, q in book.at_least(side, self.min_qty) if (side, p) not in self.open and (d := distance(side, p, mid)) <= reach
         ]
         if not candidates:
             return  # the bar is never below the coin minimum: skip the median

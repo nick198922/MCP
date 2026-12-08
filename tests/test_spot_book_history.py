@@ -4,13 +4,14 @@ fixture is described in tests/test_cryptohftdata.py."""
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import pyarrow  # noqa: F401  (dev extra; iter_orderbook_rows needs it: a missing pyarrow fails here, never skips)
 import pytest
 
 from tradedesk.analytics import book_walls as bw
-from tradedesk.analytics.spot_book_history import USD_KEYS, SpotBookFold, iter_events
+from tradedesk.analytics.spot_book_history import USD_KEYS, IndexedBook, SpotBookFold, iter_events
 from tradedesk.providers.cryptohftdata import iter_orderbook_rows
 
 T0 = 1_796_652_000_000_000_000  # 2026-12-07 14:00 UTC in ns
@@ -174,6 +175,74 @@ def test_depth_bands_usd_and_custom_keys():
     assert bw.depth_bands(book, 100.0) == {"bid_05": 0.0, "ask_05": 0.0, "bid_1": 2.0, "ask_1": 3.0, "bid_2": 2.0, "ask_2": 3.0}
     got = bw.depth_bands(book, 100.0, (0.01, 0.06), ("a", "b"), usd=True)
     assert got == pytest.approx({"bid_a": 198.4, "ask_a": 302.4, "bid_b": 293.4, "ask_b": 302.4})
+
+
+def _random_stream(seed: int, n: int = 3000) -> list[tuple]:
+    """A snapshot, then ``n`` updates 100 ms apart: a random-walk mid on a 0.1 grid, small levels changing and
+    deleted, now and then a level of 20-60 coins (walls open and close; some fall below the 25 BTC minimum), and
+    updates far outside the +-2.5 % cut (dropped by the bounded book)."""
+    rnd = random.Random(seed)
+    grid = lambda x: round(round(x * 10) / 10, 1)  # noqa: E731
+    bids = [(grid(99.9 - 0.1 * i), round(rnd.uniform(0.1, 3.0), 3)) for i in range(40)]
+    asks = [(grid(100.1 + 0.1 * i), round(rnd.uniform(0.1, 3.0), 3)) for i in range(40)]
+    rows = snap(T0, 10, bids, asks)
+    live = {"bid": {p for p, _ in bids}, "ask": {p for p, _ in asks}}
+    mid = 100.0
+    for i in range(n):
+        mid = grid(min(max(mid + rnd.choice((-0.1, 0.0, 0.0, 0.1)), 98.0), 102.0))
+        b = [(p, 0.0) for p in live["bid"] if p >= mid]  # the mid moved: the levels it crossed go
+        a = [(p, 0.0) for p in live["ask"] if p <= mid]
+        for _ in range(rnd.randint(1, 6)):
+            side, d = rnd.choice(("bid", "ask")), rnd.randint(1, 30) / 10
+            p = grid(mid - d) if side == "bid" else grid(mid + d)
+            r = rnd.random()
+            q = 0.0 if r < 0.3 else round(rnd.uniform(20.0, 60.0), 2) if r < 0.36 else round(rnd.uniform(0.01, 3.0), 3)
+            (b if side == "bid" else a).append((p, q))
+        for side, levels in (("bid", b), ("ask", a)):
+            for p, q in levels:
+                (live[side].add if q > 0 else live[side].discard)(p)
+        if rnd.random() < 0.05:
+            b.append((grid(mid * 0.9), 1.0))  # far below the cut's floor
+        rows += upd(T0 + (i + 1) * 100_000_000, 11 + i, 11 + i, bids=b, asks=a)
+    return rows
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_indexed_book_fold_equals_plain_book_fold(seed):
+    """The fold's IndexedBook (card item 3: no per-update scan of every level) gives the same minute rows and wall
+    events as the collector's plain Book on the same stream."""
+    stream = _random_stream(seed)
+    fast = SpotBookFold("BTCUSDT", min_warm_ms=0)
+    plain = SpotBookFold("BTCUSDT", min_warm_ms=0)
+    plain.near = bw.Book(bounded=True)
+    out_fast, out_plain = fast.feed(stream), plain.feed(stream)
+    assert out_fast[0] == out_plain[0] and len(out_fast[0]) >= 5
+    key = lambda e: (e["open_ms"], e["side"], e["price"])  # noqa: E731
+    assert sorted(out_fast[1], key=key) == sorted(out_plain[1], key=key) and out_fast[1]
+    assert sum(r["short_walls"] for r in out_fast[0]) >= 10  # many more walls opened and closed within 5 s
+    assert fast.stats == plain.stats
+    assert fast.near.bids == plain.near.bids and fast.near.asks == plain.near.asks
+
+
+def test_indexed_book_matches_book_after_every_change():
+    rnd = random.Random(7)
+    fast, plain = IndexedBook(25.0), bw.Book(bounded=True)
+    bids0, asks0 = ([(round(lo + 0.1 * i, 1), rnd.choice((1.0, 30.0))) for i in range(20)] for lo in (98.0, 100.1))
+    for book in (fast, plain):
+        book.reset(bids0, asks0)
+    for _ in range(5000):
+        bids = [(round(rnd.uniform(97.0, 100.0), 1), rnd.choice((0.0, 0.0, 0.5, 26.0, 40.0)))]
+        asks = [(round(rnd.uniform(100.1, 103.0), 1), rnd.choice((0.0, 0.0, 0.5, 26.0, 40.0)))]
+        for book in (fast, plain):
+            book.apply(bids, asks)
+        assert fast.bids == plain.bids and fast.asks == plain.asks and fast.best() == plain.best()
+        for side in ("bid", "ask"):
+            assert sorted(fast.at_least(side, 25.0)) == sorted(plain.at_least(side, 25.0))
+            assert sorted(fast.at_least(side, 30.0)) == sorted(plain.at_least(side, 30.0))
+            assert sorted(fast.at_least(side, 1.0)) == sorted(plain.at_least(side, 1.0))  # below the index: a scan
+    assert len(fast._heap["bid"]) <= 2 * len(fast.bids) + 1024  # deleted prices are compacted away
+    fast.clear()
+    assert not fast.ready and fast.best() is None and list(fast.at_least("bid", 25.0)) == []
 
 
 def test_fixture_fold_matches_independent_book():

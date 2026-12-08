@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 PROJECTS = Path.home() / ".claude" / "projects"
-DEFAULT_PROJECT = "-Users-nick-MCP-tradedesk-agents"
+DEFAULT_PROJECT = "-home-tradedesk-tradedesk-agents"  # the agents' clone on the server (the Mac clone is off since 19.10)
 NAMES = {"scout": "скаут", "quant": "квант", "builder": "розробник", "critic": "критик", "harvester": "збирач"}
 
 

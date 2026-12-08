@@ -896,5 +896,6 @@ def test_main_runs_every_watched_channel(monkeypatch):
     seen = []
     monkeypatch.setattr(cw, "run_one", lambda cmd, channel, dry: seen.append(channel) or True)
     assert cw.main(["status"]) == 0 and seen == cw.CHANNELS and "qivty" in seen
+    assert "DataHawks" not in seen  # off since 2026-12-08 (owner)
     monkeypatch.setattr(cw, "run_one", lambda cmd, channel, dry: channel != "qivty")
     assert cw.main(["run"]) == 1

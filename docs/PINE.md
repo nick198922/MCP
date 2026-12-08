@@ -18,8 +18,8 @@
 `uv run python scripts/pine/check_parity.py <папка зі свічками>` проганяє індикатор у PineTS (локальне середовище Pine, deno) і звіряє кожен сигнал з нашим кодом. 08.12.2026, перпи Binance BTC, SOL, ALGO, ZEC (4h ≈ 500 діб, 1D ≈ 4 роки, 5m 31 доба): 2 181 сигнал, рівні й бали збіглися всі; входи на POC — 42 дні, 20 входів, розбіжностей 0. Компілятор TradingView: без помилок і попереджень. Змінилося правило сетапу в `setup_signals.py` — змінити й тут і повторити звірку.
 
 ## «7 рівнів»
-Окремий індикатор [`scripts/pine/seven_levels.pine`](../scripts/pine/seven_levels.pine) (08.12.2026, запит власника): PDH/PDL, PWH/PWL, відкриття тижня (WO) й місяця (MO), квартальний VWAP. Графік до 1D. Встановлення таке саме: `ssh tradedesk@169.58.169.184 cat tradedesk-mcp/scripts/pine/seven_levels.pine | pbcopy`. Сповіщення: умова «7 рівнів» → «Any alert() function call», один алерт на всі рівні монети.
+Окремий індикатор [`scripts/pine/seven_levels.pine`](../scripts/pine/seven_levels.pine) (08.12.2026, запит власника): PDH/PDL, PWH/PWL, відкриття тижня (WO) й місяця (MO), квартальний VWAP. Відкриття дня (DO) — окрема галочка, типово вимкнена. Графік до 1D. Встановлення таке саме: `ssh tradedesk@169.58.169.184 cat tradedesk-mcp/scripts/pine/seven_levels.pine | pbcopy`. Сповіщення: умова «7 рівнів» → «Any alert() function call», один алерт на всі рівні монети.
 
 Це карта, не сигнал: вхід від цих рівнів переваги не показав ([розбір](library/LIB-20261208-doubletop-levels-indicator.md)).
 
-Перевірка 08.12: компілятор TradingView без помилок; у PineTS на свічках Binance спот BTC (5m, 1h, 4h, 1D) усі 7 рівнів збіглися з незалежним розрахунком на кожному барі. Малювання й алерти — лише на живому графіку.
+Перевірка 08.12: компілятор TradingView без помилок; у PineTS на свічках Binance спот BTC (5m, 1h, 4h, 1D) усі 7 рівнів і DO збіглися з незалежним розрахунком на кожному барі. Малювання й алерти — лише на живому графіку.

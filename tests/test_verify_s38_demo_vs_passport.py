@@ -499,3 +499,199 @@ def test_run_needs_the_registered_cutoff(tmp_path):
     with pytest.raises(SystemExit) as e:
         mod.main(["--stage", "run", "--db", str(tmp_path / "x.sqlite"), "--cache-dir", str(tmp_path)])
     assert e.value.code == 2
+
+
+# ---------------------------------------------------------------- the S38 review on the first N without gold (--first-n)
+
+
+def _insert(db: Path, rows: list[dict]) -> Path:
+    con = sqlite3.connect(db)
+    for r in rows:
+        con.execute(f"INSERT INTO demo_trade ({', '.join(r)}) VALUES ({', '.join('?' * len(r))})", tuple(r.values()))
+    con.commit()
+    con.close()
+    return db
+
+
+def _review_db(migrated_db: Path) -> Path:
+    """15 v5 trades (12 tagged, 3 untagged) and one PAXG trade (+2R) closed between U2 and L3."""
+    return _insert(_store(migrated_db), [_row(2, "PAXG", "closed", 2.0, h=8)])
+
+
+# by close: L0 U0 L1 U1 L2 U2 (PAXG) L3 L4 L5 L6 ...: the first 10 without gold end at L6-A5
+FIRST10 = ["L0-MID1", "L0-U0", "L1-A1", "L1-U1", "L2-A2", "L2-U2", "L3-MID2", "L4-A3", "L5-A4", "L6-A5"]
+R10 = TAGGED_R[:7] + UNTAGGED_R
+B2 = SEEN + 5 * 3_600_000  # 2026-11-01 13:00: L5 closes between SEEN and B2, L6 after B2
+
+
+def test_smoke_first_n_counts_the_sample_and_says_how_many_are_missing(migrated_db, capsys):
+    db = _review_db(migrated_db)
+    assert mod.smoke_first_n(str(db), 20, (SEEN, B2), now_ms=NOW) == 0
+    out = capsys.readouterr().out
+    assert "closed with R: 16;" in out and "gold v5 closed with R: 1 (PAXG 1, XAUT 0)" in out
+    assert "review population (v5 without gold): 15;" in out
+    assert "n < 20: 15 closed, бракує 5" in out and "sample hash" not in out
+    assert "< 2026-11-01 08:00: 8; [2026-11-01 08:00; 2026-11-01 13:00): 1; ≥ 2026-11-01 13:00: 6" in out
+    assert "entry kinds {'maker': 15}" in out
+    for word in ("середнє", "mean", "сума", "R>0", "смуга", "рішення", "✓", "✗"):
+        assert word not in out, word
+    for r in {*R10, statistics.fmean(R10), sum(R10), statistics.fmean(TAGGED_R + UNTAGGED_R)}:
+        assert f"{r:+.3f}" not in out and f"{r:+.2f}" not in out
+
+
+def test_smoke_first_n_names_the_nth_trade_and_the_hash(migrated_db, capsys):
+    assert mod.smoke_first_n(str(_review_db(migrated_db)), 10, now_ms=NOW) == 0
+    out = capsys.readouterr().out
+    h = mod.s38r.sample_hash([{"link_id": x} for x in FIRST10])
+    assert f"A5, link_id L6-A5; trades on its close ms 1; sample hash {h}" in out
+
+
+def test_run_first_n_refuses_without_r_until_the_nth_trade_closes(tmp_path, migrated_db, offline, capsys):
+    assert mod.run_first_n(str(_review_db(migrated_db)), 20, tmp_path, "bybit", "t", now_ms=NOW) == 2
+    out = capsys.readouterr().out
+    assert "refused: n < 20 (15 closed v5 trades without gold, бракує 5)" in out
+    assert "середнє" not in out and not list(tmp_path.glob("*.txt")) and offline["fetch"] == 0
+
+
+def test_run_first_n_review_rows(tmp_path, migrated_db, offline):
+    db = _review_db(migrated_db)
+    _insert(db, [_row(13, "LATE", "closed", 2.0)])  # closed (before NOW) after the 10th: never changes the sample
+    assert mod.run_first_n(str(db), 10, tmp_path, "bybit", "t", (SEEN, B2), now_ms=NOW) == 0
+    lines = (tmp_path / "t.txt").read_text(encoding="utf-8").splitlines()
+    h = mod.s38r.sample_hash([{"link_id": x} for x in FIRST10])
+    assert f"link_id L6-A5; угод на мілісекунді сотої 1; хеш {h}" in _line(lines, "- вибірка: n 10; сота:")[0]
+    assert (
+        "золото 1 {'PAXG': 1}; нічия на мілісекунді сотої (v5 без золота, більший order_key) 0 []; не v5 / без R 0"
+        in (_line(lines, "- закриті < cutoff поза вибіркою")[0])
+    )
+    main, dec = _line(lines, "- усі 10 (основний рядок")
+    assert f"середнє {statistics.fmean(R10):+.3f}" in main and mod.s38r.DECISION_EARLY in dec  # n 10 < 100: no decision
+    gold = _line(lines, "- з золотом")[0]
+    assert "n 11," in gold and f"Δ з − без {(sum(R10) + 2.0) / 11 - statistics.fmean(R10):+.3f}" in gold and "Σ R +2.00" in gold
+    assert "найкращий день 2026-10-31: n 1, Σ R +2.00" in _line(lines, "- днів сигналу 7;")[0]
+    assert "n  9," in _line(lines, "- без найкращого дня сигналу (2026-10-31")[0]
+    assert "n 10," in _line(lines, "- без 2026-12-04 (описово)")[0]
+    assert "n  8," in _line(lines, "- усі 10: закриті < 2026-11-01 08:00")[0]
+    assert "n  1," in _line(lines, "- усі 10: закриті [2026-11-01 08:00; 2026-11-01 13:00)")[0]
+    assert "n  1," in _line(lines, "- усі 10: закриті ≥ 2026-11-01 13:00")[0]
+    for name in ("журнал", "з цін", "без позначених"):
+        assert any(x.startswith(f"- чутливість P&L «{name}»") for x in lines)
+    data = json.loads((tmp_path / "t_rows.json").read_text(encoding="utf-8"))
+    assert data["sample_hash"] == h and sorted(r["link_id"] for r in data["rows"]) == sorted(FIRST10)
+
+
+def test_run_refuses_when_the_sample_hash_at_the_cutoff_differs(tmp_path, migrated_db, offline, capsys):
+    db = _review_db(migrated_db)
+    assert mod.run(str(db), NOW, tmp_path, "bybit", "t", now_ms=NOW, review_n=10, review_hash="000000000000") == 2
+    out = capsys.readouterr().out
+    assert "refused: the sample at the cutoff (10, hash" in out and "differs from the selection 000000000000" in out
+    assert not (tmp_path / "t.txt").exists() and not (tmp_path / "t_rows.json").exists()
+    assert offline["fetch"] == 0 and "середнє" not in out
+
+
+def test_run_first_n_shows_a_tie_on_the_nth_millisecond_apart(tmp_path, migrated_db, offline):
+    db = _review_db(migrated_db)
+    _insert(db, [_row(6, "ZZ", "closed", 2.0)])  # the same close ms as L6-A5, a larger link_id: outside by the key
+    assert mod.run_first_n(str(db), 10, tmp_path, "bybit", "t", now_ms=NOW) == 0
+    lines = (tmp_path / "t.txt").read_text(encoding="utf-8").splitlines()
+    assert "угод на мілісекунді сотої 2;" in _line(lines, "- вибірка: n 10; сота:")[0]
+    assert "більший order_key) 1 ['L6-ZZ']; не v5 / без R 0" in _line(lines, "- закриті < cutoff поза вибіркою")[0]
+
+
+def test_band_marker_of_thirty_is_labelled_in_a_review_run():
+    s = {"n": 100, "mean": 0.1, "ci": (-0.1, 0.3)}
+    assert mod.REVIEW_BAND_NOTE in mod.passport_lines(s, review=True)[0]
+    assert mod.REVIEW_BAND_NOTE not in mod.passport_lines(s)[0] and "->" in mod.passport_lines(s)[0]
+    assert mod.band_tail({**s, "n": 29}, review=True) == ""
+
+
+def _placebo_files(tmp_path: Path, ids: list[str] = FIRST10, **over) -> tuple[Path, Path]:
+    rows = [{"link_id": x, "setup": "S38"} for x in ("L0-MID1", "L6-A5", "L2-U2", "L9-A8")] + [{"link_id": "Z", "setup": "S39"}]
+    p = tmp_path / "rows.json"
+    p.write_text(json.dumps({"protocol": "v2", "signal_before": "x", "rows": rows}), encoding="utf-8")
+    run = {"review_n": 10, "sample_hash": mod.s38r.sample_hash([{"link_id": x} for x in ids]), "rows": [{"link_id": x} for x in ids]}
+    rr = tmp_path / "t_rows.json"
+    rr.write_text(json.dumps(run | over), encoding="utf-8")
+    return p, rr
+
+
+@pytest.fixture
+def placebo_lines(monkeypatch):
+    monkeypatch.setattr(mod.vp, "deltas", lambda rs, k: list(rs))
+    monkeypatch.setattr(mod.vp, "line_v2", lambda name, ds: (f"{name}: {len(ds)}", {}, {}))
+
+
+def test_placebo_stage_filters_v2_rows_by_the_run_sample_link_ids(tmp_path, migrated_db, placebo_lines, capsys):
+    db = _review_db(migrated_db)
+    p, rr = _placebo_files(tmp_path)
+    assert mod.placebo_delta(str(db), 10, p, rr, now_ms=NOW) == 0
+    out = capsys.readouterr().out
+    assert "sample rows in rows.json 3 / 10" in out and "Δ на 10 (вибірка, за link_id): 3" in out
+    assert "усе вікно v2 S38: 4" in out and "(= DB now)" in out
+
+
+def test_placebo_stage_refuses_when_the_db_sample_changed_after_the_run(tmp_path, migrated_db, placebo_lines, capsys):
+    db = _review_db(migrated_db)
+    p, rr = _placebo_files(tmp_path)  # the run saw FIRST10
+    _insert(db, [_row(0, "EARLY", "closed", 2.0, h=1)])  # a sync after the run: an earlier closed_ts enters the first 10
+    assert mod.placebo_delta(str(db), 10, p, rr, now_ms=NOW) == 2
+    out = capsys.readouterr().out
+    assert "refused: the sample changed since the run" in out
+    assert "only in the run ['L6-A5']; only in the DB now ['L0-EARLY']" in out and "Δ на" not in out
+
+
+@pytest.mark.parametrize(
+    ("over", "why"),
+    [
+        ({"sample_hash": None}, "has no sample_hash"),
+        ({"review_n": 100}, "is a review of n 100, not 10"),
+        ({"sample_hash": "000000000000"}, "do not give its sample_hash"),
+    ],
+)
+def test_placebo_stage_refuses_a_run_file_without_a_checkable_sample(tmp_path, migrated_db, placebo_lines, capsys, over, why):
+    p, rr = _placebo_files(tmp_path, **over)
+    assert mod.placebo_delta(str(_review_db(migrated_db)), 10, p, rr, now_ms=NOW) == 2
+    out = capsys.readouterr().out
+    assert why in out and "Δ на" not in out
+
+
+def test_placebo_stage_refuses_without_the_run_file(tmp_path, migrated_db, placebo_lines, capsys):
+    p, _ = _placebo_files(tmp_path)
+    assert mod.placebo_delta(str(_review_db(migrated_db)), 10, p, tmp_path / "none_rows.json", now_ms=NOW) == 2
+    assert "none_rows.json not found" in capsys.readouterr().out
+
+
+def test_main_placebo_takes_the_run_rows_of_the_out_tag(tmp_path, monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(mod, "placebo_delta", lambda db, n, path, run_rows: seen.update(n=n, rr=run_rows) or 0)
+    argv = ["--stage", "placebo", "--first-n", "100", "--placebo-rows", "x.json", "--out-tag", "r", "--cache-dir", str(tmp_path)]
+    assert mod.main(argv) == 0
+    assert seen == {"n": 100, "rr": tmp_path / "r_rows.json"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--stage", "run", "--first-n", "100", "--cutoff", "2026-12-09T00:00"],
+        ["--stage", "smoke", "--first-n", "100", "--setup", "S39"],
+        ["--stage", "placebo", "--first-n", "100"],
+        ["--stage", "placebo", "--placebo-rows", "x.json"],
+        ["--stage", "smoke", "--first-n", "150"],
+        ["--stage", "run", "--first-n", "10"],
+    ],
+)
+def test_first_n_argument_errors(tmp_path, extra):
+    try:
+        with pytest.raises(SystemExit) as e:
+            mod.main([*extra, "--db", str(tmp_path / "x.sqlite"), "--cache-dir", str(tmp_path)])
+    finally:
+        mod.configure("S38")
+    assert e.value.code == 2
+
+
+def test_main_routes_first_n_with_two_seen_cutoffs(tmp_path, monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(mod, "run_first_n", lambda db, n, cache, venue, tag, bounds: seen.update(n=n, b=bounds, tag=tag) or 0)
+    argv = ["--stage", "run", "--first-n", "100", "--seen-cutoff", "2026-12-07T17:00", "--seen-cutoff", "2026-12-02T14:00"]
+    assert mod.main([*argv, "--cache-dir", str(tmp_path), "--out-tag", "r"]) == 0
+    assert seen == {"n": 100, "b": (_ms(2026, 12, 2, 14), _ms(2026, 12, 7, 17)), "tag": "r"}

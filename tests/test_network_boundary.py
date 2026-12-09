@@ -76,6 +76,11 @@ ALLOWED_SCRIPTS: dict[str, tuple[frozenset[str], str]] = {
         frozenset({"urllib.request"}),
         "YouTube oEmbed title/channel for a library item (run with --no-project, outside the venv); not market data",
     ),
+    "spot_book_fold.py": (
+        frozenset({"httpx", "socket"}),
+        "response hook on the core.http client that refuses short IPv4 redirect forms (httpx.Response type, "
+        "socket.inet_aton parsing only); every request still goes through core.http.Http; pending move into core/http.py",
+    ),
     "channel_watch.py": (
         frozenset({"urllib.request"}),
         "public t.me/s/<channel> web preview and TradingView snapshot images for the library; not market data",

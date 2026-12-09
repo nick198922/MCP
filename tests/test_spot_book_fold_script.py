@@ -176,6 +176,100 @@ async def test_run_writes_the_pace_file_next_to_the_output(tmp_path):
     assert len(hits) == 1 and float((tmp_path / sbf.PACE_FILE).read_text()) > 0
 
 
+def _mark(tmp_path: Path, hh: int, key: str, warm_hours: int) -> None:
+    out = tmp_path / "BTCUSDT" / "2026-12-07"
+    out.mkdir(parents=True, exist_ok=True)
+    params = sbf.fold_params(sbf.parse_args(["--start", "x", "--end", "x", "--warm-hours", str(warm_hours), "--min-warm-min", "0"]))
+    doc = {"fold_version": FOLD_VERSION, "params": params, "rows": [], "walls": [], "stats": {}, key: "earlier run"}
+    (out / f"{hh}.json").write_text(json.dumps(doc))
+
+
+async def test_retried_hour_still_missing_costs_no_warm_up(tmp_path):
+    """Review Q2: a missing hour retried on resume is fetched before the warm-up; still 404 -> one request, not three."""
+    _mark(tmp_path, 14, "missing", warm_hours=2)
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(req.url.params.get("file", ""))
+        return httpx.Response(404)
+
+    rt = Runtime(Settings(http_retries=0, cache_scale=0.0), transports={"cryptohftdata": httpx.MockTransport(handler)})
+    rt.now = lambda: NOW
+    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", "2026-12-07T15", "--warm-hours", "2", "--min-warm-min", "0"])
+    assert await sbf.run(args, tmp_path, rt=rt, now=NOW) == 0
+    assert hits == ["binance_spot/2026-12-07/14/BTCUSDT_orderbook.parquet"]
+    doc = json.loads((tmp_path / "BTCUSDT" / "2026-12-07" / "14.json").read_text())
+    assert "missing" in doc and doc["fold_version"] == FOLD_VERSION
+
+
+async def test_retried_hour_now_published_warms_up_then_folds(tmp_path):
+    """The hour's file is there now: the warm-up runs (two earlier hours) and the hour is folded from the fetched file."""
+    _mark(tmp_path, 14, "bad", warm_hours=2)
+    hits: list[str] = []
+    rt = _runtime(FIXTURE.read_bytes(), hits)
+    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", "2026-12-07T15", "--warm-hours", "2", "--min-warm-min", "0"])
+    assert await sbf.run(args, tmp_path, rt=rt, now=NOW) == 0
+    assert [f.split("/")[2] for f in hits] == ["14", "12", "13"]  # the hour first, then the warm-up
+    doc = json.loads((tmp_path / "BTCUSDT" / "2026-12-07" / "14.json").read_text())
+    assert "bad" not in doc and doc["file"]["kind"] != "local" and "fold_s" in doc["file"]
+    assert not list((tmp_path / "raw").iterdir())
+
+
+async def test_missing_hour_then_new_hour_warms_up_again(tmp_path):
+    """After a retried hour that is still missing, the next hour of the run is not folded on a cold book: it warms up."""
+    _mark(tmp_path, 14, "missing", warm_hours=1)
+
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        f = req.url.params.get("file", "")
+        hits.append(f)
+        return httpx.Response(404) if "/14/" in f else httpx.Response(200, content=FIXTURE.read_bytes())
+
+    rt = Runtime(Settings(http_retries=0, cache_scale=0.0), transports={"cryptohftdata": httpx.MockTransport(handler)})
+    rt.now = lambda: NOW
+    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", "2026-12-07T16", "--warm-hours", "1", "--min-warm-min", "0"])
+    assert await sbf.run(args, tmp_path, rt=rt, now=NOW) == 0
+    # 14 probed (404, no warm-up); 15 is new: its warm-up asks for 14 again (one more 404), then 15
+    assert [f.split("/")[2] for f in hits] == ["14", "14", "15"]
+    assert len(json.loads((tmp_path / "BTCUSDT" / "2026-12-07" / "15.json").read_text())["rows"]) == 1
+
+
+def test_short_ipv4_forms():
+    for host in ("127.1", "2130706433", "0x7f000001", "10.1", "0x7f.1"):
+        assert sbf._short_ipv4(host), host
+    for host in ("127.0.0.1", "8.8.8.8", "storage.example.com", "cafe", "deadbeef", "", "::1", "a.b"):
+        assert not sbf._short_ipv4(host), host
+
+
+async def _redirect_run(tmp_path: Path, location: str) -> tuple[int, list[str]]:
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(str(req.url))
+        return httpx.Response(302, headers={"location": location})
+
+    rt = Runtime(Settings(http_retries=0, cache_scale=0.0), transports={"cryptohftdata": httpx.MockTransport(handler)})
+    rt.now = lambda: NOW
+    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", "2026-12-07T15", "--warm-hours", "0", "--min-warm-min", "0"])
+    return await sbf.run(args, tmp_path, rt=rt, now=NOW), hits
+
+
+async def test_redirect_to_short_ipv4_is_refused(tmp_path, capsys):
+    """Review N1: core.http checks IP literals with ipaddress, which does not parse 127.1; the resolver would."""
+    code, hits = await _redirect_run(tmp_path, "https://127.1/x")
+    assert code == 1 and len(hits) == 1  # refused before the hop, no retry
+    assert "short IPv4" in capsys.readouterr().err
+    assert not (tmp_path / "BTCUSDT").exists()
+
+
+async def test_redirect_hops_are_capped(tmp_path, capsys):
+    """Review N2: an endless redirect stops after MAX_REDIRECTS hops instead of httpx's 20."""
+    code, hits = await _redirect_run(tmp_path, "https://storage.example.com/next")
+    assert code == 1 and len(hits) == 1 + sbf.MAX_REDIRECTS
+    assert "TooManyRedirects" in capsys.readouterr().err
+
+
 async def test_three_bad_hours_in_a_row_stop_the_run(tmp_path):
     broken = b"PAR1" + b"\x00garbage row group\x00" * 8 + b"PAR1"
     hits: list[str] = []

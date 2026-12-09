@@ -4,7 +4,8 @@ docs/ideas/IDEA-20261102-standing-improvements.md: the disk went 53 -> 62 % betw
     uv run python scripts/disk_report.py [--summary] [--json] [--out FILE] [--top 5] [--threshold 80]
 
 Read only: sizes are computed in Python (``os.scandir``, du-style: allocated blocks, symlinks not followed, a hard-linked
-file counted once per listed directory), nothing is deleted or written except the ``--out`` file, no network, no keys.
+file counted once per listed directory, other file systems mounted inside a directory skipped as ``du -x``; a target
+that resolves to the same or a nested path of another is marked ``within`` it and not summed twice), nothing is deleted or written except the ``--out`` file, no network, no keys.
 A missing or unreadable directory is reported as ``n/a`` with the reason; a directory with unreadable subdirectories
 gets a lower bound (``>=``) and their count. Never raises on a path.
 
@@ -58,6 +59,8 @@ class Entry:
     error: str | None = None  # why n/a
     within: str | None = None
     top: list[dict[str, Any]] = field(default_factory=list)  # largest immediate children [{name, bytes}]
+    other_fs: int = 0  # directories on another file system (mount points) inside, not counted (du -x)
+    real: str | None = None  # the path with symlinks resolved: what was measured
 
 
 def default_targets(home: Path = DEFAULT_HOME, data_dir: Path = DEFAULT_DATA_DIR, agent_home: Path = DEFAULT_AGENT_HOME) -> list[Target]:
@@ -106,13 +109,15 @@ def _first_link(st: os.stat_result, seen: set[tuple[int, int]]) -> bool:
     return True
 
 
-def _tree(path: str, seen: set[tuple[int, int]]) -> tuple[int, int, int]:
-    """(bytes, files, unreadable dirs) of a directory tree, its own block included; never raises."""
-    total = files = bad = 0
+def _tree(path: str, seen: set[tuple[int, int]], dev: int) -> tuple[int, int, int, int]:
+    """(bytes, files, unreadable dirs, skipped mount points) of a directory tree on device ``dev`` (the caller checked
+    ``path`` itself), its own block included; never raises. A subdirectory on another device is neither counted nor
+    entered, as ``du -x``."""
+    total = files = bad = other = 0
     try:
         total += _blocks(os.lstat(path))
     except OSError:
-        return 0, 0, 1
+        return 0, 0, 1, 0
     stack = [path]
     while stack:
         d = stack.pop()
@@ -128,6 +133,9 @@ def _tree(path: str, seen: set[tuple[int, int]]) -> tuple[int, int, int]:
                         st = e.stat(follow_symlinks=False)
                     except OSError:
                         continue  # vanished while walking
+                    if stat.S_ISDIR(st.st_mode) and st.st_dev != dev:
+                        other += 1  # a mount point: another file system, not this disk's share
+                        continue
                     if not _first_link(st, seen):
                         continue
                     total += _blocks(st)
@@ -137,7 +145,7 @@ def _tree(path: str, seen: set[tuple[int, int]]) -> tuple[int, int, int]:
                         files += 1
         except OSError:  # readdir failed mid-listing (EIO, ESTALE): keep what was counted, a lower bound
             bad += 1
-    return total, files, bad
+    return total, files, bad, other
 
 
 def measure(target: Target, top: int = TOP_CHILDREN) -> Entry:
@@ -145,6 +153,7 @@ def measure(target: Target, top: int = TOP_CHILDREN) -> Entry:
     out = Entry(target.label, _printable(str(target.path)), within=target.within)
     try:
         root = os.path.realpath(target.path)
+        out.real = _printable(root)
         st = os.stat(root)
         if not stat.S_ISDIR(st.st_mode):
             out.bytes, out.files = _blocks(st), 1
@@ -158,23 +167,26 @@ def measure(target: Target, top: int = TOP_CHILDREN) -> Entry:
         out.error = f"{type(e).__name__}: {e}"
         return out
     seen: set[tuple[int, int]] = set()
-    total, files, bad = _blocks(st), 0, 0
+    total, files, bad, other = _blocks(st), 0, 0, 0
     sizes: list[dict[str, Any]] = []
     for c in children:
         try:
             is_dir = c.is_dir(follow_symlinks=False)
             if is_dir:
-                b, f, u = _tree(c.path, seen)
+                if c.stat(follow_symlinks=False).st_dev != st.st_dev:
+                    other += 1  # the child itself is a mount point: not counted, not listed (du -x)
+                    continue
+                b, f, u, x = _tree(c.path, seen, st.st_dev)
             else:
                 cst = c.stat(follow_symlinks=False)
                 if not _first_link(cst, seen):
                     continue
-                b, f, u = _blocks(cst), 1, 0
+                b, f, u, x = _blocks(cst), 1, 0, 0
         except OSError:
             continue
-        total, files, bad = total + b, files + f, bad + u
+        total, files, bad, other = total + b, files + f, bad + u, other + x
         sizes.append({"name": _printable(c.name) + ("/" if is_dir else ""), "bytes": b})
-    out.bytes, out.files, out.unreadable = total, files, bad
+    out.bytes, out.files, out.unreadable, out.other_fs = total, files, bad, other
     out.top = sorted(sizes, key=lambda x: -x["bytes"])[: max(top, 0)]
     return out
 
@@ -194,10 +206,30 @@ def collect(
     targets: list[Target], mount: str = DEFAULT_MOUNT, now: datetime | None = None, top: int = TOP_CHILDREN, threshold: float = WARN_PCT
 ) -> dict[str, Any]:
     now = now or datetime.now(UTC)
-    return build_report(disk(mount), [measure(t, top) for t in targets], now, threshold)
+    return build_report(disk(mount), mark_nested([measure(t, top) for t in targets]), now, threshold)
 
 
 # ---- pure: numbers and text ----
+
+
+def _inside(inner: str, outer: str) -> bool:
+    return inner == outer or inner.startswith(outer.rstrip("/") + "/")
+
+
+def mark_nested(entries: list[Entry]) -> list[Entry]:
+    """Set ``within`` on a measured target whose real path is the same as, or inside, another measured target's
+    (a symlinked target can land there), so :func:`summary_line` does not count it twice. Of two equal paths the
+    first keeps its place; a target already ``within`` stays as it is."""
+    for i, e in enumerate(entries):
+        if e.within or e.real is None:
+            continue
+        for j, c in enumerate(entries):
+            if j == i or c.bytes is None or c.real is None or not _inside(e.real, c.real):
+                continue
+            if c.real != e.real or j < i:
+                e.within = c.label
+                break
+    return entries
 
 
 def usage_pct(used: int, free: int) -> float | None:
@@ -257,10 +289,11 @@ def render_text(r: dict[str, Any]) -> str:
     if r["warning"]:
         lines.append(_warning_text(r))
     lines.append("")
-    lines.append("Розміри (du: виділені блоки, без переходу за посиланнями):")
+    lines.append("Розміри (du: виділені блоки, без переходу за посиланнями й на інші томи):")
     for e in r["targets"]:
         note = f", уже в «{e['within']}»" if e.get("within") else ""
         extra = f", недоступних тек: {e['unreadable']}" if e.get("unreadable") else ""
+        extra += f", інших томів пропущено: {e['other_fs']}" if e.get("other_fs") else ""
         files = f", файлів {e['files']}" if e.get("bytes") is not None else ""
         lines.append(f"  {e['label']}: {fmt_size(e)}  {e['path']}{files}{extra}{note}")
         for c in e.get("top") or []:

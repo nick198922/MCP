@@ -70,6 +70,14 @@ the calls you recorded, then the files. Steps 1, 2, 5 and 6 below apply; skip th
 
 Keep the pictures you copy few and relevant (the charts that carry the numbers). Do not edit other library items.
 
+**Copy only pictures into `docs/library/`:** photos, charts, contact sheets and key frames, each well under 5 MB.
+Never copy a video, an audio file, an archive or any other file over a few MB (cite it by the post URL instead, and
+take frames from it if it matters). The script refuses the whole batch when a staged file is over 20 MB or all of them
+together over 200 MB (`MAX_BLOB_BYTES`, `MAX_PUSH_BYTES` in `scripts/channel_watch.py`), and the same copy would be
+refused again when the owner sets the post back to `new`. Such a refusal names the file and its size: it is a size
+problem of this step, **not** a sign of an injection in the post's text (the alert's generic «можлива ін'єкція» line
+does not apply to it); fix it by leaving the big file out.
+
 ## Your final answer
 
 It goes to the owner's Telegram as is (plain text, Ukrainian, ≤ 1200 characters, no tables, no markdown headings):

@@ -185,6 +185,103 @@ def test_readdir_error_mid_listing_gives_a_lower_bound(tmp_path, monkeypatch):
     assert dr.fmt_size(dr.asdict(e)).startswith(">= ")
 
 
+class _OtherDev:
+    """A stat result of another device (a mount point), the rest of the fields as given."""
+
+    def __init__(self, st):
+        self._st = st
+        self.st_dev = st.st_dev + 1
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+
+class _Entry:
+    """``os.DirEntry`` stand-in whose stat reports another device (a file system mounted there)."""
+
+    def __init__(self, real):
+        self._e = real
+        self.name, self.path = real.name, real.path
+
+    def is_dir(self, follow_symlinks=True):
+        return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+    def stat(self, follow_symlinks=True):
+        return _OtherDev(self._e.stat(follow_symlinks=follow_symlinks))
+
+
+def _mounts_at(monkeypatch, *mounts: Path) -> None:
+    real = os.scandir
+    names = {str(m) for m in mounts}
+
+    class _Scan:
+        def __init__(self, path):
+            self._it = real(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._it.close()
+
+        def __iter__(self):
+            return (_Entry(e) if e.path in names else e for e in self._it)
+
+    monkeypatch.setattr(dr.os, "scandir", _Scan)
+
+
+def test_other_file_systems_inside_are_skipped_like_du_x(tmp_path, monkeypatch):
+    """Review 2026-12-09-disk-report, point 3: a volume mounted under a target is not this disk's share."""
+    root = tmp_path / "data"
+    _write(root / "a.bin", 40_000)
+    _write(root / "mnt" / "huge.bin", 400_000)  # a mount point right under the target
+    _write(root / "deep" / "b.bin", 40_000)
+    _write(root / "deep" / "vol" / "huge.bin", 400_000)  # and one further down
+    _mounts_at(monkeypatch, root / "mnt", root / "deep" / "vol")
+    e = dr.measure(dr.Target("data", root))
+    assert e.error is None and e.other_fs == 2 and e.files == 2
+    assert 80_000 <= e.bytes < 200_000  # neither huge.bin
+    assert [c["name"] for c in e.top] == ["deep/", "a.bin"]  # the mount point is not listed
+    r = dr.build_report({"mount": "/", "total": 100, "used": 50, "free": 50}, [e], NOW)
+    assert "інших томів пропущено: 2" in dr.render_text(r)
+
+
+def test_targets_resolving_to_one_path_are_not_counted_twice(tmp_path):
+    """Review point 4: a symlinked target that lands on (or inside) another target is marked within it."""
+    data = tmp_path / "data"
+    _write(data / "x.bin", 100_000)
+    _write(data / "sub" / "y.bin", 50_000)
+    (tmp_path / "alias").symlink_to(data)
+    (tmp_path / "inner").symlink_to(data / "sub")
+    _write(tmp_path / "other" / "z.bin", 10_000)
+    targets = [
+        dr.Target("inner", tmp_path / "inner"),  # nested, listed before its container
+        dr.Target("data", data),
+        dr.Target("alias", tmp_path / "alias"),  # the same path as "data", later: the copy
+        dr.Target("other", tmp_path / "other"),
+        dr.Target("gone", tmp_path / "data-nope"),  # a prefix of "data" as a string, not a parent
+    ]
+    r = dr.collect(targets, str(tmp_path), now=NOW)
+    by = {t["label"]: t for t in r["targets"]}
+    assert by["inner"]["within"] == "data" and by["alias"]["within"] == "data"
+    assert by["data"]["within"] is None and by["other"]["within"] is None and by["gone"]["within"] is None
+    line = dr.summary_line(r, n=5)
+    assert line.count("data ") == 1 and "alias" not in line and "inner" not in line and "other " in line
+
+
+def test_mark_nested_keeps_given_within_and_skips_na_containers():
+    a = dr.Entry("a", "/a", bytes=None, error="немає", real="/x")
+    b = dr.Entry("b", "/b", bytes=10, real="/x/y")
+    c = dr.Entry("c", "/c", bytes=5, within="b", real="/z")
+    dr.mark_nested([a, b, c])
+    assert b.within is None  # an n/a container counts nothing, so b stays in the summary
+    assert c.within == "b"
+    root = dr.Entry("root", "/", bytes=1, real="/")
+    d = dr.Entry("d", "/d", bytes=1, real="/d")
+    dr.mark_nested([d, root])
+    assert d.within == "root" and root.within is None
+
+
 def _bytes_name(d: Path) -> str:
     """Create ``\\xff\\xfe.bin`` (not UTF-8) in ``d``; skip where the file system refuses such names."""
     d.mkdir(parents=True, exist_ok=True)

@@ -590,7 +590,13 @@ def main(argv: list[str] | None = None) -> int:
             "(cutoff = N-th close + 1 ms); only the registered N is accepted"
         ),
     )
-    ap.add_argument("--placebo-rows", help="stage placebo: rows.json of verify_demo_vs_placebo.py protocol v2 (needs --first-n)")
+    ap.add_argument(
+        "--placebo-rows",
+        help=(
+            "rows.json of verify_demo_vs_placebo.py protocol v2: stage placebo (needs --first-n); stage run: the Δ of the "
+            "main row's shorts by link_id («один день сигналу — одна ставка»)"
+        ),
+    )
     ap.add_argument(
         "--run-rows",
         help="stage placebo: <tag>_rows.json of the review run (its link_id and sample_hash); default <cache-dir>/<out-tag>_rows.json",
@@ -626,9 +632,11 @@ def main(argv: list[str] | None = None) -> int:
     cache.mkdir(parents=True, exist_ok=True)
     if a.stage == "smoke":
         return smoke(a.db, cutoff_ms, cache, a.venue, seen_ms=seen_ms)
+    # «один день сигналу — одна ставка» (09.12): with --placebo-rows the shorts of the main row get their v2 Δ by link_id
+    pr = Path(a.placebo_rows).expanduser() if a.placebo_rows else None
     if len(bounds) > 1:
-        return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, seen_bounds=bounds)
-    return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms)
+        return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, seen_bounds=bounds, placebo_rows=pr)
+    return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, placebo_rows=pr)
 
 
 def run(  # noqa: PLR0912, PLR0915 - one linear report
@@ -642,6 +650,7 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
     seen_bounds: tuple[int, ...] | None = None,
     review_n: int | None = None,
     review_hash: str | None = None,
+    placebo_rows: Path | None = None,
 ) -> int:
     """The registered comparison: prints the report and writes ``<tag>.txt`` and ``<tag>_rows.json`` to ``cache``.
 
@@ -703,7 +712,8 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
     for ver in sorted({r["ver"] for r in rows}):
         if len({r["ver_src"] for r in rows if r["ver"] == ver}) > 1:
             groups[f"{ver} разом (тег + без тегу)"] = lambda r, ver=ver: r["ver"] == ver
-    groups[f"усі {len(rows)}"] = lambda r: True
+    all_name = f"усі {len(rows)}"
+    groups[all_name] = lambda r: True
     shown: dict[str, Any] = dict(groups)
     if seen_bounds is not None and len(seen_bounds) > 1:
         # several earlier looks: each group split by them (seen at the first, seen at a later one, new), descriptive
@@ -726,6 +736,8 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
             L.extend(passport_lines(s, in_review))
         elif s.get("n"):
             p(f"    паспорта для версій {sorted(str(x) for x in pk - {SETUP})} тут немає: з паспортом {SETUP} не звіряю")
+        if name == all_name:  # registered 09.12 (IDEA-20261030-demo-setups-depth): under the main row only
+            L.extend(v12.signal_day_lines(sub, placebo_rows))
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»,
     # as in docs/changes/2026-11-12-checkpoint-orphan-stop-scenario.md, descriptive only
     for name, f in groups.items():

@@ -209,3 +209,49 @@ def test_review_takes_the_first_100_and_applies_the_frozen_floor():
 def test_review_stops_with_fewer_than_100_trades():
     with pytest.raises(SystemExit):
         _review([0.1] * 99)
+
+
+def _owner(lines: list[str], i: int) -> str:
+    """The group row («- …») a «    …» line at ``i`` is printed under."""
+    return next(x for x in reversed(lines[:i]) if x.startswith("- "))
+
+
+def test_signal_day_rows_only_under_the_main_rows_and_placebo_rows_reach_them(tmp_path, migrated_db, offline, monkeypatch):
+    """Review 09.12, remarks 2 and 4: «один день сигналу» is printed under «v9 без PAXG / XAUT» and «усі N» only (not
+    under the version rows), and --placebo-rows goes from main through run into the shorts row."""
+    t0 = _ms(2026, 11, 3)
+
+    def short(i: int, closed: int, r: float, **kw: object) -> dict:
+        lvl = {"entry": 100.0, "stop": 110.0, "target": 80.0, "exit": 100.0 - 10.0 * r, "leverage": 5, "comment": "test"}
+        return {**_row(i, closed, r), "side": "short", **lvl, **kw}
+
+    raw = [short(i, t0 + i * 5 * HOUR, r) for i, r in enumerate([1.0, -1.0, 2.0])]
+    raw.append(short(9, t0 + 20 * HOUR, 1.0, symbol="PAXG/USDT:USDT"))
+    con = sqlite3.connect(migrated_db)
+    for r in raw:
+        con.execute(f"INSERT INTO demo_trade ({', '.join(r)}) VALUES ({', '.join('?' * len(r))})", tuple(r.values()))
+    con.commit()
+    con.close()
+    out = tmp_path / "out"
+    out.mkdir()
+    lines = _run(out, migrated_db, "a", CUTOFF)
+    at = [i for i, x in enumerate(lines) if x.startswith("    один день сигналу — одна ставка")]
+    assert [_owner(lines, i).split("  ")[0] for i in at] == ["- v9 без PAXG / XAUT", "- усі 4 (змішує два паспорти)"]
+    assert all(lines[i + 1].startswith("    Δ до плацебо") and "тут без Δ" in lines[i + 1] for i in at)
+    assert "днів сигналу 1" in lines[at[0]] and "n 3" in lines[at[0]]  # the main row's own sample (no PAXG)
+
+    ps = [{"1.0": {"r": 0.5, "status": "ok"}} for _ in range(10)]
+    pl = {"link_id": "td-S12-000", "setup": "S12", "symbol": "C0/USDT:USDT", "status": "ok", "r_demo": 1.0, "day": 0}
+    doc = {"protocol": "v2", "signal_before": "2026-11-04 00:00", "rows": [{**pl, "signal_ts": t0 - 12 * HOUR, "placebo": ps}]}
+    pr = tmp_path / "rows.json"
+    pr.write_text(json.dumps(doc), encoding="utf-8")
+    seen: dict = {}
+    real = mod.run
+    monkeypatch.setattr(mod, "run", lambda *a, **k: seen.update(k) or real(*a, **k))
+    argv = ["--stage", "run", "--db", str(migrated_db), "--cutoff", "2026-11-12T06:00", "--cache-dir", str(out)]
+    assert mod.main([*argv, "--out-tag", "b", "--placebo-rows", str(pr)]) == 0
+    assert seen["placebo_rows"] == pr
+    b = (out / "b.txt").read_text(encoding="utf-8").splitlines()
+    rows_b = [x for x in b if x.startswith("    Δ до плацебо")]
+    assert len(rows_b) == 2 and all("шорти вибірки за link_id (1 з" in x for x in rows_b)
+    assert "1 з 3" in rows_b[0] and "1 з 4" in rows_b[1]

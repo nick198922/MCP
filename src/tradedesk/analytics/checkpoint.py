@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from . import signal_days
 from .assistant import PAPER_MAX_AGE_HOURS
 from .carry_bench import band_check, realized_funding_apr
 from .carry_report import cost_realism
@@ -59,6 +60,7 @@ from .pm_gap_report import T0_TS, T0_V2G_TS, verdict_ts, verdict_ts_v2g, weekly_
 from .s12_demo_audit import PASSPORT_OF, PASSPORTS, V4_BAND_SLIDING_N100, traded_version
 from .setup_signals import TF_MS
 from .setup_versions import EPOCHS, _setup, applies, version_of
+from .stuck_demo import hold_ms as stuck_hold_ms
 from .stuck_demo import stuck_trades
 
 DAY_MS = 86_400_000
@@ -275,6 +277,17 @@ def demo_fee_note(closed: Sequence[Mapping[str, Any]], now_ms: int) -> str | Non
     )
 
 
+def signal_day_note(closed: Sequence[Mapping[str, Any]], now_ms: int) -> str:
+    """«Один день сигналу — одна ставка» (weekly audit 08.12; registration in IDEA-20261030-demo-setups-depth): signal
+    days, the best day's share of the sum R and the mean without it on the row's own sample; for shorts only the scope
+    and horizon of the same-candle placebo (protocol v2 needs candles, so its Δ is in the reconciliation, not here)."""
+    text = f"один день сигналу — одна ставка: {signal_days.day_share_text(signal_days.day_share(closed))}"
+    if any(t.get("side") == "short" for t in closed):
+        scope = signal_days.placebo_scope(closed, now_ms, TF_MS, stuck_hold_ms)
+        text += f"; {signal_days.placebo_text(scope)}"
+    return text
+
+
 def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
     """Rows of one demo setup: mean demo R (``r_multiple``: venue P&L with fees / risk from the fill) of the closed
     trades of its current version against the band of the largest n' <= n; for a limit setup also the fill share.
@@ -349,6 +362,8 @@ def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
             f"seed {S12_CI_SEED}); лише описово: вердикт — за смугою рішення; днів мало, тож CI може бути занижений"
             + (f"; угод без часу сигналу {no_sig}: кожна рахується окремим днем і звужує CI" if no_sig else "")
         )
+    if n:
+        notes.append(signal_day_note(closed, now_ms))
     # dated by the fill, a row without it by its signal bar (as the report's orphan note)
     at = [
         next((v for k in ("opened_ts", "signal_ts") if (v := _num(t.get(k))) is not None), None)

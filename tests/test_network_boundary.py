@@ -36,7 +36,11 @@ CCXT = "ccxt"  # allowed only where ALLOWED says so (providers/exchanges.py)
 
 # path relative to src/tradedesk -> (modules it may import, reason)
 ALLOWED: dict[str, tuple[frozenset[str], str]] = {
-    "core/http.py": (frozenset({"httpx"}), "the Http wrapper itself: limits, retries, cache, health, Evidence"),
+    "core/http.py": (
+        frozenset({"httpx", "socket"}),
+        "the Http wrapper itself: limits, retries, cache, health, Evidence. socket: only inet_aton parsing of "
+        "redirect hosts (short IPv4 forms refused); no socket is opened here",
+    ),
     "runtime.py": (
         frozenset({"httpx"}),
         "type only: `transports: dict[str, httpx.AsyncBaseTransport]` in Runtime.__init__ (test MockTransports "
@@ -75,11 +79,6 @@ ALLOWED_SCRIPTS: dict[str, tuple[frozenset[str], str]] = {
     "yt_transcript.py": (
         frozenset({"urllib.request"}),
         "YouTube oEmbed title/channel for a library item (run with --no-project, outside the venv); not market data",
-    ),
-    "spot_book_fold.py": (
-        frozenset({"httpx", "socket"}),
-        "response hook on the core.http client that refuses short IPv4 redirect forms (httpx.Response type, "
-        "socket.inet_aton parsing only); every request still goes through core.http.Http; pending move into core/http.py",
     ),
     "channel_watch.py": (
         frozenset({"urllib.request"}),

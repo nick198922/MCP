@@ -169,8 +169,8 @@ def team_maps(evs: list[dict[str, Any]], fd: dict[str, list[dict[str, str]]]) ->
 
 
 async def stage_fd(cache: Path, out: Out) -> None:
-    http = Http("football_data", FD_URL, rate=1.0, burst=1, timeout=30, retries=1)
-    http._client_args["follow_redirects"] = True  # the host redirects www -> bare domain (step 0)
+    # The host redirects www -> bare domain (step 0); the constructor flag also installs the https/public-host check.
+    http = Http("football_data", FD_URL, rate=1.0, burst=1, timeout=30, retries=1, follow_redirects=True)
     (cache / "fd").mkdir(parents=True, exist_ok=True)
     try:
         for season in CALIB_SEASONS:

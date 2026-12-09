@@ -106,9 +106,9 @@ ALLOWED_SCRIPTS: dict[str, tuple[frozenset[str], str]] = {
         "(the MCP server never reads a key); `check` refuses a key that is not read-only",
     ),
     "binance_import.py": (
-        frozenset({"ccxt", "httpx"}),
-        "owner's private read-only Binance history: signed ccxt.binance (Exchanges holds no keys), httpx only to "
-        "download the prepared file from the URL Binance returns; `check` refuses a key that can trade",
+        frozenset({"ccxt"}),
+        "owner's private read-only Binance history: signed ccxt.binance (Exchanges holds no keys); the prepared file "
+        "is downloaded through Http (item 598); `check` refuses a key that can trade",
     ),
     "bybit_options_positions.py": (
         frozenset({"ccxt"}),

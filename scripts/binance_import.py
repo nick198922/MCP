@@ -7,19 +7,27 @@
 The key pair is read from the env file (never from the command line, never printed). `check` asks Binance for the key's
 own restrictions and refuses any key that can trade, transfer or withdraw. Long history comes from the asynchronous
 trade-history download (`/fapi/v1/trade/asyn`: at most 1 year per request and 5 requests a month, shared with the
-website), because the regular trade endpoint keeps only 6 months. Requests and files live in the server's journal
-directory, outside git.
+website), because the regular trade endpoint keeps only 6 months. The prepared file is downloaded through
+`core.http.Http` (at most 3 https redirects to public hosts, retries on 429 / 5xx / network). Requests and files live in
+the server's journal directory, outside git.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from tradedesk.core.errors import ProviderError  # noqa: E402
+from tradedesk.core.http import Http  # noqa: E402
 
 DANGEROUS = [
     "enableWithdrawals",
@@ -97,10 +105,25 @@ def request(env: str, frm: str, to: str) -> int:
     return 0
 
 
-def fetch(env: str) -> int:
-    import httpx  # noqa: PLC0415
+def download(url: str, transport: Any = None) -> bytes:
+    """The file behind the URL Binance returns, through core.http.Http (invariant 2): follows at most MAX_REDIRECTS
+    https redirects to public hosts (pre-signed storage), retries 429 / 5xx / network; raises ProviderError on any other
+    HTTP error or a refused redirect. The full URL is the path (empty base); evidence names a tool, not the signed URL.
+    `transport`: an httpx transport for tests."""
 
+    async def run() -> bytes:
+        http = Http("binance_download", "", rate=1.0, burst=1, timeout=120, follow_redirects=True, transport=transport)
+        try:
+            return (await http.get_bytes(url, tool="binance_trade_download")).data
+        finally:
+            await http.aclose()
+
+    return asyncio.run(run())
+
+
+def fetch(env: str, transport: Any = None) -> int:
     ex, st = client(env), _state()
+    failed = 0
     for r in st["requests"]:
         if r.get("file"):
             print(f"{r['from']} – {r['to']}: have {r['file']}")
@@ -110,13 +133,19 @@ def fetch(env: str) -> int:
         if status != "completed" or not url:
             print(f"{r['from']} – {r['to']}: {status or 'pending'}")
             continue
-        data = httpx.get(url, timeout=120, follow_redirects=True).content
+        try:
+            data = download(url, transport)
+        except ProviderError as e:
+            # nothing saved, so the next `fetch` asks Binance for a fresh URL and tries again
+            print(f"{r['from']} – {r['to']}: download failed ({e.reason}: {e.detail})")
+            failed += 1
+            continue
         name = f"trades_{r['from']}_{r['to']}" + (".zip" if data[:2] == b"PK" else ".csv")
         (STATE / name).write_bytes(data)
         r["file"] = name
         print(f"{r['from']} – {r['to']}: saved {name} ({len(data)} bytes)")
     _save(st)
-    return 0
+    return 1 if failed else 0
 
 
 def read_files(folder: Path = STATE) -> list[dict[str, str]]:
@@ -248,10 +277,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", default="/var/lib/tradedesk-mcp/tradedesk.sqlite")
     a = ap.parse_args(argv)
     if a.cmd == "import":
-        import asyncio  # noqa: PLC0415
-
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
         import bybit_import as bi  # noqa: PLC0415
 
         fills = read_files()

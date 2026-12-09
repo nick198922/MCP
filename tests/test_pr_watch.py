@@ -1,6 +1,7 @@
 """The stuck pull request watch in scripts/pr_watch.py (a fake GitHub, no network)."""
 
 import base64
+import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -460,3 +461,72 @@ def test_merge_main_resolves_additive_docs_conflicts_and_pushes(tmp_path, monkey
     before = subprocess.run(["git", "rev-parse", "agent/x"], cwd=origin, capture_output=True, text=True).stdout
     assert pw.merge_main("agent/x") == ("blocked", ["не документація: x.py"])
     assert subprocess.run(["git", "rev-parse", "agent/x"], cwd=origin, capture_output=True, text=True).stdout == before
+
+
+RED2 = [*RED, {"name": "lint", "status": "completed", "conclusion": "failure"}, *GREEN]
+
+
+def test_failed_checks_are_recorded_once_per_pr_check_and_commit(log_dir):
+    log = log_dir / pw.CI_FAILURES
+    prs = [pr(ready=True), pr(number=2, ref="claude/y", sha="def")]
+    runs = {"abc": RED2, "def": RED}
+    _, state = pw.watch(fake(prs, runs), "o/r", {}, NOW, fix=None, give_back=None, ci_log=log)
+    rows = pw.read_ci_failures(log)
+    assert [(r["pr"], r["author"], r["check"], r["sha"]) for r in rows] == [
+        (1, "agent", "lint", "abc"),
+        (1, "agent", "test (3.12)", "abc"),
+        (2, "claude", "test (3.12)", "def"),
+    ]
+    assert rows[0] == {**rows[0], "ts": "2026-10-20T12:00:00Z", "branch": "agent/2026-10-20-x"}
+    pw.watch(fake(prs, runs), "o/r", state, NOW, fix=None, give_back=None, ci_log=log)  # the re-run failed again
+    assert len(pw.read_ci_failures(log)) == 3
+    runs["new"] = RED
+    pw.watch(fake([pr(sha="new")], runs), "o/r", state, NOW, fix=None, give_back=None, ci_log=log)
+    assert [(r["pr"], r["sha"]) for r in pw.read_ci_failures(log)][3:] == [(1, "new")]
+
+
+def test_green_runs_and_dry_runs_record_nothing(log_dir):
+    log = log_dir / pw.CI_FAILURES
+    pw.watch(fake([pr()], {"abc": GREEN}), "o/r", {}, NOW, fix=None, give_back=None, ci_log=log)
+    pw.watch(fake([pr()], {"abc": RED}), "o/r", {}, NOW, fix=None, give_back=None)
+    assert not log.exists()
+
+
+def test_a_failure_file_that_cannot_be_written_does_not_stop_the_watch(tmp_path):
+    (tmp_path / "file").write_text("")
+    msgs, _ = pw.watch(fake([pr()], {"abc": RED}), "o/r", {}, NOW, fix=None, give_back=None, ci_log=tmp_path / "file" / "x.jsonl")
+    assert len(msgs) == 1 and "CI впав" in msgs[0][0]
+
+
+@pytest.mark.parametrize(
+    ("ref", "who"), [("agent/x", "agent"), ("claude/x", "claude"), ("chat/x", "chat"), ("dependabot/x", "other"), ("agentx", "other")]
+)
+def test_author_class_by_branch_prefix(ref, who):
+    assert pw.author_class(ref) == who
+
+
+def test_ci_failure_summary_counts_by_week_and_author(log_dir):
+    rows = [
+        {"ts": "2026-10-01T10:00:00Z", "pr": 9, "author": "agent"},  # older than the window
+        {"ts": "2026-10-12T10:00:00Z", "pr": 1, "author": "agent"},
+        {"ts": "2026-10-13T10:00:00Z", "pr": 1, "author": "agent"},
+        {"ts": "2026-10-14T10:00:00Z", "pr": 2, "author": "agent"},
+        {"ts": "2026-10-19T10:00:00Z", "pr": 3, "author": "chat"},
+        {"pr": 4, "author": "agent"},  # no time: skipped
+    ]
+    assert pw.ci_failure_summary(rows, NOW, 14) == ["2026-W42 agent: 3 (2 PR)", "2026-W43 chat: 1 (1 PR)"]
+    log = log_dir / pw.CI_FAILURES
+    log_dir.mkdir()
+    log.write_text("not json\n[1]\n" + "\n".join(json.dumps(r) for r in rows[1:3]) + "\n")
+    assert len(pw.read_ci_failures(log)) == 2
+
+
+def test_ci_failures_mode_reads_the_file_without_a_token(log_dir, monkeypatch, capsys):
+    monkeypatch.setattr(pw, "load_env", lambda path: pytest.fail("no token needed"))
+    assert pw.main(["--ci-failures", "--since", "7"]) == 0
+    assert "no failed CI checks" in capsys.readouterr().out
+    log_dir.mkdir()
+    ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (log_dir / pw.CI_FAILURES).write_text(f'{{"ts": "{ts}", "pr": 5, "author": "chat"}}\n')
+    assert pw.main(["--ci-failures"]) == 0
+    assert " chat: 1 (1 PR)" in capsys.readouterr().out

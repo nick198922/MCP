@@ -19,9 +19,12 @@ The owner wants every merge automatic (2026-10-22), so before telling anything t
 Stuck means: CI failed again after the re-run, or the PR has not moved for STALE_HOURS. Each finding is told once
 per PR head commit. No Claude tokens are spent here; fixing is left to the agents, the doctor or a Claude session. Runs as a user
 timer (deploy/user-units/tradedesk-pr-watch.*), reads the GitHub token like scripts/gh_pr.py and remembers what it
-did in $LOG_DIR/pr_watch.json.
+did in $LOG_DIR/pr_watch.json. Every failed check it sees is appended once per PR, check and head commit to
+$LOG_DIR/pr_watch_ci_failures.jsonl (the audit and the doctor have no GitHub access, so they count red CI runs there);
+``--ci-failures`` prints the weekly counts by author class without any network.
 
     python3 scripts/pr_watch.py [--repo owner/name] [--dry-run]
+    python3 scripts/pr_watch.py --ci-failures [--since DAYS]
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -316,6 +319,73 @@ def why_stale(ready: bool, check_runs: list[dict], merge_note: str) -> str:
     return f"злиття не вдалося: {merge_note or '?'}"
 
 
+CI_FAILURES = "pr_watch_ci_failures.jsonl"
+
+
+def author_class(ref: str) -> str:
+    """Who made the branch, by its prefix: agent (the agents' launcher), claude (Claude's sessions), chat (the Telegram
+    chat) or other."""
+    return next((p.rstrip("/") for p in BRANCH_PREFIXES if ref.startswith(p)), "other")
+
+
+def record_ci_failures(path: Path, pr: dict, check_runs: list[dict], now: datetime) -> int:
+    """Append one JSON line per failed check of this PR's head commit not written before (same PR, check and sha);
+    returns how many were written."""
+    sha, ref = pr["head"]["sha"], pr["head"]["ref"]
+    bad = failed_checks(check_runs)
+    if not bad:
+        return 0
+    seen = {(r.get("pr"), r.get("check"), r.get("sha")) for r in read_ci_failures(path)}
+    new = [c for c in bad if (pr["number"], c, sha) not in seen]
+    if new:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            for c in new:
+                row = {
+                    "ts": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "pr": pr["number"],
+                    "branch": ref,
+                    "author": author_class(ref),
+                    "sha": sha,
+                    "check": c,
+                }
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return len(new)
+
+
+def read_ci_failures(path: Path) -> list[dict]:
+    """The records of the failures file; a missing file or a broken line reads as nothing."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def ci_failure_summary(rows: list[dict], now: datetime, since_days: float) -> list[str]:
+    """Lines «<ISO week> <author class>: <failed checks> (<distinct PRs> PR)» for the records of the last ``since_days``."""
+    start = now - timedelta(days=since_days)
+    weeks: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        try:
+            ts = parse_time(str(r["ts"]))
+        except (KeyError, ValueError):
+            continue
+        if ts < start:
+            continue
+        year, week, _ = ts.isocalendar()
+        weeks.setdefault((f"{year}-W{week:02d}", str(r.get("author", "other"))), []).append(r)
+    return [f"{w} {a}: {len(rs)} ({len({r.get('pr') for r in rs})} PR)" for (w, a), rs in sorted(weeks.items())]
+
+
 def message(pr: dict, kind: str, detail: str, held: bool = False, why: str = "") -> str:
     title = f"#{pr['number']} {pr.get('title', '')}".strip()
     if kind == "conflict":
@@ -329,11 +399,18 @@ def message(pr: dict, kind: str, detail: str, held: bool = False, why: str = "")
 
 
 def watch(
-    call: Call, repo: str, state: dict, now: datetime, fix: Fixer | None = merge_main, give_back: GiveBack | None = hand_back
+    call: Call,
+    repo: str,
+    state: dict,
+    now: datetime,
+    fix: Fixer | None = merge_main,
+    give_back: GiveBack | None = hand_back,
+    ci_log: Path | None = None,
 ) -> tuple[list[tuple[str, str]], dict]:
     """Messages to send (text, PR url) and the new state; a finding is told once per head commit. Merges, re-runs,
     docs conflict fixes and hand-backs of red agent branches on the way (printed, not sent); a dry run passes
-    ``fix=None`` and ``give_back=None`` and only tells."""
+    ``fix=None`` and ``give_back=None`` and only tells. With ``ci_log`` every failed check is recorded there
+    (record_ci_failures), before any re-run, so a flaky failure counts too."""
     status, prs = call("GET", f"/repos/{repo}/pulls?state=open&per_page=100", None)
     if status != 200 or not isinstance(prs, list):
         raise RuntimeError(f"GitHub pulls: HTTP {status}")
@@ -346,6 +423,11 @@ def watch(
         status, runs = call("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", None)
         check_runs = runs.get("check_runs", []) if status == 200 and isinstance(runs, dict) else []
         no_ci = status == 200 and not check_runs  # read now: ``status`` is reused below
+        if ci_log is not None:
+            try:
+                record_ci_failures(ci_log, pr, check_runs, now)
+            except OSError as e:  # a full disk must not stop the merges
+                print(f"PR #{pr['number']}: CI failures not recorded: {e}", file=sys.stderr)
         told = state.get(str(pr["number"]), {})
         handbacks = int(told.get("handbacks", 0))  # counted across the PR's commits
         kicks = int(told.get("kicks", 0))
@@ -455,7 +537,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default="nick198922/MCP")
     ap.add_argument("--dry-run", action="store_true", help="print instead of sending; keep the state unchanged")
+    ap.add_argument("--ci-failures", action="store_true", help="print the recorded failed CI checks by week and author; no network")
+    ap.add_argument("--since", type=float, default=28.0, help="with --ci-failures: the last DAYS days (default 28)")
     args = ap.parse_args(argv)
+    if args.ci_failures:
+        lines = ci_failure_summary(read_ci_failures(LOG_DIR / CI_FAILURES), datetime.now(UTC), args.since)
+        print("\n".join(lines) if lines else f"no failed CI checks recorded in the last {args.since:g} days")
+        return 0
     token = load_env(TOKEN_FILE).get("GITHUB_TOKEN")
     if not token:
         print(f"no GITHUB_TOKEN in {TOKEN_FILE}", file=sys.stderr)
@@ -472,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         datetime.now(UTC),
         fix=None if args.dry_run else merge_main,
         give_back=None if args.dry_run else hand_back,
+        ci_log=None if args.dry_run else LOG_DIR / CI_FAILURES,
     )
     for text, url in msgs:
         if args.dry_run:

@@ -11,6 +11,7 @@ import ipaddress
 import json as jsonlib
 import random
 import re
+import socket
 import time
 from collections.abc import Callable
 from typing import Any
@@ -76,18 +77,42 @@ def _header_secrets(headers: dict[str, str] | None) -> tuple[str, ...]:
     return tuple(out)
 
 
+# Redirect hops per request for a client that follows redirects (a download endpoint -> storage is one hop). httpx's
+# default 20 would go past a provider's rate limit, which counts attempts, not hops (review 2026-12-08, N2).
+MAX_REDIRECTS = 3
+
+
 class _RedirectRefused(Exception):
     """A redirect to a target ``_refuse_unsafe_redirect`` does not follow."""
 
 
+def _short_ipv4(host: str) -> bool:
+    """True for an IPv4 address in a form ``ipaddress`` does not parse but the resolver does (``127.1``,
+    ``2130706433``, ``0x7f000001``): ``inet_aton`` turns it into an address, so a host-name check would let it through."""
+    if not host or not set(host) <= set("0123456789abcdefx."):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False  # a plain dotted quad: checked as an IP literal
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return False
+    return True
+
+
 async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
-    """Response hook of a client that follows redirects: only to https, never to localhost or a non-global IP literal
-    (the unauthenticated HTTP mode of this server listens on 127.0.0.1). A host name that resolves to a private address
-    is not checked."""
+    """Response hook of a client that follows redirects: only to https, never to localhost, a non-global IP literal
+    (the unauthenticated HTTP mode of this server listens on 127.0.0.1) or a short IPv4 form such as ``127.1`` (no
+    real storage host is named that way). A host name that resolves to a private address is not checked."""
     if not resp.has_redirect_location:
         return
     url = resp.request.url.join(resp.headers["location"])
     host = (url.host or "").lower().rstrip(".")
+    if _short_ipv4(host):
+        raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (short IPv4 form)")
     try:
         private = not ipaddress.ip_address(host).is_global
     except ValueError:
@@ -129,6 +154,7 @@ class Http:
             "transport": transport,
             # Off by default (httpx's own default); on for a download endpoint that answers with a redirect to storage.
             "follow_redirects": follow_redirects,
+            "max_redirects": MAX_REDIRECTS,
             "event_hooks": {"response": [_refuse_unsafe_redirect]} if follow_redirects else {},
         }
         self._client_obj: httpx.AsyncClient | None = None
@@ -195,6 +221,10 @@ class Http:
                 raise self._fail("config", f"{type(e).__name__}: {e}") from None
             except _RedirectRefused as e:
                 raise self._fail("backend_error", str(e)) from None  # the same answer on every attempt: no retry
+            except httpx.TooManyRedirects as e:
+                # A redirect loop (or a chain past MAX_REDIRECTS) repeats on every attempt; each retry would cost up to
+                # 1 + MAX_REDIRECTS more requests. An HTTPError, so it must come before the generic branch.
+                raise self._fail("backend_error", f"TooManyRedirects: {e}") from None
             except (httpx.HTTPError, httpx.StreamError) as e:
                 # StreamError (a RuntimeError, not an HTTPError in httpx) is a body that was consumed or closed early.
                 last = ProviderError(self.provider, "network", f"{type(e).__name__}: {e}")

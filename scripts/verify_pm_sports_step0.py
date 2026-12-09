@@ -120,13 +120,12 @@ def devig_prop(odds: tuple[float, float, float]) -> tuple[float, float, float]:
 
 
 async def stage_fd(cache: Path, out: Out) -> None:
-    http = Http("football_data", FD_URL, rate=1.0, burst=1, timeout=30, retries=1)
-    # The host answers the CSV path with a redirect (an empty 3xx body passed as success on 2026-11-12); show it once,
-    # then let the same Http client (limiter, retries, health) follow redirects.
-    r = await http._client.request("GET", "/mmz4281/2526/E0.csv")
+    # The host answers the CSV path with a redirect (an empty 3xx body passed as success on 2026-11-12); show it once
+    # without following, then let the same Http client (limiter, retries, health) follow redirects. The constructor
+    # flag also installs the https/public-host check on every hop.
+    http = Http("football_data", FD_URL, rate=1.0, burst=1, timeout=30, retries=1, follow_redirects=True)
+    r = await http._client.request("GET", "/mmz4281/2526/E0.csv", follow_redirects=False)
     out(f"diagnostic GET /mmz4281/2526/E0.csv: HTTP {r.status_code}, location {r.headers.get('location')}, bytes {len(r.content)}")
-    await http.aclose()
-    http._client_args["follow_redirects"] = True
     (cache / "fd").mkdir(parents=True, exist_ok=True)
     try:
         for season in FD_SEASONS:

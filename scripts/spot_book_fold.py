@@ -28,8 +28,8 @@ A raw file already in ``raw/`` (a run killed after its download) is folded witho
 service does not have (404) is written with ``missing`` and no rows. A file that downloads whole but cannot be read
 (a broken row group) is deleted and its hour written with ``bad`` and no rows; the next hour then starts a new warm-up
 (its first update does not follow the last one folded). Any other failure stops the run (exit 1) before that hour, to
-be retried later. The download's redirect to storage is followed at most ``MAX_REDIRECTS`` hops and never to a short
-IPv4 form such as ``127.1`` (on top of the https / public-host check of ``core.http``).
+be retried later. The download's redirect to storage is followed by ``core.http``: at most ``MAX_REDIRECTS`` hops,
+https to a public host only, never to a short IPv4 form such as ``127.1``.
 
 Needs pyarrow and zstandard (the ``dev`` or ``history`` extra). Raw files are untrusted third-party data and are never
 committed.
@@ -40,22 +40,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
-import ipaddress
 import json
 import os
-import socket
 import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from tradedesk.analytics.book_walls import FULL_BOOK_KEEP
 from tradedesk.analytics.spot_book_history import FOLD_VERSION, WARM_MS, SpotBookFold
 from tradedesk.core.errors import ProviderError
-from tradedesk.core.http import Http, _RedirectRefused  # the exception Http turns into backend_error, no retry
 from tradedesk.providers.cryptohftdata import RATE_PER_SECOND, iter_orderbook_rows
 from tradedesk.runtime import Runtime
 
@@ -63,7 +58,6 @@ EXCHANGE = "binance_spot"
 PACE_FILE = ".pace"  # in --out: time of the last download by any process using this --out (see pace)
 PUBLISH_LAG_H = 2  # --end must be at least this many hours before now (the vendor publishes hours with a delay)
 MAX_BAD_RUN = 3  # stop after this many unreadable hours in a row
-MAX_REDIRECTS = 3  # /download -> storage is one hop; httpx's default 20 would bypass the 1 request/s limit
 DEFAULT_OUT = Path.home() / ".cache" / "tradedesk-agents" / "spot_book"
 
 
@@ -128,44 +122,6 @@ def pace(lock: Path, gap_s: float = 1.0 / RATE_PER_SECOND) -> None:
         f.truncate()
         f.write(repr(time.time()))
         f.flush()
-
-
-def _short_ipv4(host: str) -> bool:
-    """True for an IPv4 address in a form ``ipaddress`` does not parse but the resolver does (``127.1``,
-    ``2130706433``, ``0x7f000001``): ``inet_aton`` turns it into an address, so a name check would let it through."""
-    if not host or not set(host) <= set("0123456789abcdefx."):
-        return False
-    try:
-        ipaddress.ip_address(host)
-        return False  # a plain dotted quad: the Http hook checks it
-    except ValueError:
-        pass
-    try:
-        socket.inet_aton(host)
-    except OSError:
-        return False
-    return True
-
-
-async def _refuse_short_ipv4_redirect(resp: httpx.Response) -> None:
-    """Response hook added next to ``core.http``'s own redirect check (review N1): a storage redirect never names its
-    host as a short IPv4 form, so any such ``Location`` is refused (``backend_error``, no retry)."""
-    if not resp.has_redirect_location:
-        return
-    url = resp.request.url.join(resp.headers["location"])
-    host = (url.host or "").lower().rstrip(".")
-    if _short_ipv4(host):
-        raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (short IPv4 form)")
-
-
-def harden_redirects(http: Http) -> None:
-    """At most ``MAX_REDIRECTS`` hops per request (review N2: httpx's 20 would go past the 1 request/s limit, which
-    counts attempts, not hops) and no short IPv4 forms (N1). Before the lazy client is created, so it keeps them
-    after ``aclose()``."""
-    http._client_args["max_redirects"] = MAX_REDIRECTS
-    hooks = http._client_args.setdefault("event_hooks", {}).setdefault("response", [])
-    if _refuse_short_ipv4_redirect not in hooks:
-        hooks.append(_refuse_short_ipv4_redirect)
 
 
 def missing_doc(symbol: str, h: datetime, detail: str) -> dict[str, Any]:
@@ -254,7 +210,6 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None, no
     fold: SpotBookFold | None = None
     prev: datetime | None = None  # the last hour this run's fold has seen
     try:
-        harden_redirects(rt.cryptohftdata.http)
         for h in hours:
             dest = out_path(out, args.symbol, h)
             if dest.exists() and h not in redo:

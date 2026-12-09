@@ -16,6 +16,7 @@ import pyarrow  # noqa: F401  (dev extra: the fold reads Parquet)
 
 from tradedesk.analytics.spot_book_history import FOLD_VERSION
 from tradedesk.config import Settings
+from tradedesk.core.http import MAX_REDIRECTS
 from tradedesk.runtime import Runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -235,13 +236,6 @@ async def test_missing_hour_then_new_hour_warms_up_again(tmp_path):
     assert len(json.loads((tmp_path / "BTCUSDT" / "2026-12-07" / "15.json").read_text())["rows"]) == 1
 
 
-def test_short_ipv4_forms():
-    for host in ("127.1", "2130706433", "0x7f000001", "10.1", "0x7f.1"):
-        assert sbf._short_ipv4(host), host
-    for host in ("127.0.0.1", "8.8.8.8", "storage.example.com", "cafe", "deadbeef", "", "::1", "a.b"):
-        assert not sbf._short_ipv4(host), host
-
-
 async def _redirect_run(tmp_path: Path, location: str) -> tuple[int, list[str]]:
     hits: list[str] = []
 
@@ -256,7 +250,8 @@ async def _redirect_run(tmp_path: Path, location: str) -> tuple[int, list[str]]:
 
 
 async def test_redirect_to_short_ipv4_is_refused(tmp_path, capsys):
-    """Review N1: core.http checks IP literals with ipaddress, which does not parse 127.1; the resolver would."""
+    """Review N1: ipaddress does not parse 127.1, the resolver would; core.http refuses such forms (the provider's
+    client, no script-side hook)."""
     code, hits = await _redirect_run(tmp_path, "https://127.1/x")
     assert code == 1 and len(hits) == 1  # refused before the hop, no retry
     assert "short IPv4" in capsys.readouterr().err
@@ -264,9 +259,9 @@ async def test_redirect_to_short_ipv4_is_refused(tmp_path, capsys):
 
 
 async def test_redirect_hops_are_capped(tmp_path, capsys):
-    """Review N2: an endless redirect stops after MAX_REDIRECTS hops instead of httpx's 20."""
+    """Review N2: an endless redirect stops after core.http's MAX_REDIRECTS hops instead of httpx's 20."""
     code, hits = await _redirect_run(tmp_path, "https://storage.example.com/next")
-    assert code == 1 and len(hits) == 1 + sbf.MAX_REDIRECTS
+    assert code == 1 and len(hits) == 1 + MAX_REDIRECTS
     assert "TooManyRedirects" in capsys.readouterr().err
 
 

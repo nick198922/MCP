@@ -147,6 +147,28 @@ def test_demo_row_notes_the_day_clustered_ci_descriptively():
     assert early["verdict"] == cp.EARLY and not any(x.startswith("95 % CI") for x in early["notes"])
 
 
+def test_demo_row_notes_one_signal_day_one_bet():
+    """Weekly audit 08.12 (registration in IDEA-20261030-demo-setups-depth): signal days, the best day's share and the
+    mean without it on the row's own sample; for shorts the placebo scope only. n, mean and label do not change."""
+    s38 = next(s for s in cp.DEMO if s.setup == "S38")
+    # signals 31.10 02:00 + i h: i 0..21 on 31.10 (R +1 each: +22), i 22..29 on 01.11 (R -1 each: -8); sum +14
+    rows = [_trade(i, "S38", 1.0 if i < 22 else -1.0, version="v5", side="short") for i in range(30)]
+    r = cp.demo_forward(s38, rows, NOW)[0]
+    note = next(x for x in r["notes"] if x.startswith("один день сигналу — одна ставка"))
+    assert "днів сигналу 2; найкращий день 2026-10-31: n 22, Σ R +22.00 з +14.00 (частка 157%)" in note
+    assert "середній R без нього -1.000 (n 8)" in note
+    # the last 4h short signalled 01.11 07:00: horizon 01.11 11:00 + 7 d = 08.11 11:00, after NOW (02.11 12:00)
+    assert "4h-шортів 30" in note and "ще не можна — v2 не раніше 2026-11-08 11:00 UTC" in note and "--stage counts" in note
+    # past every horizon of the sample: still no promise of a v2 run (review 09.12: open trades / 1d trades of the setup)
+    late = next(x for x in cp.demo_forward(s38, rows, NOW + 7 * DAY)[0]["notes"] if x.startswith("один день сигналу"))
+    assert "але це ще не дозвіл на v2" in late and "пройдено" not in late
+    longs = cp.demo_forward(s38, [dict(t, side="long") for t in rows], NOW)[0]
+    lnote = next(x for x in longs["notes"] if x.startswith("один день сигналу"))
+    assert "плацебо" not in lnote
+    assert (r["n"], r["metric"], r["verdict"]) == (longs["n"], longs["metric"], longs["verdict"])
+    assert not any(x.startswith("один день") for x in cp.demo_forward(s38, [], NOW)[0]["notes"])
+
+
 def test_demo_row_ci_note_counts_trades_without_signal_ts():
     """Review of item 343, remark 1: ``_r_ci`` gives a row without ``signal_ts`` its own «day», which narrows the CI;
     the note says how many such rows there are. n, the mean, the label and the sample stay as they were."""

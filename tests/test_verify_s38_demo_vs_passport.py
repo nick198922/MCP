@@ -495,6 +495,28 @@ def test_main_selects_the_setup(tmp_path, monkeypatch):
     assert seen == {"setup": "S40", "seen": _ms(2026, 11, 12, 10)}
 
 
+def test_signal_day_rows_only_under_the_main_row_and_placebo_rows_reach_run(tmp_path, migrated_db, offline, monkeypatch):
+    """Review 09.12, remark 4: with the seen / new split on, «один день сигналу» stands once, right under «усі N» (its
+    passport line in between), not under versions or the split rows; --placebo-rows goes from main into run."""
+    db = _store(migrated_db)
+    assert mod.run(str(db), CUTOFF, tmp_path, "bybit", "t", now_ms=NOW, seen_ms=SEEN) == 0
+    lines = (tmp_path / "t.txt").read_text(encoding="utf-8").splitlines()
+    at = [i for i, x in enumerate(lines) if x.startswith("    один день сигналу — одна ставка")]
+    assert len(at) == 1
+    owner = next(x for x in reversed(lines[: at[0]]) if x.startswith("- "))
+    assert owner.startswith("- усі 15 ") and "нові" not in owner and "бачені" not in owner
+    assert lines[at[0] + 1].startswith("    Δ до плацебо") and "4h-шортів 15" in lines[at[0] + 1]
+    assert "v2 не раніше" in lines[at[0] + 1] and "--stage counts" in lines[at[0] + 1]
+    seen: dict = {}
+    monkeypatch.setattr(mod, "run", lambda *a, **k: seen.update(k) or 0)
+    argv = ["--stage", "run", "--cutoff", "2026-11-19T00:00", "--placebo-rows", str(tmp_path / "rows.json")]
+    try:
+        assert mod.main([*argv, "--cache-dir", str(tmp_path)]) == 0
+    finally:
+        mod.configure("S38")
+    assert seen["placebo_rows"] == tmp_path / "rows.json"
+
+
 def test_run_needs_the_registered_cutoff(tmp_path):
     with pytest.raises(SystemExit) as e:
         mod.main(["--stage", "run", "--db", str(tmp_path / "x.sqlite"), "--cache-dir", str(tmp_path)])

@@ -92,6 +92,23 @@ async def test_redirect_to_public_https_followed():
     await http.aclose()
 
 
+async def test_relative_redirect_followed():
+    """A relative Location gets the host from the join, so the empty-host refusal does not touch it."""
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(str(req.url))
+        if req.url.path == "/download":
+            return httpx.Response(302, headers={"location": "/storage/obj?sig=1"})
+        return httpx.Response(200, content=b"PAR1body")
+
+    http = Http("test", "https://example.test", transport=httpx.MockTransport(handler), follow_redirects=True)
+    f = await http.get_bytes("/download")
+    assert f.data == b"PAR1body"
+    assert hits == ["https://example.test/download", "https://example.test/storage/obj?sig=1"]
+    await http.aclose()
+
+
 def test_short_ipv4_forms():
     for host in ("127.1", "2130706433", "0x7f000001", "10.1", "0x7f.1"):
         assert _short_ipv4(host), host
@@ -107,6 +124,42 @@ async def test_redirect_to_short_ipv4_names_the_reason():
     with pytest.raises(ProviderError) as e:
         await http.get_bytes("/download")
     assert e.value.reason == "backend_error" and "short IPv4" in e.value.detail
+    await http.aclose()
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://0177.0.0.1/x",  # leading-zero octets: httpx refuses to parse them (InvalidURL)
+        "https://127.000.000.001/x",
+        "https://１２７.0.0.1/x",  # full-width digits: not a valid IDNA host name
+        "https://xn--/x",  # bad A-label: url.host raises idna.IDNAError (a UnicodeError), review 598 item 1
+        "https:\\\\127.0.0.1/x",  # scheme, no host: httpx copies in the origin host, then InvalidURL (598 item 2)
+        "https:///x",  # same form, followed to the origin host before; refused, no real storage answers like this
+    ],
+)
+async def test_malformed_redirect_location_is_backend_error(location):
+    """A Location httpx cannot parse is the provider's fault, not our configuration: backend_error, no retry
+    (review docs/reviews/2026-12-09-redirect-hardening-core.md, item 3). Sent as raw UTF-8 bytes, as on the wire."""
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(str(req.url))
+        if req.url.path == "/download":
+            return httpx.Response(302, headers=[(b"location", location.encode())])
+        return httpx.Response(200, content=b"secret local page")
+
+    health = HealthRegistry()
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(handler), follow_redirects=True, health=health,
+        retries=2, backoff_base=0.0,
+    )  # fmt: skip
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "backend_error" and "malformed redirect Location" in e.value.detail
+    assert hits == ["https://example.test/download"]  # not followed, and not retried
+    p = health.snapshot()["providers"]["test"]
+    assert p["failures"] == 1 and p["last_reason"] == "backend_error"
     await http.aclose()
 
 

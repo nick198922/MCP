@@ -106,11 +106,25 @@ def _short_ipv4(host: str) -> bool:
 async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     """Response hook of a client that follows redirects: only to https, never to localhost, a non-global IP literal
     (the unauthenticated HTTP mode of this server listens on 127.0.0.1) or a short IPv4 form such as ``127.1`` (no
-    real storage host is named that way). A host name that resolves to a private address is not checked."""
+    real storage host is named that way). A host name that resolves to a private address is not checked. A Location
+    httpx cannot parse (``0177.0.0.1``, full-width digits) is refused too: the provider's answer is broken, not our
+    configuration, so it must not reach the ``config`` branch of ``Http._once``. ``url.host`` decodes punycode and
+    raises ``idna.IDNAError`` (a ``UnicodeError``) on a bad A-label such as ``xn--``, so it is read inside the same
+    ``try``. A Location with a scheme but no host (``https:\\\\127.0.0.1/x``, ``https:///x``) is refused as well:
+    ``Client._redirect_url`` parses the Location itself (not via ``join``), copies in the origin host outside this
+    hook and, for the backslash form, fails there with ``InvalidURL`` (the ``config`` branch again). A relative
+    ``/path`` has no scheme, gets its host from the join and is followed."""
     if not resp.has_redirect_location:
         return
-    url = resp.request.url.join(resp.headers["location"])
-    host = (url.host or "").lower().rstrip(".")
+    try:
+        location = httpx.URL(resp.headers["location"])
+        no_host = bool(location.scheme) and not location.host
+        url = resp.request.url.join(location)
+        host = (url.host or "").lower().rstrip(".")
+    except (httpx.InvalidURL, UnicodeError) as e:
+        raise _RedirectRefused(f"malformed redirect Location refused ({type(e).__name__}: {e})") from None
+    if no_host:
+        raise _RedirectRefused("malformed redirect Location refused (scheme without a host)")
     if _short_ipv4(host):
         raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (short IPv4 form)")
     try:

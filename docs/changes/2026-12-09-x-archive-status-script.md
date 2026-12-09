@@ -1,0 +1,2 @@
+- Додано `scripts/x_archive_status.py`: sha256, `done_months` і твіти за місяцями локальних архівів X (без мережі); раніше скрипт був лише в кеші агентів, а журнал x-traders і `docs/agents/expertise/quant.md` на нього посилалися.
+- Тест `tests/test_x_archive_status.py` (місяці, відсутні файли без винятку).

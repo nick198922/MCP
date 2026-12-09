@@ -36,12 +36,13 @@ from typing import Any
 import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
 import demo_vs_backtest as dvb  # scripts/demo_vs_backtest.py: read-only loaders, paged venue fetch, turnover
 
-from tradedesk.analytics import demo_shadow
+from tradedesk.analytics import demo_shadow, signal_days
 from tradedesk.analytics import s12_demo_audit as audit
 from tradedesk.analytics.demo_vs_backtest import LIVE_WINDOW, DemoTrade, Replay, replay
 from tradedesk.analytics.gold_tokens import is_gold
 from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci
 from tradedesk.analytics.setup_signals import TF_MS
+from tradedesk.analytics.stuck_demo import hold_ms as stuck_hold_ms
 from tradedesk.config import Settings
 from tradedesk.core.envelope import Builder
 from tradedesk.execution.demo_trader import DEFAULT_DB, hold_ms  # read-only constants
@@ -53,6 +54,7 @@ CUTOFF = "2026-11-09T18:00"  # registered: trades closed before this UTC minute 
 PREV_CUTOFF_MS = int(datetime(2026, 11, 9, 18, tzinfo=UTC).timestamp() * 1000)  # the 09.11 run: later runs report the overlap
 SEED = 20261030
 N_BOOT = 10_000
+MAIN_ROW = "v9 без PAXG / XAUT"  # registered 02.12: the primary row of later reconciliations (gold-token rule of the card)
 MIN_GROUP = 10
 HOUR_MS = 3_600_000
 DEFAULT_CACHE = "~/.cache/tradedesk-agents/s12-demo-vs-passport"
@@ -222,6 +224,33 @@ def fmt(s: dict[str, Any]) -> str:
     return f"n {s['n']:>2}, днів {s['days']:>2}, середнє {s['mean']:+.3f} {ci}, сума {s['sum']:+.2f}, R>0 {s['win']:.0%}{tag}"
 
 
+def signal_day_lines(rows: list[dict[str, Any]], placebo_rows: Path | None = None, key: str = "r_demo") -> list[str]:
+    """«Один день сигналу — одна ставка» under a main mean-R row (registration in IDEA-20261030-demo-setups-depth,
+    weekly audit 08.12), on that row's own sample: signal days, the best day's share, the mean without it; for shorts
+    the same-candle placebo Δ (protocol v2 rows.json filtered by the sample's link ids) or, without it, a lower bound
+    for a v2 run (the exact date: ``verify_demo_vs_placebo.py --stage counts``). Independent of the run time: a repeat
+    on the same cutoff prints the same rows."""
+    out = [f"    один день сигналу — одна ставка: {signal_days.day_share_text(signal_days.day_share(rows, key=key))}"]
+    if not any(r.get("side") == "short" for r in rows):
+        return out
+    scope = signal_days.placebo_scope(rows, None, TF_MS, stuck_hold_ms)
+    line = None
+    if placebo_rows is not None and scope.shorts:
+        import verify_demo_vs_placebo as vp  # noqa: PLC0415 - protocol v2 deltas; it imports this module (cycle)
+
+        ids = [str(r["link_id"]) for r in rows if r.get("side") == "short" and r.get("timeframe") in signal_days.PLACEBO_TFS]
+        data = json.loads(placebo_rows.read_text(encoding="utf-8"))
+        if data.get("protocol") != "v2":
+            line = f"{placebo_rows} — не протокол v2, Δ не рахую"
+        else:
+            keep = set(ids)
+            kept = [r for r in data.get("rows") or [] if str(r.get("link_id")) in keep]
+            name = f"шорти вибірки за link_id ({len(kept)} з {len(ids)} у rows.json, {data.get('signal_before')})"
+            line = vp.line_v2(name, vp.deltas(kept, vp.K_WIDE))[0]
+    out.append(f"    {signal_days.placebo_text(scope, line)}")
+    return out
+
+
 def classify(rows: list[dict[str, Any]], now_ms: int) -> list[dict[str, Any]]:
     out = []
     for r in rows:
@@ -363,6 +392,13 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="the review on the first N closed v4-entry (v4 + v9) trades by close time, closed before --cutoff (100 registered)",
     )
+    ap.add_argument(
+        "--placebo-rows",
+        help=(
+            "stage run: rows.json of verify_demo_vs_placebo.py protocol v2; the Δ of the main rows' 4h shorts by link_id "
+            "(«один день сигналу — одна ставка»)"
+        ),
+    )
     a = ap.parse_args(argv)
     cutoff_ms = parse_utc(a.cutoff)
     seen_ms = parse_utc(a.seen_cutoff) if a.seen_cutoff else PREV_CUTOFF_MS
@@ -370,7 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     cache.mkdir(parents=True, exist_ok=True)
     if a.stage == "smoke":
         return smoke(a.db, cutoff_ms, cache, a.venue, seen_ms, a.first_n)
-    return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms, a.first_n)
+    pr = Path(a.placebo_rows).expanduser() if a.placebo_rows else None
+    return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms, a.first_n, placebo_rows=pr)
 
 
 def new_rows(v9: list[dict[str, Any]], seen_ms: int) -> list[str]:
@@ -419,7 +456,14 @@ def new_rows(v9: list[dict[str, Any]], seen_ms: int) -> list[str]:
 
 
 def run(  # noqa: PLR0915 - one linear report
-    db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s12", seen_ms: int = PREV_CUTOFF_MS, first_n: int | None = None
+    db: str,
+    cutoff_ms: int,
+    cache: Path,
+    venue: str,
+    tag: str = "s12",
+    seen_ms: int = PREV_CUTOFF_MS,
+    first_n: int | None = None,
+    placebo_rows: Path | None = None,
 ) -> int:
     now = int(time.time() * 1000)
     g = load_s12(db, cutoff_ms)
@@ -481,16 +525,17 @@ def run(  # noqa: PLR0915 - one linear report
         L.extend(review_lines(closed))
         p("")
     p("## Пункт 6: R демо (од. демо, на ризик угоди, не на капітал) проти паспорта версії")
+    all_name = f"усі {len(rows)} (змішує два паспорти)"
     groups = {
         # registered 02.12 (gold-token rule of the card): the primary row of later reconciliations excludes PAXG / XAUT
-        "v9 без PAXG / XAUT": lambda r: r["ver"] == "v9" and not is_gold(r.get("symbol")),
+        MAIN_ROW: lambda r: r["ver"] == "v9" and not is_gold(r.get("symbol")),
         "v9 лише PAXG / XAUT": lambda r: r["ver"] == "v9" and is_gold(r.get("symbol")),
         "v9 (тег)": lambda r: r["ver"] == "v9",
         "v4 + v9 (вхід v4, один паспорт)": lambda r: r["passport"] == "v4",
         "без тегу: v4 (за часом відкриття)": lambda r: r["ver"] == "v4",
         "без тегу: v7 (rest_until)": lambda r: r["ver"] == "v7",
         "без тегу разом": lambda r: r["ver_src"] != "column",
-        f"усі {len(rows)} (змішує два паспорти)": lambda r: True,
+        all_name: lambda r: True,
     }
     res: dict[str, Any] = {}
     for name, f in groups.items():
@@ -509,6 +554,8 @@ def run(  # noqa: PLR0915 - one linear report
                 f"ковзна [{pp.band_sliding[0]:+.3f}; {pp.band_sliding[2]:+.3f}] -> {audit.band_verdict(s['mean'], pp)}; "
                 f"на n={s['n']} (описово) [{lo:+.3f}; {hi:+.3f}]; демо − OOS {diff}"
             )
+        if name in (MAIN_ROW, all_name):  # registered 09.12: under the main rows only
+            L.extend(signal_day_lines(sub, placebo_rows))
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»
     # as in the checkpoint report (docs/changes/2026-11-12-checkpoint-orphan-stop-scenario.md), descriptive only
     orph = classify(g["orphaned"], cutoff_ms)

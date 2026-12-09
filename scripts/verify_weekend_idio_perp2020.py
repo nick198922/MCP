@@ -48,6 +48,15 @@ def configure() -> None:
     """Point the reused loaders at 2020-01 .. 2021-11 (module globals read at call time)."""
     fc.FIRST_MONTH, fc.LAST_MONTH = FIRST_MONTH, LAST_MONTH
     vwr.FIRST_SAT, vwr.LAST_SAT = FIRST_SAT, LAST_SAT
+    check_configured()
+
+
+def check_configured() -> None:
+    """Catch a silently ineffective configure(): the reused calendar must span FIRST_SAT .. LAST_SAT."""
+    sats = vwr.saturdays()
+    assert sats[0] == FIRST_SAT and sats[-1] == LAST_SAT, (
+        f"vwr calendar {cmn.ymd_day(sats[0])}..{cmn.ymd_day(sats[-1])} != {cmn.ymd_day(FIRST_SAT)}..{cmn.ymd_day(LAST_SAT)}"
+    )
 
 
 async def stage_fetch(cache: Path, meta_from: Path, sample: int) -> None:
@@ -56,8 +65,23 @@ async def stage_fetch(cache: Path, meta_from: Path, sample: int) -> None:
     print(f"fetch done; {vws.rss()}", flush=True)
 
 
+def is_saturday(day: int) -> bool:
+    """``day`` is a UTC day number (unix seconds // 86400)."""
+    return datetime.fromtimestamp(day * 86400, tz=UTC).weekday() == 5
+
+
+def check_calendar(weeks: list[dict[str, Any]]) -> None:
+    """Catch a shifted calendar: FIRST_SAT is a Saturday and no early week starts before it."""
+    assert is_saturday(FIRST_SAT), f"FIRST_SAT {cmn.ymd_day(FIRST_SAT)} is not a Saturday"
+    assert weeks, "early universe.json has no weeks"
+    first = min(w["sat"] for w in weeks)
+    assert is_saturday(first), f"first early week {cmn.ymd_day(first)} is not a Saturday"
+    assert first >= FIRST_SAT, f"first early Saturday {cmn.ymd_day(first)} is before FIRST_SAT {cmn.ymd_day(FIRST_SAT)}"
+
+
 def stage_count(cache: Path, perp_cache: Path, spot_cache: Path) -> None:
     early = cmn.read_json(cache / "universe.json")
+    check_calendar(early["weeks"])  # configure() has run in main()
     sizes = {w["sat"]: len(w["rows"]) for w in early["weeks"]}
     print(f"early perp Saturdays {len(sizes)} {cmn.ymd_day(min(sizes))}..{cmn.ymd_day(max(sizes))}; reasons {early['reasons']}")
     by_year: dict[str, list[int]] = defaultdict(list)

@@ -16,16 +16,24 @@ from pathlib import Path
 ORDER = re.compile(r"^Порядок:\s*(\d+)", re.M)
 STATUS = re.compile(r"^Статус:\s*(\S+)", re.M)
 OPEN_ITEM = re.compile(r"^\s*- \[ \] (.+)$", re.M)
+# Checklist sections whose open items are work. 09.12: the depth card keeps the weekly audits' items (S38 review on
+# 100 trades, S14 1d, one bet per signal day) under «## Покращення», the note listed only «## Прогрес», and the
+# coordinator idled two runs while those items were workable.
+CHECKLISTS = ("Прогрес", "Покращення")
 DONE_STATUSES = {"rejected", "confirmed", "built", "inconclusive"}
 LIMIT = 12
 REFILL_HEADING = r"^## Як поповнювати"  # the standing card: refilled from this list, never "empty" (FOCUS rule)
 
 
 def open_items(text: str) -> list[str]:
-    """The open `- [ ]` lines of the card's «## Прогрес», without struck-through ones (~~…~~: dropped by the card)."""
+    """The open `- [ ]` lines of the card's checklist sections (CHECKLISTS, in file order), without struck-through
+    ones (~~…~~: dropped by the card). A card without «## Прогрес» has none."""
     if "## Прогрес" not in text:
         return []
-    items = OPEN_ITEM.findall(text.split("## Прогрес", 1)[1].split("\n## ", 1)[0])
+    items = []
+    for section in ("\n" + text).split("\n## ")[1:]:
+        if section.startswith(CHECKLISTS):
+            items += OPEN_ITEM.findall(section)
     return [i for i in items if not i.lstrip().startswith("~~")]
 
 

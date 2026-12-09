@@ -56,6 +56,23 @@ def test_note_lists_every_open_item_with_its_end_and_skips_struck_ones(tmp_path)
     assert "do not Read a card in full" in text
 
 
+def test_open_items_of_the_improvements_section_count_too(tmp_path):
+    # 09.12: the audit items of the depth card live under «## Покращення»; the note listed only «## Прогрес».
+    write(tmp_path, "20261030-depth", items="- [x] 1. зроблено\n\n## Покращення (власник)\n- [ ] S38, реєстрація\n### Тип\n- [ ] S14")
+    cards = oc.owner_cards(tmp_path)
+    assert cards[0][5] == ["S38, реєстрація", "S14"]  # not the «## Механізм» one
+    write(tmp_path, "20261031-none", items="- [x] 1. зроблено\n\n## Покращення\n- [x] все")
+    assert [c[0] for c in oc.owner_cards(tmp_path)] == ["IDEA-20261030-depth.md"]
+
+
+def test_the_live_depth_card_lists_its_audit_items():
+    ideas = Path(__file__).resolve().parent.parent / "docs" / "ideas"
+    text = (ideas / "IDEA-20261030-demo-setups-depth.md").read_text(encoding="utf-8")
+    improvements = text.split("\n## Покращення", 1)[1].split("\n## ", 1)[0]
+    expected = [i for i in oc.OPEN_ITEM.findall(improvements) if not i.lstrip().startswith("~~")]
+    assert set(expected) <= set(oc.open_items(text))
+
+
 def test_refill_note_names_the_standing_card_even_with_no_open_items(tmp_path):
     refill = "\n\n## Як поповнювати\n- BACKLOG\n"
     write(tmp_path, "20261102-standing", items="- [x] 1. зроблено")

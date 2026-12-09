@@ -330,9 +330,10 @@ def author_class(ref: str) -> str:
 
 def record_ci_failures(path: Path, pr: dict, check_runs: list[dict], now: datetime) -> int:
     """Append one JSON line per failed check of this PR's head commit not written before (same PR, check and sha);
-    returns how many were written."""
+    returns how many were written. A cancelled check (a newer push or concurrency stopped it) is not a red CI and
+    is left out of the journal, though the watcher still treats it as failed for its notices and re-runs."""
     sha, ref = pr["head"]["sha"], pr["head"]["ref"]
-    bad = failed_checks(check_runs)
+    bad = failed_checks([c for c in check_runs if c.get("conclusion") != "cancelled"])
     if not bad:
         return 0
     seen = {(r.get("pr"), r.get("check"), r.get("sha")) for r in read_ci_failures(path)}
@@ -354,9 +355,10 @@ def record_ci_failures(path: Path, pr: dict, check_runs: list[dict], now: dateti
 
 
 def read_ci_failures(path: Path) -> list[dict]:
-    """The records of the failures file; a missing file or a broken line reads as nothing."""
+    """The records of the failures file; a missing file or a broken line reads as nothing. Undecodable bytes are
+    replaced (not raised as UnicodeDecodeError), so one damaged line cannot stop the watcher run."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     out = []

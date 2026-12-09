@@ -521,6 +521,27 @@ def test_ci_failure_summary_counts_by_week_and_author(log_dir):
     assert len(pw.read_ci_failures(log)) == 2
 
 
+def test_a_failures_file_with_bad_utf8_reads_its_good_lines_and_does_not_stop_the_watch(log_dir):
+    log = log_dir / pw.CI_FAILURES
+    log_dir.mkdir()
+    good = json.dumps({"ts": "2026-10-19T10:00:00Z", "pr": 1, "check": "lint", "sha": "abc"})
+    log.write_bytes(b'{"ts": "\xff\xfe broken\n' + good.encode() + b"\n")
+    assert [r["check"] for r in pw.read_ci_failures(log)] == ["lint"]
+    msgs, _ = pw.watch(fake([pr()], {"abc": RED}), "o/r", {}, NOW, fix=None, give_back=None, ci_log=log)
+    assert len(msgs) == 1 and "CI впав" in msgs[0][0]
+    assert [r["check"] for r in pw.read_ci_failures(log)] == ["lint", "test (3.12)"]
+
+
+def test_cancelled_checks_are_not_journalled_as_red_ci(log_dir):
+    log = log_dir / pw.CI_FAILURES
+    cancelled = {"name": "test (3.11)", "status": "completed", "conclusion": "cancelled"}
+    timed_out = {"name": "test (3.13)", "status": "completed", "conclusion": "timed_out"}
+    pw.watch(fake([pr()], {"abc": [cancelled]}), "o/r", {}, NOW, fix=None, give_back=None, ci_log=log)
+    assert not log.exists()
+    pw.watch(fake([pr()], {"abc": [*RED, cancelled, timed_out]}), "o/r", {}, NOW, fix=None, give_back=None, ci_log=log)
+    assert [r["check"] for r in pw.read_ci_failures(log)] == ["test (3.12)", "test (3.13)"]
+
+
 def test_ci_failures_mode_reads_the_file_without_a_token(log_dir, monkeypatch, capsys):
     monkeypatch.setattr(pw, "load_env", lambda path: pytest.fail("no token needed"))
     assert pw.main(["--ci-failures", "--since", "7"]) == 0

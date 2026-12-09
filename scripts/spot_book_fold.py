@@ -10,7 +10,8 @@ For each UTC hour in [start, end): download the hour (``rt.cryptohftdata.orderbo
 the item 2 checks).
 
 Resume-friendly: an hour whose output exists with the same ``fold_version`` and ``params`` is skipped, except hours
-written as ``missing`` or ``bad``, which are tried again. ``--end`` later than now minus 2 h is refused (exit 2); 3 bad
+written as ``missing`` or ``bad``, which are tried again: such an hour is fetched first, and the warm-up runs only
+if the service now has its file (a hole in the archive costs one request per resume, not ``--warm-hours`` downloads). ``--end`` later than now minus 2 h is refused (exit 2); 3 bad
 hours in a row stop the run (exit 1); a file without the expected columns stops it too (exit 1). If any hour in
 the range was written by another fold version or other parameters, the run stops before any download (exit 2), so one
 output directory never mixes the two; ``--refold`` folds those hours again and overwrites them. The book is carried
@@ -27,7 +28,8 @@ A raw file already in ``raw/`` (a run killed after its download) is folded witho
 service does not have (404) is written with ``missing`` and no rows. A file that downloads whole but cannot be read
 (a broken row group) is deleted and its hour written with ``bad`` and no rows; the next hour then starts a new warm-up
 (its first update does not follow the last one folded). Any other failure stops the run (exit 1) before that hour, to
-be retried later.
+be retried later. The download's redirect to storage is followed at most ``MAX_REDIRECTS`` hops and never to a short
+IPv4 form such as ``127.1`` (on top of the https / public-host check of ``core.http``).
 
 Needs pyarrow and zstandard (the ``dev`` or ``history`` extra). Raw files are untrusted third-party data and are never
 committed.
@@ -38,17 +40,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import ipaddress
 import json
 import os
+import socket
 import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from tradedesk.analytics.book_walls import FULL_BOOK_KEEP
 from tradedesk.analytics.spot_book_history import FOLD_VERSION, WARM_MS, SpotBookFold
 from tradedesk.core.errors import ProviderError
+from tradedesk.core.http import Http, _RedirectRefused  # the exception Http turns into backend_error, no retry
 from tradedesk.providers.cryptohftdata import RATE_PER_SECOND, iter_orderbook_rows
 from tradedesk.runtime import Runtime
 
@@ -56,6 +63,7 @@ EXCHANGE = "binance_spot"
 PACE_FILE = ".pace"  # in --out: time of the last download by any process using this --out (see pace)
 PUBLISH_LAG_H = 2  # --end must be at least this many hours before now (the vendor publishes hours with a delay)
 MAX_BAD_RUN = 3  # stop after this many unreadable hours in a row
+MAX_REDIRECTS = 3  # /download -> storage is one hop; httpx's default 20 would bypass the 1 request/s limit
 DEFAULT_OUT = Path.home() / ".cache" / "tradedesk-agents" / "spot_book"
 
 
@@ -122,23 +130,77 @@ def pace(lock: Path, gap_s: float = 1.0 / RATE_PER_SECOND) -> None:
         f.flush()
 
 
-async def fold_hour(rt: Runtime, fold: SpotBookFold, symbol: str, h: datetime, raw_dir: Path, keep_raw: bool) -> dict[str, Any]:
-    """Download (unless already there) and fold one hour. Returns the output document (without version and params);
-    raises ProviderError on a failure other than a missing hour or a file that cannot be read."""
+def _short_ipv4(host: str) -> bool:
+    """True for an IPv4 address in a form ``ipaddress`` does not parse but the resolver does (``127.1``,
+    ``2130706433``, ``0x7f000001``): ``inet_aton`` turns it into an address, so a name check would let it through."""
+    if not host or not set(host) <= set("0123456789abcdefx."):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False  # a plain dotted quad: the Http hook checks it
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return False
+    return True
+
+
+async def _refuse_short_ipv4_redirect(resp: httpx.Response) -> None:
+    """Response hook added next to ``core.http``'s own redirect check (review N1): a storage redirect never names its
+    host as a short IPv4 form, so any such ``Location`` is refused (``backend_error``, no retry)."""
+    if not resp.has_redirect_location:
+        return
+    url = resp.request.url.join(resp.headers["location"])
+    host = (url.host or "").lower().rstrip(".")
+    if _short_ipv4(host):
+        raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (short IPv4 form)")
+
+
+def harden_redirects(http: Http) -> None:
+    """At most ``MAX_REDIRECTS`` hops per request (review N2: httpx's 20 would go past the 1 request/s limit, which
+    counts attempts, not hops) and no short IPv4 forms (N1). Before the lazy client is created, so it keeps them
+    after ``aclose()``."""
+    http._client_args["max_redirects"] = MAX_REDIRECTS
+    hooks = http._client_args.setdefault("event_hooks", {}).setdefault("response", [])
+    if _refuse_short_ipv4_redirect not in hooks:
+        hooks.append(_refuse_short_ipv4_redirect)
+
+
+def missing_doc(symbol: str, h: datetime, detail: str) -> dict[str, Any]:
+    return {"symbol": symbol, "hour": h.isoformat(), "missing": detail, "rows": [], "walls": [], "stats": {}}
+
+
+async def fetch_hour(rt: Runtime, symbol: str, h: datetime, raw_dir: Path) -> dict[str, Any]:
+    """Download one hour into ``raw_dir`` unless it is already there. Returns the file info, or ``{"missing": detail}``
+    when the service does not have the hour (404); raises ProviderError on any other failure."""
+    raw = raw_dir / f"{symbol}_{h:%Y-%m-%dT%H}.parquet"
+    if raw.exists():
+        return {"kind": "local", "bytes": raw.stat().st_size}
+    await asyncio.to_thread(pace, raw_dir.parent / PACE_FILE)
+    try:
+        f = await rt.cryptohftdata.orderbook_hour(EXCHANGE, symbol, h.strftime("%Y-%m-%d"), h.hour, raw)
+    except ProviderError as e:
+        if e.reason != "data_unavailable":
+            raise
+        return {"missing": e.detail}
+    return {"kind": f.data["kind"], "bytes": f.data["bytes"], "downloaded_bytes": f.data["downloaded_bytes"]}
+
+
+async def fold_hour(
+    rt: Runtime, fold: SpotBookFold, symbol: str, h: datetime, raw_dir: Path, keep_raw: bool, info: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Download (unless already there, or ``info`` says :func:`fetch_hour` already did) and fold one hour. Returns the
+    output document (without version and params); raises ProviderError on a failure other than a missing hour or a
+    file that cannot be read."""
     raw = raw_dir / f"{symbol}_{h:%Y-%m-%dT%H}.parquet"
     head: dict[str, Any] = {"symbol": symbol, "hour": h.isoformat()}
-    info: dict[str, Any]
-    if raw.exists():
-        info = {"kind": "local", "bytes": raw.stat().st_size}
-    else:
-        await asyncio.to_thread(pace, raw_dir.parent / PACE_FILE)
-        try:
-            f = await rt.cryptohftdata.orderbook_hour(EXCHANGE, symbol, h.strftime("%Y-%m-%d"), h.hour, raw)
-        except ProviderError as e:
-            if e.reason != "data_unavailable":
-                raise
-            return {**head, "missing": e.detail, "rows": [], "walls": [], "stats": {}}
-        info = {"kind": f.data["kind"], "bytes": f.data["bytes"], "downloaded_bytes": f.data["downloaded_bytes"]}
+    if info is None:
+        info = await fetch_hour(rt, symbol, h, raw_dir)
+    if "missing" in info:
+        return missing_doc(symbol, h, info["missing"])
+    info = dict(info)
     before = dict(fold.stats)
     t0 = time.perf_counter()
     try:
@@ -192,20 +254,31 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None, no
     fold: SpotBookFold | None = None
     prev: datetime | None = None  # the last hour this run's fold has seen
     try:
+        harden_redirects(rt.cryptohftdata.http)
         for h in hours:
             dest = out_path(out, args.symbol, h)
             if dest.exists() and h not in redo:
                 bad_run = 0  # only adjacent bad hours count: a final hour in between breaks the streak
                 continue
+            info: dict[str, Any] | None = None
             if fold is None or prev != h - timedelta(hours=1):
-                fold = SpotBookFold(args.symbol, min_warm_ms=params["min_warm_ms"], keep=params["keep"])
-                for k in range(args.warm_hours, 0, -1):
-                    w = h - timedelta(hours=k)
-                    doc = await fold_hour(rt, fold, args.symbol, w, raw_dir, keep_raw=False)
-                    print(f"warm {w:%Y-%m-%dT%H}: {doc.get('missing') or doc.get('bad') or doc['stats']}", flush=True)
-            doc = await fold_hour(rt, fold, args.symbol, h, raw_dir, args.keep_raw)
+                if h in redo and args.warm_hours > 0:
+                    # A retried hour (missing or bad before) is fetched first: if the service still has no file, the
+                    # warm-up downloads (--warm-hours full hours) would be wasted on every resume (review Q2).
+                    info = await fetch_hour(rt, args.symbol, h, raw_dir)
+                if info is None or "missing" not in info:
+                    fold = SpotBookFold(args.symbol, min_warm_ms=params["min_warm_ms"], keep=params["keep"])
+                    for k in range(args.warm_hours, 0, -1):
+                        w = h - timedelta(hours=k)
+                        doc = await fold_hour(rt, fold, args.symbol, w, raw_dir, keep_raw=False)
+                        print(f"warm {w:%Y-%m-%dT%H}: {doc.get('missing') or doc.get('bad') or doc['stats']}", flush=True)
+            if info is not None and "missing" in info:
+                doc = missing_doc(args.symbol, h, info["missing"])  # nothing folded: prev stays, the next hour warms up
+            else:
+                assert fold is not None
+                doc = await fold_hour(rt, fold, args.symbol, h, raw_dir, args.keep_raw, info)
+                prev = h
             write_json(dest, {"fold_version": FOLD_VERSION, "params": params, **doc})
-            prev = h
             bad_run = bad_run + 1 if "bad" in doc else 0
             s = doc["stats"]
             note = f"missing: {doc['missing']} " if "missing" in doc else f"bad: {doc['bad']} " if "bad" in doc else ""

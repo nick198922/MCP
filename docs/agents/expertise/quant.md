@@ -82,10 +82,10 @@ Seeded 2026-12-06 by Claude from 1093 critic reviews and the verify scripts (BAC
   - `analytics.per_asset.heterogeneity`, `permutation_q`, `persistence` and `asset_stats` (the per-asset check required by the quant definition)
   - `analytics.dvol_filter.cvar`, `max_drawdown` and `mean_without_top`
   - `analytics.condor_dvol.cluster_bootstrap_diff`, `analytics.option_condor.block_bootstrap_mean` and `analytics.stop_management.cochran_q`
-  - `analytics.course_s14_ema` for `Bars`, `resample`, `atr` and `HOUR_MS`
-  - `analytics.funding_spread.normalize_asset` and `analytics.listing_drift.symbol_eligible` for ticker and universe cleaning
+  - `analytics.course_s14_ema` (`Bars`, `resample`, `atr`, `HOUR_MS`); `analytics.funding_spread.normalize_asset` and `analytics.listing_drift.symbol_eligible` (ticker and universe cleaning)
 - Demo vs placebo of the same candle (protocol v2): `scripts/verify_demo_vs_placebo.py` (`collect`, `deltas`, `line_v2`) and `analytics/demo_placebo.py` (`verdict_v2`). `scripts/verify_demo_vs_placebo_all.py` groups by (setup, side, timeframe), checks a sample manifest, and has a `fetch` stage that warms the candle cache without printing R: run it twice (2026-12-06: 282 trades ≈ 52 min uncached at pause 0.25 s, 18 Bybit failures on pass 1, 0 on pass 2), then `run` reads only the cache. The placebo horizon (signal + bar + 7 d on 4h) caps the window, so the last week of trades is descriptive only. BTC 1d EMA50 regime: `analytics/btc_ema_regime.py`.
 - Reusable step-1 loaders: `scripts/verify_course_s14_ema.py` has `eligible_syms`, `load_1h(cache, data_dir, s)` and `stage_universe`. The 1h data of the top-30 and top-N universe is already cached there, so reuse it.
+- pm-cpi stages as `tdagent` (since 06.12, `HOME=/home/tdagent`): `git fetch origin` over SSH fails («Host key verification failed») and the failed fetch truncates `.git/FETCH_HEAD`, so `scripts/pm_cpi_forward.py` then says «no FETCH_HEAD»; `git fetch https://github.com/nick198922/MCP.git +refs/heads/main:refs/remotes/origin/main` works. The T-3 stage still fails: default `--root` `~/.local/state/…` is not writable (`PermissionError … /home/tdagent/.local/state`) and `/var/lib/tradedesk-mcp` is unreadable; the stage must run as `tradedesk` (owner session, 09.12).
 
 ## 3. Traps the critic caught repeatedly (one example each)
 

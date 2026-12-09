@@ -19,7 +19,7 @@ capital. It equals ``r_demo`` of ``analytics/demo_vs_backtest`` (the metric of t
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 SETUP = "S3"
@@ -67,9 +67,13 @@ def order_key(row: Mapping[str, Any]) -> tuple[int, int, str]:
     return int(row["closed_ts"]), int(row.get("opened_ts") or 0), str(row.get("link_id") or "")
 
 
-def first_n(rows: list[Mapping[str, Any]], n: int = REVIEW_N) -> list[Mapping[str, Any]]:
-    """The first ``n`` review trades (``in_review``) in ``order_key`` order; all of them when there are fewer."""
-    return sorted((r for r in rows if in_review(r)), key=order_key)[:n]
+def first_n(
+    rows: list[Mapping[str, Any]], n: int = REVIEW_N, keep: Callable[[Mapping[str, Any]], bool] | None = None
+) -> list[Mapping[str, Any]]:
+    """The first ``n`` review trades in ``order_key`` order; all of them when there are fewer. ``keep`` is the review
+    population (``in_review`` of S3 by default; another setup's review passes its own, e.g. ``s38_demo_review``)."""
+    keep = in_review if keep is None else keep
+    return sorted((r for r in rows if keep(r)), key=order_key)[:n]
 
 
 def same_second(rows: list[Mapping[str, Any]], ms: int) -> list[Mapping[str, Any]]:

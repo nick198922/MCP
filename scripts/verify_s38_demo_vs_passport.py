@@ -3,6 +3,12 @@ committed in its own run before ``--stage run``, owner rule 03.11).
 
     uv run python scripts/verify_s38_demo_vs_passport.py --stage smoke [--cutoff YYYY-MM-DDTHH:MM]  # counts, no outcome
     uv run python scripts/verify_s38_demo_vs_passport.py --stage run --cutoff YYYY-MM-DDTHH:MM      # the registered run
+    # the S38 review on the first 100 v5 trades without gold (Q-20261112-1; --first-n replaces --cutoff):
+    uv run python scripts/verify_s38_demo_vs_passport.py --stage smoke --first-n 100 \
+        --seen-cutoff 2026-12-02T14:00 --seen-cutoff 2026-12-07T17:00                              # counts, no network, no R
+    uv run python scripts/verify_s38_demo_vs_passport.py --stage run --first-n 100 \
+        --seen-cutoff 2026-12-02T14:00 --seen-cutoff 2026-12-07T17:00 --out-tag s38_review100_<date>
+    uv run python scripts/verify_s38_demo_vs_passport.py --stage placebo --first-n 100 --placebo-rows <v2 rows.json>
 
 The closed S38 demo trades (``demo_trade``, read over a ``mode=ro`` connection: nothing is written) closed before
 ``--cutoff`` are grouped by their ``version`` tag (untagged: the epoch of the open time, ``s12_demo_audit.traded_version``
@@ -45,10 +51,12 @@ from typing import Any
 
 import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
 import demo_vs_backtest as dvb  # scripts/demo_vs_backtest.py: read-only loaders, paged venue fetch, turnover
+import verify_demo_vs_placebo as vp  # protocol v2 deltas and rows (stage placebo of the S38 review)
 import verify_s12_demo_vs_passport as v12  # loader by status, candle caches, clustered stat and its format
 
-from tradedesk.analytics import demo_shadow
+from tradedesk.analytics import demo_shadow, gold_tokens
 from tradedesk.analytics import s12_demo_audit as audit
+from tradedesk.analytics import s38_demo_review as s38r
 from tradedesk.analytics.demo_vs_backtest import TURNOVER_GROUPS, Replay
 from tradedesk.config import Settings
 from tradedesk.core.envelope import Builder
@@ -341,12 +349,19 @@ def smoke(db: str, cutoff_ms: int, cache: Path, venue: str, now_ms: int | None =
     return 0
 
 
-def band_tail(s: dict[str, Any]) -> str:
-    """`` -> <band verdict>`` for a group of at least BAND_N trades, else empty: the passport band is defined for n = 30."""
-    return f" -> {audit.band_verdict(s['mean'], PASSPORT)}" if s.get("n", 0) >= BAND_N else ""
+REVIEW_BAND_NOTE = " (смуга n 30, не рішення перегляду; рішення — розділ «Перегляд S38»)"
 
 
-def passport_lines(s: dict[str, Any]) -> list[str]:
+def band_tail(s: dict[str, Any], review: bool = False) -> str:
+    """`` -> <band verdict>`` for a group of at least BAND_N trades, else empty: the passport band is defined for n = 30.
+
+    ``review`` (a --first-n run): the n = 30 marker is labelled as not the review's decision (that one uses the n 100 bands)."""
+    if s.get("n", 0) < BAND_N:
+        return ""
+    return f" -> {audit.band_verdict(s['mean'], PASSPORT)}{REVIEW_BAND_NOTE if review else ''}"
+
+
+def passport_lines(s: dict[str, Any], review: bool = False) -> list[str]:
     """The comparison of one group's stat with the setup's passport (band of 30, rescaled band, demo minus OOS).
 
     The band verdict (✓ / ≈ / ✗) is printed only for n >= BAND_N; a smaller group gets a neutral line instead."""
@@ -356,7 +371,7 @@ def passport_lines(s: dict[str, Any]) -> list[str]:
     diff = f"{s['mean'] - pp.oos_mean:+.3f} [{ci[0] - pp.oos_mean:+.3f}; {ci[1] - pp.oos_mean:+.3f}]" if ci else "—"
     out = [
         f"    паспорт {SETUP} OOS {pp.oos_mean:+.3f} [{pp.oos_ci[0]:+.3f}; {pp.oos_ci[1]:+.3f}]; смуга n=30 i.i.d. [{pp.band_iid[0]:+.3f}; "
-        f"{pp.band_iid[2]:+.3f}], ковзна [{pp.band_sliding[0]:+.3f}; {pp.band_sliding[2]:+.3f}]{band_tail(s)}; "
+        f"{pp.band_iid[2]:+.3f}], ковзна [{pp.band_sliding[0]:+.3f}; {pp.band_sliding[2]:+.3f}]{band_tail(s, review)}; "
         f"на n={s['n']} (описово) [{lo:+.3f}; {hi:+.3f}]; демо − OOS {diff}"
     ]
     if s["n"] < BAND_N:
@@ -364,9 +379,196 @@ def passport_lines(s: dict[str, Any]) -> list[str]:
     return out
 
 
+def ts_txt(ms: int) -> str:
+    return f"{datetime.fromtimestamp(int(ms) / 1000, UTC):%Y-%m-%d %H:%M:%S}"
+
+
+def bounds_txt(bounds: tuple[int, ...]) -> list[str]:
+    return [f"{datetime.fromtimestamp(b / 1000, UTC):%Y-%m-%d %H:%M}" for b in bounds]
+
+
+def review_population(db: str, now_ms: int) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Every S38 trade closed before ``now_ms`` (classified by version) and the status groups as at ``now_ms``."""
+    g = at_cutoff(v12.load_s12(db, now_ms, SETUP), now_ms)
+    return classify(g["closed"], now_ms), g
+
+
+def segment_counts(rows: list[dict[str, Any]], bounds: tuple[int, ...]) -> str:
+    labels = s38r.segment_labels(bounds_txt(bounds))
+    c = Counter(s38r.segment(int(r["closed_ts"]), bounds) for r in rows)
+    return "; ".join(f"{lab}: {c.get(i, 0)}" for i, lab in enumerate(labels))
+
+
+def smoke_first_n(db: str, n: int, bounds: tuple[int, ...] = (), now_ms: int | None = None) -> int:
+    """The S38 review sample now: counts, dates, the n-th trade and the hash once it is closed. No network, no R."""
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    closed, g = review_population(db, now)
+    with_r = [r for r in closed if r.get("r_multiple") is not None]
+    gold = s38r.gold_rows(closed, now + 1)
+    pop = [r for r in closed if s38r.in_review(r)]
+    smp = s38r.sample(closed, n)
+    print(f"{SETUP} review on the first {n} v5 trades without gold (counts only, no R); now {ts_txt(now)} UTC; DB mode=ro")
+    print(
+        f"closed with R: {len(with_r)}; versions {sorted(Counter((r['ver'], r['ver_src']) for r in with_r).items())}; "
+        f"missed {len(g['missed'])}; open {len(g['open'])}; orphaned {len(g['orphaned'])}; other {len(g['other'])}"
+    )
+    gc = Counter(gold_tokens.base_of(r["symbol"]) for r in gold)
+    print(
+        f"gold v5 closed with R: {len(gold)} (PAXG {gc.get('PAXG', 0)}, XAUT {gc.get('XAUT', 0)}); "
+        f"closes {[(gold_tokens.base_of(r['symbol']), ts_txt(int(r['closed_ts']))) for r in gold]}"
+    )
+    print(f"closed with R, not v5: {sum(r['ver'] != s38r.VERSION for r in with_r)}")
+    print(f"review population (v5 without gold): {len(pop)}; versions {sorted(Counter((r['ver'], r['ver_src']) for r in pop).items())}")
+    if len(smp) < n:
+        print(f"n < {n}: {len(smp)} closed, бракує {n - len(smp)}; the {n}-th trade is not closed yet (--stage run refuses until it is)")
+    else:
+        h = smp[n - 1]
+        hm = int(h["closed_ts"])
+        print(
+            f"the {n}-th: closed {ts_txt(hm)} UTC, {gold_tokens.base_of(h['symbol'])}, link_id {h['link_id']}; "
+            f"trades on its close ms {s38r.ties_at(closed, hm)}; sample hash {s38r.sample_hash(smp)}; cutoff {hm + 1}"
+        )
+    if smp:
+        print(f"sample: first closed {ts_txt(int(smp[0]['closed_ts']))}, last closed {ts_txt(int(smp[-1]['closed_ts']))} UTC")
+        if bounds:
+            print(f"sample closes by the earlier looks: {segment_counts(smp, bounds)}")
+        print(
+            f"sample: signal days {len({s38r.signal_day(r) for r in smp})}; symbols {len({r['symbol'] for r in smp})}; "
+            f"entry kinds {dict(Counter(str(r.get('entry_kind')) for r in smp))}; "
+            f"signal on {s38r.KNOWN_DAY}: {sum(s38r.signal_day(r) == s38r.KNOWN_DAY for r in smp)}"
+        )
+    print(f"peak RSS {cmn.rss_mb():.0f} MB")
+    return 0
+
+
+def run_first_n(db: str, n: int, cache: Path, venue: str, tag: str, bounds: tuple[int, ...] = (), now_ms: int | None = None) -> int:
+    """The registered review: the cutoff is the n-th close + 1 ms; refuses (exit 2, no R) while fewer than n are closed."""
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    closed, _ = review_population(db, now)
+    smp = s38r.sample(closed, n)
+    cut = s38r.effective_cutoff(smp, n)
+    if cut is None:
+        print(f"refused: n < {n} ({len(smp)} closed v5 trades without gold, бракує {n - len(smp)}); the run waits for the {n}-th close")
+        return 2
+    return run(
+        db,
+        cut,
+        cache,
+        venue,
+        tag,
+        now_ms=now,
+        seen_ms=bounds[-1] if bounds else None,
+        seen_bounds=bounds or None,
+        review_n=n,
+        review_hash=s38r.sample_hash(smp),
+    )
+
+
+def review_lines(rows: list[dict[str, Any]], review: dict[str, Any], n: int) -> list[str]:
+    """The registered rows of the S38 review: the decision on the first ``n`` without gold and the descriptive rows."""
+    stat, fmt = v12.stat, v12.fmt
+    smp, gold, outside = review["sample"], review["gold"], review["outside"]
+    h = smp[n - 1]
+    hm = int(h["closed_ts"])
+    out = [f"## Перегляд {SETUP} на перших {n} угодах v5 без PAXG / XAUT (Q-20261112-1; рішення одноразове, пороги строгі)"]
+    out.append(
+        f"- вибірка: n {len(rows)}; сота: закрита {ts_txt(hm)} UTC, {gold_tokens.base_of(h['symbol'])}, link_id {h['link_id']}; "
+        f"угод на мілісекунді сотої {review['ties']}; хеш {s38r.sample_hash(smp)}; cutoff = сота + 1 мс"
+    )
+    # a review trade closed on the n-th's millisecond with a larger order_key is outside by the key, not by its version
+    tie = [r for r in outside if s38r.in_review(r) and int(r["closed_ts"]) == hm]
+    rest = [r for r in outside if not (s38r.in_review(r) and int(r["closed_ts"]) == hm)]
+    out.append(
+        f"- закриті < cutoff поза вибіркою: золото {len(gold)} {dict(Counter(gold_tokens.base_of(r['symbol']) for r in gold))}; "
+        f"нічия на мілісекунді сотої (v5 без золота, більший order_key) {len(tie)} {[str(r['link_id']) for r in tie]}; "
+        f"не v5 / без R {len(rest)} (версії {sorted(Counter((r['ver'], r['ver_src']) for r in rest).items())})"
+    )
+    s = stat(rows, "r_demo")
+    out.append(f"- усі {len(rows)} (основний рядок; R журналу, на ризик угоди, не на капітал): {fmt(s)}")
+    if s.get("n"):
+        mde = s38r.mde80(s.get("ci"))
+        out.append(
+            f"    рішення: {s38r.decision(s['mean'], s['n'])}; {s38r.band_label(s['mean'])}; смуга рішення "
+            f"[{s38r.FLOOR:+.3f}; {s38r.CEILING:+.3f}], i.i.d. [{s38r.BAND_IID_N100[0]:+.3f}; {s38r.BAND_IID_N100[1]:+.3f}]; "
+            f"MDE80 з кластерного CI {'—' if mde is None else f'{mde:.3f}'}"
+        )
+    variants, flagged = audit.r_variants(smp)
+    for name, pairs in variants.items():
+        sv = stat([dict(r, r_var=x) for r, x in pairs], "r_var")
+        tail = f" -> {s38r.decision(sv['mean'], sv['n'])}" if sv.get("n") else ""
+        out.append(f"- чутливість P&L «{name}»: {fmt(sv)}{tail}")
+    out.append(f"    позначених demo_pnl_check: {len(flagged)} (варіант «без позначених» має n < {n}: лише чутливість)")
+    gr = [dict(r, r_demo=float(r["r_multiple"])) for r in gold]
+    sw = stat(rows + gr, "r_demo")
+    dg = f"{sw['mean'] - s['mean']:+.3f}" if s.get("n") and sw.get("n") else "—"
+    out.append(
+        f"- з золотом (описово, вердикту не дає): {fmt(sw)}; Δ з − без {dg}; золото n {len(gr)}, "
+        f"Σ R {sum(float(r['r_demo']) for r in gr):+.2f}"
+    )
+    bd = s38r.best_day(rows)
+    share = "—" if bd.share is None else f"{bd.share:.0%}"
+    out.append(f"- днів сигналу {bd.n_days}; найкращий день {bd.day}: n {bd.n}, Σ R {bd.total:+.2f}, частка Σ R {n} угод {share}")
+    out.append(f"- без найкращого дня сигналу ({bd.day}; описово): {fmt(stat(bd.rest, 'r_demo'))}")
+    out.append(f"- без {s38r.KNOWN_DAY} (описово): {fmt(stat(s38r.without_day(rows), 'r_demo'))}")
+    return out
+
+
+def run_sample(run_rows: Path, n: int) -> tuple[list[str], str] | str:
+    """Link ids and hash of the review run's sample from its ``<tag>_rows.json``, or the reason to refuse."""
+    if not run_rows.is_file():
+        return f"{run_rows} not found: the placebo stage takes the sample of the review run (--stage run --first-n {n})"
+    data = json.loads(run_rows.read_text(encoding="utf-8"))
+    h = data.get("sample_hash")
+    if not h:
+        return f"{run_rows} has no sample_hash: not a --first-n review run, the sample cannot be checked"
+    if data.get("review_n") != n:
+        return f"{run_rows} is a review of n {data.get('review_n')}, not {n}"
+    ids = [str(r["link_id"]) for r in data.get("rows") or []]
+    if len(ids) != n or s38r.sample_hash([{"link_id": x} for x in ids]) != h:
+        return f"{run_rows}: its {len(ids)} rows do not give its sample_hash {h}"
+    return ids, str(h)
+
+
+def placebo_delta(db: str, n: int, path: Path, run_rows: Path, now_ms: int | None = None) -> int:
+    """«Δ на 100»: protocol v2 placebo rows of the review run's sample only (by link_id), and the whole v2 window beside it.
+
+    The sample is the one of the run (``run_rows`` = its ``<tag>_rows.json``); the sample rebuilt from the DB now must
+    have the same hash, else the stage refuses (exit 2) and lists the difference: a sync that wrote or moved a
+    ``closed_ts`` after the run must be named in the report, not silently change «Δ на 100»."""
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    got = run_sample(run_rows, n)
+    if isinstance(got, str):
+        print(f"refused: {got}")
+        return 2
+    ids, run_hash = got
+    closed, _ = review_population(db, now)
+    smp = s38r.sample(closed, n)
+    db_hash = s38r.sample_hash(smp)
+    if db_hash != run_hash:
+        only_run, only_db = s38r.link_diff(ids, [str(r["link_id"]) for r in smp])
+        print(
+            f"refused: the sample changed since the run: run hash {run_hash} != DB hash {db_hash} (DB sample n {len(smp)}); "
+            f"only in the run {only_run}; only in the DB now {only_db}"
+        )
+        return 2
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("protocol") != "v2":
+        print(f"refused: {path} is not a protocol v2 rows.json")
+        return 2
+    rows = [r for r in data["rows"] if r.get("setup") == SETUP]
+    kept, miss = s38r.filter_by_link(rows, ids)
+    print(
+        f"{SETUP} review placebo (protocol v2, K {vp.K_WIDE}, {data.get('signal_before')}); sample of {run_rows.name}, "
+        f"hash {run_hash} (= DB now); sample rows in rows.json {len(kept)} / {n}; missing {miss[:10]}"
+    )
+    print(vp.line_v2(f"Δ на {n} (вибірка, за link_id)", vp.deltas(kept, vp.K_WIDE))[0])
+    print(vp.line_v2(f"усе вікно v2 {SETUP}", vp.deltas(rows, vp.K_WIDE))[0])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--stage", choices=("smoke", "run"), required=True)
+    ap.add_argument("--stage", choices=("smoke", "run", "placebo"), required=True)
     ap.add_argument("--db", default=dvb.DEFAULT_DB)
     ap.add_argument(
         "--cutoff", help="UTC YYYY-MM-DDTHH:MM; trades closed before it (required for run: the registered minute; smoke: this hour)"
@@ -375,10 +577,45 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE)
     ap.add_argument("--out-tag", default="s38", help="output names <tag>.txt / <tag>_rows.json in the cache dir")
     ap.add_argument("--setup", choices=sorted(SETUPS), default="S38", help="S38 (default); S39 / S40 / S3 / S14 against their passports")
-    ap.add_argument("--seen-cutoff", help="UTC YYYY-MM-DDTHH:MM, the cutoff of an earlier comparison: trades closed after it get own rows")
+    ap.add_argument(
+        "--seen-cutoff",
+        action="append",
+        help="UTC YYYY-MM-DDTHH:MM, the cutoff of an earlier comparison (repeat for several looks): closes split by them get own rows",
+    )
+    ap.add_argument(
+        "--first-n",
+        type=int,
+        help=(
+            f"S38 review (Q-20261112-1): the first N = {s38r.REVIEW_N} closed v5 trades without gold replace --cutoff "
+            "(cutoff = N-th close + 1 ms); only the registered N is accepted"
+        ),
+    )
+    ap.add_argument("--placebo-rows", help="stage placebo: rows.json of verify_demo_vs_placebo.py protocol v2 (needs --first-n)")
+    ap.add_argument(
+        "--run-rows",
+        help="stage placebo: <tag>_rows.json of the review run (its link_id and sample_hash); default <cache-dir>/<out-tag>_rows.json",
+    )
     a = ap.parse_args(argv)
     configure(a.setup)
-    seen_ms = int(datetime.strptime(a.seen_cutoff, "%Y-%m-%dT%H:%M").replace(tzinfo=UTC).timestamp() * 1000) if a.seen_cutoff else None
+    bounds = tuple(sorted(v12.parse_utc(x) for x in a.seen_cutoff or ()))
+    seen_ms = bounds[-1] if bounds else None
+    if a.stage == "placebo" and (a.first_n is None or not a.placebo_rows):
+        ap.error("--stage placebo needs --first-n and --placebo-rows")
+    if a.first_n is not None:
+        if a.cutoff is not None:
+            ap.error("--first-n replaces --cutoff: give one of them")
+        if a.setup != "S38" or a.first_n != s38r.REVIEW_N:
+            ap.error(f"--first-n is registered for --setup S38 only, with N = {s38r.REVIEW_N} (the bands are for n 100)")
+        cache = Path(a.cache_dir).expanduser()
+        if a.stage == "smoke":
+            return smoke_first_n(a.db, a.first_n, bounds)
+        if a.stage == "placebo":
+            run_rows = Path(a.run_rows).expanduser() if a.run_rows else cache / f"{a.out_tag}_rows.json"
+            return placebo_delta(a.db, a.first_n, Path(a.placebo_rows).expanduser(), run_rows)
+        cache.mkdir(parents=True, exist_ok=True)
+        return run_first_n(a.db, a.first_n, cache, a.venue, a.out_tag, bounds)
+    if a.stage == "placebo":
+        ap.error("--stage placebo needs --first-n")
     if a.cutoff is None:
         if a.stage == "run":
             ap.error("--stage run needs --cutoff (the minute written in the registration)")
@@ -389,21 +626,56 @@ def main(argv: list[str] | None = None) -> int:
     cache.mkdir(parents=True, exist_ok=True)
     if a.stage == "smoke":
         return smoke(a.db, cutoff_ms, cache, a.venue, seen_ms=seen_ms)
+    if len(bounds) > 1:
+        return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, seen_bounds=bounds)
     return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms)
 
 
-def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_ms: int | None = None, seen_ms: int | None = None) -> int:
-    """The registered comparison: prints the report and writes ``<tag>.txt`` and ``<tag>_rows.json`` to ``cache``."""
+def run(  # noqa: PLR0912, PLR0915 - one linear report
+    db: str,
+    cutoff_ms: int,
+    cache: Path,
+    venue: str,
+    tag: str = "s38",
+    now_ms: int | None = None,
+    seen_ms: int | None = None,
+    seen_bounds: tuple[int, ...] | None = None,
+    review_n: int | None = None,
+    review_hash: str | None = None,
+) -> int:
+    """The registered comparison: prints the report and writes ``<tag>.txt`` and ``<tag>_rows.json`` to ``cache``.
+
+    ``review_n`` (the S38 review, ``run_first_n``): the sample is the first ``review_n`` v5 trades without gold closed
+    before the cutoff (``s38_demo_review.sample``); it must have the hash ``review_hash`` of the selection that set the
+    cutoff, else the run refuses (exit 2, no R). ``seen_bounds`` with two or more looks splits each group by them."""
     now = int(time.time() * 1000) if now_ms is None else now_ms
     g = at_cutoff(v12.load_s12(db, cutoff_ms, SETUP), cutoff_ms)  # open / other as at the cutoff: the counts repeat
     closed = classify(g["closed"], cutoff_ms)
+    review: dict[str, Any] | None = None
+    in_review = review_n is not None
+    if review_n is not None:
+        smp = s38r.sample(closed, review_n)
+        if len(smp) < review_n or (review_hash is not None and s38r.sample_hash(smp) != review_hash):
+            print(f"refused: the sample at the cutoff ({len(smp)}, hash {s38r.sample_hash(smp)}) differs from the selection {review_hash}")
+            return 2
+        ids = {str(r["link_id"]) for r in smp}
+        gold = s38r.gold_rows(closed, cutoff_ms)
+        gids = {str(r["link_id"]) for r in gold}
+        review = {
+            "sample": smp,
+            "gold": gold,
+            "outside": [r for r in closed if str(r["link_id"]) not in ids | gids],
+            "ties": s38r.ties_at(closed, int(smp[review_n - 1]["closed_ts"])),
+        }
+        closed = [dict(r) for r in smp]
     missed = classify(g["missed"], cutoff_ms)
     opened = classify(g["open"], cutoff_ms)
     orph = classify(g["orphaned"], cutoff_ms)
     reps, b = replay_rows(closed, venue, cache, now)
     rows: list[dict[str, Any]] = []
     for r, rp in zip(closed, reps, strict=True):
-        d = {**rp.as_dict(), **{k: r.get(k) for k in ("ver", "ver_src", "passport", "entry_kind", "exit_reason", "opened_ts", "closed_ts")}}
+        keys = ("link_id", "ver", "ver_src", "passport", "entry_kind", "exit_reason", "opened_ts", "closed_ts")
+        d = {**rp.as_dict(), **{k: r.get(k) for k in keys}}
         d.update(audit.exec_costs(r))
         rows.append(d)
     stat, fmt = v12.stat, v12.fmt
@@ -421,6 +693,9 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
     p(f"паспорт: {PASSPORT.source} ({PASSPORT.entry})")
     p(ref_band_line())
     p("")
+    if review is not None and review_n is not None:
+        L.extend(review_lines(rows, review, review_n))
+        p("")
     p(f"## Пункт 6: R демо (од. демо, на ризик угоди, не на капітал) проти паспорта {SETUP}")
     groups: dict[str, Any] = {}
     for ver, src in sorted({(r["ver"], r["ver_src"]) for r in rows}):
@@ -430,7 +705,13 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
             groups[f"{ver} разом (тег + без тегу)"] = lambda r, ver=ver: r["ver"] == ver
     groups[f"усі {len(rows)}"] = lambda r: True
     shown: dict[str, Any] = dict(groups)
-    if seen_ms is not None:
+    if seen_bounds is not None and len(seen_bounds) > 1:
+        # several earlier looks: each group split by them (seen at the first, seen at a later one, new), descriptive
+        labels = s38r.segment_labels(bounds_txt(seen_bounds))
+        for name, f in groups.items():
+            for i, lab in enumerate(labels):
+                shown[f"{name}: закриті {lab}"] = lambda r, f=f, i=i: f(r) and s38r.segment(int(r.get("closed_ts") or 0), seen_bounds) == i
+    elif seen_ms is not None:
         # a repeat comparison: the trades the earlier one saw (closed before --seen-cutoff) and the new ones, descriptive
         seen = f"{datetime.fromtimestamp(seen_ms / 1000, UTC):%Y-%m-%d %H:%M}"
         for name, f in groups.items():
@@ -442,7 +723,7 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
         p(f"- {name:<36} {fmt(s)}")
         pk = {r["passport"] for r in sub}
         if pk == {SETUP} and s.get("n"):
-            L.extend(passport_lines(s))
+            L.extend(passport_lines(s, in_review))
         elif s.get("n"):
             p(f"    паспорта для версій {sorted(str(x) for x in pk - {SETUP})} тут немає: з паспортом {SETUP} не звіряю")
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»,
@@ -455,7 +736,7 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
         s2 = stat([r for r in rows if f(r)] + oo, "r_demo")
         tail = ""
         if {r["passport"] for r in oo} == {SETUP} and s2.get("n"):
-            tail = band_tail(s2) or f"; n < {BAND_N}: смуга паспорта не застосовна"
+            tail = band_tail(s2, in_review) or f"; n < {BAND_N}: смуга паспорта не застосовна"
         p(f"- orphaned {name}: {len(oo)}; сценарій «закрито за стопом, −1R» (описово): {fmt(s2)}{tail}")
     # closed-only samples lean to fast exits while trades are open at the cutoff: the fully resolved cohort, descriptive
     coh, first = resolved_cohort([r for r in rows if r["passport"] == SETUP], [r for r in opened + orph if r["passport"] == SETUP])
@@ -475,7 +756,7 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
     no15 = stat([r for r in s38 if r.get("turnover_group") != "1to5m"], "r_demo")
     p(f"- без $1–5M (= ≥ $5M + < $1M + невідомий; описово)  {fmt(no15)}")
     if no15.get("n"):
-        L.extend(passport_lines(no15))
+        L.extend(passport_lines(no15, in_review))
     m15, m5 = (
         stat([r for r in s38 if r.get("turnover_group") == "1to5m"], "r_demo"),
         stat([r for r in s38 if r.get("turnover_group") == "ge5m"], "r_demo"),
@@ -611,7 +892,18 @@ def run(db: str, cutoff_ms: int, cache: Path, venue: str, tag: str = "s38", now_
     print(text, end="")
     (cache / f"{tag}.txt").write_text(text, encoding="utf-8")
     (cache / f"{tag}_rows.json").write_text(
-        json.dumps({"generated_ms": now, "cutoff_ms": cutoff_ms, "rows": rows}, default=str, ensure_ascii=False), encoding="utf-8"
+        json.dumps(
+            {
+                "generated_ms": now,
+                "cutoff_ms": cutoff_ms,
+                "review_n": review_n,
+                "sample_hash": s38r.sample_hash(review["sample"]) if review else None,
+                "rows": rows,
+            },
+            default=str,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
     )
     return 0
 

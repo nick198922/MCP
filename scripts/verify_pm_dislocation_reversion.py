@@ -22,7 +22,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import random
 import statistics
 import time
@@ -31,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from common_helpers import rss_mb
+from common_helpers import replace_text, rss_mb
 
 from tradedesk.analytics.pm_dislocation import (
     DAY_S,
@@ -69,9 +68,7 @@ SD_ASSUMED = 0.06
 
 def _write(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    replace_text(p, json.dumps(obj))  # temp <stem>.<PID>.<counter>.tmp, removed on error
 
 
 def _bad(p: Path) -> bool:

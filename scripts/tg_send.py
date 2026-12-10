@@ -44,13 +44,20 @@ def load_env(path: Path | None = None) -> dict[str, str]:
 
 
 def write_env(env: dict[str, str], path: Path | None = None) -> None:
-    """Rewrite the settings file atomically, readable by its owner only."""
+    """Rewrite the settings file atomically, readable by its owner only. The temp file (mode 0600 from creation) has a
+    name unique per process and call (``common_helpers.unique_tmp``) and is removed on error."""
+    import common_helpers as cmn  # noqa: PLC0415 - only this writer needs it; the senders import nothing new
+
     path = path or ENV_FILE
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.writelines(f"{k}={v}\n" for k, v in env.items())
-    os.replace(tmp, path)
+    tmp = cmn.unique_tmp(path)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(f"{k}={v}\n" for k, v in env.items())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def md_to_html(text: str) -> str:

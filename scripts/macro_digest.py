@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +24,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import common_helpers as cmn  # noqa: E402
 from tg_send import md_to_html, send  # noqa: E402
 
 from tradedesk.analytics.macro_calendar import build_macro_calendar  # noqa: E402
@@ -135,9 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
             keys = [*sent, *(event_key(e) for e in due)][-SENT_KEEP:]
-            tmp = sent_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(keys), encoding="utf-8")
-            os.replace(tmp, sent_path)
+            cmn.replace_text(sent_path, json.dumps(keys), encoding="utf-8")  # unique temp name, removed on error
         except OSError as e:
             print(f"could not save sent reminders: {e}", file=sys.stderr)
     return 0 if ok else 1

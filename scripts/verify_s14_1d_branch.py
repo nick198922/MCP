@@ -127,10 +127,9 @@ def band_doc(rows: dict[str, Any], check: dict[str, Any], made: str) -> dict[str
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Write through a temp file in the same directory and ``replace``: a cut-off write never leaves a half file."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    """Write through a temp file in the same directory and ``replace``: a cut-off write never leaves a half file (temp
+    name unique per process and call, removed on error: ``cmn.replace_text``)."""
+    cmn.replace_text(path, text, encoding="utf-8")
 
 
 def stage_band(

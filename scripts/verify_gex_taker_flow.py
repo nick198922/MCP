@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import rss_mb, unique_tmp
 
 from tradedesk.analytics.alt_downside_beta import ols_hac
 from tradedesk.analytics.gex_flow import (
@@ -180,9 +180,13 @@ async def stage_gap(cache: Path) -> None:
             cur = nxt if nxt > cur else cur + 1
             if pages % 25 == 0:
                 print(f"  gap pages {pages}, prints {len(out)}, {time.perf_counter() - t_start:.0f}s", flush=True)
-        tmp = cache / "gap_trades.json.gz.part"
-        tmp.write_bytes(gzip.compress(json.dumps(out).encode(), 6))
-        os.replace(tmp, cache / "gap_trades.json.gz")
+        tmp = unique_tmp(cache / "gap_trades.json.gz", ".part")  # per process and call, removed on error
+        try:
+            tmp.write_bytes(gzip.compress(json.dumps(out).encode(), 6))
+            os.replace(tmp, cache / "gap_trades.json.gz")
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         print(f"gap prints {len(out)} in {pages} pages", flush=True)
     finally:
         await rt.aclose()

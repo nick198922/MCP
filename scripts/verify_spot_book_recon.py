@@ -37,7 +37,6 @@ import argparse
 import asyncio
 import json
 import math
-import os
 import sqlite3
 import sys
 import time
@@ -45,6 +44,8 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
 
 from tradedesk.analytics.book_walls import MINUTE_MS, VIEW_MARGIN, DiffSequencer
 from tradedesk.analytics.spot_book_history import FOLD_VERSION, USD_BANDS, USD_KEYS, Event, SpotBookFold, in_time_order, iter_events
@@ -333,9 +334,7 @@ def hour_path(out: Path, symbol: str, h: datetime) -> Path:
 
 def write_json(path: Path, doc: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(path.name + ".part")
-    part.write_text(json.dumps(doc, separators=(",", ":")))
-    os.replace(part, path)
+    cmn.replace_text(path, json.dumps(doc, separators=(",", ":")), suffix=".part")  # unique temp name, removed on error
 
 
 def clock_offsets(path: Path) -> dict[str, Any]:

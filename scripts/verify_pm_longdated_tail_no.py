@@ -20,7 +20,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import random
 import statistics
 import time
@@ -30,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from common_helpers import needs_fetch as _needs_fetch  # an error file of any size is fetched again (item 561)
-from common_helpers import rss_mb
+from common_helpers import replace_text, rss_mb
 
 from tradedesk.analytics.pm_calibration import HOUR_S, mde
 from tradedesk.analytics.pm_longdated import (
@@ -66,9 +65,7 @@ G1_MIN, G2_MIN, G3_MAX = 3000, 0.70, 0.02
 
 def _write(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    replace_text(p, json.dumps(obj))  # temp <stem>.<PID>.<counter>.tmp, removed on error
 
 
 async def _retry(coro_fn, what: str, tries: int = 5):  # noqa: ANN001, ANN202

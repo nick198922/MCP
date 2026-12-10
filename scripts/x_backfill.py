@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common_helpers as cmn  # noqa: E402
 from tg_send import load_env  # noqa: E402
 
 API = "https://api.twitterapi.io/twitter/tweet/advanced_search"
@@ -224,9 +225,7 @@ def load(handle: str) -> dict[str, dict]:
 
 
 def _write(p: Path, text: str) -> None:
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(p)
+    cmn.replace_text(p, text, encoding="utf-8")  # unique temp name per process and call, removed on error
 
 
 def load_state(handle: str) -> dict[str, Any]:

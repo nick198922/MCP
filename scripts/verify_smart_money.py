@@ -94,10 +94,14 @@ def open_db(db: str | None, cache: Path) -> sqlite3.Connection:
     if src.suffix == ".gz":
         dst = cache / src.name[: -len(".gz")]
         if not dst.exists():
-            tmp = dst.with_suffix(".part")
-            with gzip.open(src) as f, open(tmp, "wb") as g:
-                shutil.copyfileobj(f, g, 1 << 20)
-            tmp.rename(dst)
+            tmp = cmn.unique_tmp(dst, ".part")  # per process and call: two runs never share a half-copied file
+            try:
+                with gzip.open(src) as f, open(tmp, "wb") as g:
+                    shutil.copyfileobj(f, g, 1 << 20)
+                tmp.replace(dst)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         src = dst
     emit(f"db: {src}")
     return cmn.connect_ro(src)

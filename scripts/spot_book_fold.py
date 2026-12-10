@@ -41,12 +41,13 @@ import argparse
 import asyncio
 import fcntl
 import json
-import os
 import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
 
 from tradedesk.analytics.book_walls import FULL_BOOK_KEEP
 from tradedesk.analytics.spot_book_history import FOLD_VERSION, WARM_MS, SpotBookFold
@@ -71,9 +72,7 @@ def out_path(out: Path, symbol: str, h: datetime) -> Path:
 
 def write_json(path: Path, doc: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(path.name + ".part")
-    part.write_text(json.dumps(doc, separators=(",", ":")))
-    os.replace(part, path)
+    cmn.replace_text(path, json.dumps(doc, separators=(",", ":")), suffix=".part")  # unique temp name, removed on error
 
 
 def fold_params(args: argparse.Namespace) -> dict[str, Any]:

@@ -547,6 +547,18 @@ def test_s14_band_file_written_by_the_band_stage_is_read_back(tmp_path, s14):
     )
 
 
+@pytest.mark.parametrize(
+    ("days", "shown"),
+    [(20, "20"), ({"n": 20}, "?"), ("20 днів", "?"), (True, "?"), (20.0, "?"), (None, "?")],
+)
+def test_s14_band_days_printed_only_when_an_int(tmp_path, s14, days, shown):
+    """Item 607 (review s14-run-rows, п. 11): `days` of a foreign or edited band file is not printed as a dict or text."""
+    rows = {"1d шорти": {"r": BAND_R, "days": days}, "1d обидва боки": {"r": BAND_R + [0.0] * 5, "days": 22}}
+    out = mod.s14_branch_lines([_d1(i, "short") for i in range(3)], _band_file(tmp_path, rows=rows))
+    sh = next(x for x in out if x.startswith("    1d шорти"))
+    assert sh.startswith(f"    1d шорти (днів сигналу паспорта {shown}): n_факт 3; смуга n 30 з 40")
+
+
 def test_s14_branch_caveat_and_flag_when_the_excess_sits_on_the_1d_branch(tmp_path, s14):
     """Review 10.12, пп. 4-5: main mean above the n 50 band and its wider CI above 0, «без 1d» inside the band with a CI
     holding 0 -> the A.4 caveat and the band flag (both band kinds named)."""

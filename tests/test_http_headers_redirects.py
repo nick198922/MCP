@@ -5,14 +5,18 @@ research scripts, review docs/reviews/2026-12-08-cryptohftdata-provider.md item 
 client built with ``follow_redirects=True`` follows only https redirects to public hosts (same review, item 6), never
 to a short IPv4 form (``127.1``), and at most ``MAX_REDIRECTS`` hops without retrying a redirect loop
 (docs/reviews/2026-12-09-review-leftovers-disk-fold.md, items 1-2). Nor to a local /etc/hosts name or a name that
-resolves to a non-global address (standing card item 600); the resolver is faked, no DNS query is made.
+resolves to a non-global address (standing card item 600); the resolver is faked, no DNS query is made. Such a
+client built without its own transport also checks the address at connect time (item 607, `_GuardedBackend`): the
+tests put httpcore's mock streams under it, so no socket is opened.
 """
 
 from __future__ import annotations
 
 import asyncio
 import socket
+import types
 
+import httpcore
 import httpx
 import pytest
 import zstandard  # noqa: F401  (installed in the dev extra: the case where httpx would add zstd)
@@ -62,6 +66,9 @@ async def test_accept_encoding_pinned_without_zstd():
         "https://127.1/x",  # short IPv4 forms: ipaddress does not parse them, the resolver does
         "https://2130706433/x",
         "https://0x7f000001/x",
+        "https://[::127.0.0.1]/x",  # IPv4 inside IPv6 forms that `is_global` passes (review 2026-12-09, item 4)
+        "https://[64:ff9b::7f00:1]/x",
+        "https://[2002:7f00:1::]/x",
     ],
 )
 async def test_redirect_to_unsafe_target_refused(location):
@@ -412,3 +419,269 @@ async def test_every_client_caps_redirects_also_after_aclose():
         await http.aclose()
         assert http._client.max_redirects == MAX_REDIRECTS  # the lazily re-created client keeps it
         await http.aclose()
+
+
+# --- connect-time address check (standing card item 607) ---------------------------------------------------------
+
+EXAMPLE_IP = "93.184.216.34"
+STORAGE_IP = "93.184.216.35"
+REDIRECT = b"HTTP/1.1 302 Found\r\nLocation: https://storage.example/obj\r\nContent-Length: 0\r\n\r\n"
+BODY = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nPAR1body"
+
+
+class _FakeNet(httpcore.AsyncNetworkBackend):
+    """Stands in for the socket layer under `_GuardedBackend`: records where each connection goes and answers from
+    canned HTTP/1.1 bytes per address (httpcore's mock stream; its start_tls is a no-op)."""
+
+    def __init__(self, answers: dict[str, bytes], unreachable: frozenset[str] = frozenset()) -> None:
+        self.answers = answers
+        self.unreachable = unreachable
+        self.connects: list[tuple[str, int]] = []
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):  # noqa: ASYNC109
+        self.connects.append((host, port))
+        if host in self.unreachable:
+            raise httpcore.ConnectError(f"unreachable {host}")
+        return httpcore.AsyncMockStream([self.answers[host]])
+
+    async def sleep(self, seconds: float) -> None:
+        pass
+
+
+def _seq_resolver(table: dict[str, list], asked: list[str]):
+    """Each name gives its answers in turn (the last one repeats); an exception in the list is raised instead."""
+
+    async def resolve(host: str, port: int) -> list[str]:
+        asked.append(host)
+        answers = table[host]
+        item = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(item, BaseException):
+            raise item
+        return list(item)
+
+    return resolve
+
+
+def _guarded_http(monkeypatch, net: _FakeNet, **kw) -> Http:
+    monkeypatch.setattr(http_mod, "_default_backend", lambda: net)
+    return Http("test", "https://example.test", follow_redirects=True, backoff_base=0.0, **kw)
+
+
+@pytest.mark.parametrize(
+    "addr",
+    ["127.0.0.1", "10.0.0.1", "0.0.0.0", "::1", "::", "fe80::1%eth0", "::ffff:127.0.0.1", "::127.0.0.1",
+     "64:ff9b::7f00:1", "64:ff9b::a00:1", "2002:7f00:1::", "2002:a00:1::1", "not-an-ip"],
+)  # fmt: skip
+def test_non_global_forms(addr):
+    assert http_mod._non_global(addr)
+
+
+@pytest.mark.parametrize("addr", [EXAMPLE_IP, "2606:2800::1", "64:ff9b::5db8:d822"])
+def test_global_forms(addr):
+    assert not http_mod._non_global(addr)
+
+
+async def test_guarded_backend_connects_to_the_address_it_checked(monkeypatch):
+    """The resolver answers a public address first and 127.0.0.1 next: the connection goes to the first answer, handed
+    down as an IP literal (no second lookup); the next connect looks up again and is refused."""
+    asked: list[str] = []
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [[STORAGE_IP], ["127.0.0.1"]]}, asked))
+    net = _FakeNet({STORAGE_IP: BODY})
+    backend = http_mod._GuardedBackend(net)
+    await backend.connect_tcp("storage.example", 443, timeout=5.0)
+    assert net.connects == [(STORAGE_IP, 443)] and asked == ["storage.example"]
+    with pytest.raises(http_mod._AddressRefused, match="non-global 127.0.0.1"):
+        await backend.connect_tcp("storage.example", 443, timeout=5.0)
+    assert net.connects == [(STORAGE_IP, 443)]
+
+
+@pytest.mark.parametrize("bad", ["::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "10.0.0.5"])
+async def test_guarded_backend_refuses_any_non_global_answer(bad, monkeypatch):
+    """One non-global address among public ones refuses the connection; nothing is opened."""
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [[STORAGE_IP, bad]]}, []))
+    net = _FakeNet({STORAGE_IP: BODY})
+    with pytest.raises(http_mod._AddressRefused, match="non-global"):
+        await http_mod._GuardedBackend(net).connect_tcp("storage.example", 443, timeout=5.0)
+    assert net.connects == []
+
+
+async def test_guarded_backend_tries_the_next_vetted_address(monkeypatch):
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [["2606:2800::1", STORAGE_IP]]}, []))
+    net = _FakeNet({STORAGE_IP: BODY}, unreachable=frozenset({"2606:2800::1"}))
+    await http_mod._GuardedBackend(net).connect_tcp("storage.example", 443, timeout=5.0)
+    assert net.connects == [("2606:2800::1", 443), (STORAGE_IP, 443)]
+
+
+class _BlackholeNet(_FakeNet):
+    """The first address hangs (an IPv6 route that drops packets): it waits the whole timeout it is given, then times
+    out. Records the timeout each attempt gets."""
+
+    def __init__(self, answers: dict[str, bytes], hanging: str) -> None:
+        super().__init__(answers)
+        self.hanging = hanging
+        self.timeouts: list[float | None] = []
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):  # noqa: ASYNC109
+        self.timeouts.append(timeout)
+        if host == self.hanging:
+            self.connects.append((host, port))
+            await asyncio.sleep(timeout)
+            raise httpcore.ConnectTimeout(f"timed out {host}")
+        return await super().connect_tcp(host, port, timeout, local_address, socket_options)
+
+
+async def test_guarded_backend_hanging_first_address_leaves_time_for_the_next(monkeypatch):
+    """Review 2026-12-10 item 1: an attempt that is not the last gets only its share of the connect timeout, so a
+    blackholed first address cannot eat it all and the next vetted address still connects."""
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [["2606:2800::1", STORAGE_IP]]}, []))
+    net = _BlackholeNet({STORAGE_IP: BODY}, hanging="2606:2800::1")
+    await http_mod._GuardedBackend(net).connect_tcp("storage.example", 443, timeout=1.0)
+    assert net.connects == [("2606:2800::1", 443), (STORAGE_IP, 443)]
+    first, second = net.timeouts
+    assert first == pytest.approx(0.5, abs=0.05) and second > 0.3
+
+
+async def test_guarded_backend_alternates_address_families(monkeypatch):
+    """RFC 8305 order: families alternate starting with the resolver's first answer, so one broken family (say IPv6
+    with 8 AAAA records ahead of the A record) costs one attempt before the other family is tried, not all of them."""
+    v6 = [f"2606:2800::{i}" for i in range(1, 4)]
+    v4 = [STORAGE_IP, EXAMPLE_IP]
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [[*v6, *v4]]}, []))
+    net = _FakeNet({}, unreachable=frozenset([*v6, *v4]))
+    with pytest.raises(httpcore.ConnectError):
+        await http_mod._GuardedBackend(net).connect_tcp("storage.example", 443, timeout=5.0)
+    assert [h for h, _ in net.connects] == [v6[0], v4[0], v6[1], v4[1], v6[2]]
+
+
+async def test_guarded_backend_resolver_failure_is_a_connect_error(monkeypatch):
+    """A failed, empty or slow lookup never lets the connection through: httpcore's connect errors, nothing opened."""
+    net = _FakeNet({})
+    backend = http_mod._GuardedBackend(net)
+    fail = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [fail]}, []))
+    with pytest.raises(httpcore.ConnectError, match="resolving storage.example failed"):
+        await backend.connect_tcp("storage.example", 443, timeout=5.0)
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"storage.example": [[]]}, []))
+    with pytest.raises(httpcore.ConnectError, match="no address"):
+        await backend.connect_tcp("storage.example", 443, timeout=5.0)
+
+    async def slow(host: str, port: int) -> list[str]:
+        await asyncio.sleep(10)
+        return [STORAGE_IP]
+
+    monkeypatch.setattr(http_mod, "_resolve", slow)
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend.connect_tcp("storage.example", 443, timeout=0.01)
+    assert net.connects == []
+
+
+async def test_rebinding_between_hook_and_connect_refused(monkeypatch):
+    """DNS rebinding end to end: the redirect hook sees a public address, the connect a moment later gets 127.0.0.1.
+    The hop is refused at connect time: backend_error, no retry, no connection to the loopback."""
+    asked: list[str] = []
+    table = {"example.test": [[EXAMPLE_IP]], "storage.example": [[STORAGE_IP], ["127.0.0.1"]]}
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver(table, asked))
+    net = _FakeNet({EXAMPLE_IP: REDIRECT, STORAGE_IP: BODY})
+    health = HealthRegistry()
+    http = _guarded_http(monkeypatch, net, retries=2, health=health)
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "backend_error" and "resolves to non-global 127.0.0.1" in e.value.detail
+    assert net.connects == [(EXAMPLE_IP, 443)]
+    assert asked == ["example.test", "storage.example", "storage.example"]  # connect, hook, connect: not retried
+    p = health.snapshot()["providers"]["test"]
+    assert p["failures"] == 1 and p["last_reason"] == "backend_error"
+    await http.aclose()
+
+
+async def test_hook_lookup_failure_then_loopback_at_connect_refused(monkeypatch):
+    """The fail-open twin: the hook's lookup fails (not a refusal there), the connect-time lookup gives 127.0.0.1."""
+    fail = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+    table = {"example.test": [[EXAMPLE_IP]], "storage.example": [fail, ["127.0.0.1"]]}
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver(table, []))
+    net = _FakeNet({EXAMPLE_IP: REDIRECT, STORAGE_IP: BODY})
+    http = _guarded_http(monkeypatch, net)
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "backend_error" and "non-global 127.0.0.1" in e.value.detail
+    assert net.connects == [(EXAMPLE_IP, 443)]
+    await http.aclose()
+
+
+async def test_lookup_failure_at_connect_does_not_let_the_hop_through(monkeypatch):
+    """The name never resolves: the hook lets the hop go (fail-open there), the connect does not; network error."""
+    fail = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver({"example.test": [[EXAMPLE_IP]], "storage.example": [fail]}, []))
+    net = _FakeNet({EXAMPLE_IP: REDIRECT, STORAGE_IP: BODY})
+    http = _guarded_http(monkeypatch, net, retries=0)
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "network" and "resolving storage.example failed" in e.value.detail
+    assert net.connects == [(EXAMPLE_IP, 443)]
+    await http.aclose()
+
+
+async def test_guarded_client_follows_public_redirect(monkeypatch):
+    table = {"example.test": [[EXAMPLE_IP]], "storage.example": [[STORAGE_IP]]}
+    monkeypatch.setattr(http_mod, "_resolve", _seq_resolver(table, []))
+    net = _FakeNet({EXAMPLE_IP: REDIRECT, STORAGE_IP: BODY})
+    http = _guarded_http(monkeypatch, net)
+    assert (await http.get_bytes("/download")).data == b"PAR1body"
+    assert net.connects == [(EXAMPLE_IP, 443), (STORAGE_IP, 443)]
+    await http.aclose()
+
+
+async def test_only_redirect_clients_without_own_transport_are_guarded():
+    """`_GuardedBackend` sits under httpx's pool of a redirect-following client (also after aclose) and is what each
+    new connection of that pool gets; a rename of the private attributes fails as `config` instead (next test), and the
+    end-to-end tests above fail if the backend stops being used. A client without redirects, or with its own transport,
+    is untouched."""
+    guarded = Http("test", "https://example.test", follow_redirects=True)
+    for _ in range(2):
+        transport = guarded._client._transport
+        assert isinstance(transport, httpx.AsyncHTTPTransport)
+        assert isinstance(transport._pool._network_backend, http_mod._GuardedBackend)
+        conn = transport._pool.create_connection(httpcore.Origin(b"https", b"example.test", 443))
+        assert conn._network_backend is transport._pool._network_backend
+        await guarded.aclose()
+    assert guarded._client_args["transport"] is None  # a fresh guarded transport per client, none kept in the args
+    plain = Http("test", "https://example.test")
+    assert not isinstance(plain._client._transport._pool._network_backend, http_mod._GuardedBackend)
+    await plain.aclose()
+    mock = httpx.MockTransport(lambda r: httpx.Response(200))
+    own = Http("test", "https://example.test", transport=mock, follow_redirects=True)
+    assert own._client._transport is mock
+    await own.aclose()
+
+
+class _NoPoolTransport(httpx.AsyncHTTPTransport):
+    """An httpx that renamed `_pool`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        del self._pool
+
+
+class _RenamedBackendTransport(httpx.AsyncHTTPTransport):
+    """An httpcore whose pool renamed `_network_backend`: setting the old name would silently add an unread attribute."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pool = types.SimpleNamespace(network_backend=None)
+
+
+@pytest.mark.parametrize("transport_cls", [_NoPoolTransport, _RenamedBackendTransport])
+async def test_guard_that_cannot_be_installed_fails_as_config(transport_cls, monkeypatch):
+    """Review 2026-12-10 item 3: an httpx/httpcore upgrade that renames the private attributes is a `config`
+    ProviderError (recorded in health once, no retry, no client built), never an AttributeError out of `Http` and never
+    an unguarded client."""
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", transport_cls)
+    health = HealthRegistry()
+    http = Http("test", "https://example.test", follow_redirects=True, retries=2, backoff_base=0.0, health=health)
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "config" and "_pool._network_backend" in e.value.detail
+    assert http._client_obj is None
+    p = health.snapshot()["providers"]["test"]
+    assert p["failures"] == 1 and p["last_reason"] == "config"
+    await http.aclose()

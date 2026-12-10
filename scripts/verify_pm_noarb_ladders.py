@@ -95,24 +95,27 @@ def fingerprint(con: sqlite3.Connection) -> dict[str, Any]:
 def extract(src: str | Path, dst: Path) -> dict[str, Any]:
     """Copy the whitelisted columns of the registered window from ``src`` (read-only, guarded) into ``dst``."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(".tmp")
-    tmp.unlink(missing_ok=True)
-    a = guard(cmn.connect_ro(src, timeout=30))
-    b = sqlite3.connect(tmp)
+    tmp = cmn.unique_tmp(dst)  # per process and call: two extracts into one dst never share a temp file
     try:
-        b.execute(f"CREATE TABLE {TABLE} ({', '.join(COLUMNS)}, PRIMARY KEY (ts, market_id))")
-        b.execute(f"CREATE TABLE {META} (key TEXT PRIMARY KEY, value TEXT)")
-        cur = a.execute(SQL_ROWS, (T_START, T_END))
-        while chunk := cur.fetchmany(20_000):
-            b.executemany(f"INSERT INTO {TABLE} VALUES ({', '.join('?' * len(COLUMNS))})", chunk)
-        b.commit()
-        fp = fingerprint(b)  # of the copy that the stages read
-        b.executemany(f"INSERT INTO {META} VALUES (?, ?)", [(k, str(v)) for k, v in fp.items()] + [("src", str(src))])
-        b.commit()
-    finally:
-        a.close()
-        b.close()
-    tmp.replace(dst)
+        a = guard(cmn.connect_ro(src, timeout=30))
+        b = sqlite3.connect(tmp)
+        try:
+            b.execute(f"CREATE TABLE {TABLE} ({', '.join(COLUMNS)}, PRIMARY KEY (ts, market_id))")
+            b.execute(f"CREATE TABLE {META} (key TEXT PRIMARY KEY, value TEXT)")
+            cur = a.execute(SQL_ROWS, (T_START, T_END))
+            while chunk := cur.fetchmany(20_000):
+                b.executemany(f"INSERT INTO {TABLE} VALUES ({', '.join('?' * len(COLUMNS))})", chunk)
+            b.commit()
+            fp = fingerprint(b)  # of the copy that the stages read
+            b.executemany(f"INSERT INTO {META} VALUES (?, ?)", [(k, str(v)) for k, v in fp.items()] + [("src", str(src))])
+            b.commit()
+        finally:
+            a.close()
+            b.close()
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # unique names would otherwise pile up
+        raise
     return fp
 
 

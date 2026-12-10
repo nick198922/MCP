@@ -28,6 +28,8 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
+
 from tradedesk.analytics.pm_threshold import (
     HOUR_S,
     bootstrap_mean,
@@ -168,9 +170,7 @@ async def _retry(coro_fn, what: str, tries: int = 5):  # noqa: ANN001, ANN202
 
 
 def _write(p: Path, obj: Any) -> None:
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps(obj))  # JSON with spaces and no mkdir, unlike cmn.write_json: bytes as they were
 
 
 # ----------------------------------------------------------------------------- stage: semantics (condition 2)

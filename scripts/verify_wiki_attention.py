@@ -36,6 +36,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
+
 from tradedesk.analytics.funding_crowding import Bars, newey_west_se
 from tradedesk.analytics.wiki_attention import (
     QUINTILE_Z_GAP,
@@ -279,9 +281,7 @@ def rd(p: Path) -> Any:
 
 def wr(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps(obj, separators=(",", ":"), ensure_ascii=False))  # not ASCII-escaped: bytes as were
 
 
 def rss_mb() -> float:

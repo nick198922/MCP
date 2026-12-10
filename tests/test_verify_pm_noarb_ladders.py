@@ -90,6 +90,32 @@ def test_extract_copies_only_the_window_and_whitelist(src, tmp_path):
     assert M.fingerprint(M.open_extract(dst)) == fp  # the stages see the same identity as the extract wrote
 
 
+def test_extract_temp_name_is_unique_and_removed_on_error(src, tmp_path, monkeypatch):
+    # item 602: was dst.with_suffix(".tmp"), one temp SQLite file for every process extracting into dst
+    seen = []
+    real = Path.replace
+
+    def spy(self, target):
+        seen.append(self.name)
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "replace", spy)
+    monkeypatch.setattr(M.cmn.os, "getpid", lambda: 4242)
+    dst = tmp_path / "c" / "rows.sqlite"
+    fp = M.extract(src, dst)
+    assert M.extract(src, dst) == fp  # the same rows, the same identity
+    assert len(seen) == 2 and seen[0] != seen[1] and all(n.startswith("rows.4242.") and n.endswith(".tmp") for n in seen)
+    assert [f.name for f in dst.parent.iterdir()] == ["rows.sqlite"]
+
+    def boom(con):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(M, "fingerprint", boom)  # fails after the temp copy is written
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        M.extract(src, dst)
+    assert [f.name for f in dst.parent.iterdir()] == ["rows.sqlite"]  # the old copy stays, no temp file left
+
+
 def test_count_then_violations(src, tmp_path):
     cache = tmp_path / "c"
     M.extract(src, cache / "rows.sqlite")

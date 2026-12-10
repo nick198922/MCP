@@ -79,12 +79,40 @@ UA = "Mozilla/5.0 (tradedesk channel watch)"
 TOPIC = "alerts"
 # `show` for the analyser: the system interpreter by absolute path (not looked up in PATH, whose first entry is
 # ~/.local/bin) on this clone's script, isolated from the env and cwd imports. DENIED keeps the analyser from editing
-# either the script's clone or ~/.local/bin.
+# either the script's clone or ~/.local (bin/ is first in PATH; USER_FILES' ~/.*/** and ~/.local/**).
 SHOW_CMD = f"/usr/bin/python3 -I {HERE / 'channel_watch.py'} show"
 SHOW_MAX_CHARS = 25_000  # the analyser's Bash output is cut at about 30 000 characters
 LIB_NAME_RE = re.compile(r"^LIB-[A-Za-z0-9_.-]+\.md$")
 DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")  # strict: dates are compared as strings
-USER_FILES = ("~/.gitconfig", "~/.config/git/**", "~/.bashrc", "~/.profile", "~/.config/systemd/**")
+# Edit / Write is allowed everywhere but DENIED (a rule scoped to docs/library would need a live `claude -p` probe of
+# how acceptEdits treats it, see docs/changes/2026-12-10-channel-watch-write-allowlist.md), so DENIED names the known
+# paths that run code or hold state outside the clones; the list is open (/tmp and the rest of / stay writable).
+# Every dotfile and dot-directory of the home (gitignore syntax, as Claude Code's Edit rules: ~/.gitconfig, the login
+# shells' files, ~/.ssh, ~/.config, ~/.local with bin/ first in PATH, ~/.cache with uv's packages, ~/.claude hooks,
+# ~/.tmux.conf, ~/.netrc, ...); ~/bin (the stock ~/.profile puts it in PATH); the agents' clone (their pytest runs its
+# conftest.py); the MCP server's state (the demo trader's database). WATCH_DIR must not be a dot path (test).
+# USER_LITERALS name the riskiest dot paths without a mask, as defence in depth in case Claude Code splits `~/.*` into
+# root and pattern differently than gitignore does (not yet probed live, item (5) of the probe in BACKLOG); they can
+# go once the probe confirms the mask.
+USER_LITERALS = (
+    "~/.gitconfig",
+    "~/.git-credentials",
+    "~/.bashrc",
+    "~/.profile",
+    "~/.bash_profile",
+    "~/.bash_login",
+    "~/.bash_logout",
+    "~/.netrc",
+    "~/.tmux.conf",
+    "~/.claude.json",
+    "~/.ssh/**",
+    "~/.config/**",
+    "~/.local/**",
+    "~/.cache/**",
+    "~/.claude/**",
+    "~/.gnupg/**",
+)
+USER_FILES = ("~/.*", "~/.*/**", *USER_LITERALS, "~/bin/**", "~/tradedesk-agents/**", "//var/lib/tradedesk-mcp/**")
 # The only Bash rule is SHOW_CMD. No cp / mkdir: a prefix rule does not limit their paths (a secret copied into
 # docs/library, a file of the user's overwritten); the pictures an item references are copied by the script after the
 # analyser (copy_pictures). No head / wc / ls either: the Read denies below are rules for the file tools, not for a
@@ -109,13 +137,17 @@ DENIED = [
     # the script SHOW_CMD runs and its imports (HERE)
     f"Edit(/{REPO_DIR}/**)",
     f"Write(/{REPO_DIR}/**)",
-    "Edit(~/.local/bin/**)",
-    "Write(~/.local/bin/**)",
-    # the watch clone's .git/, where the script runs git after the analyser (see GIT_SAFE and prepare_clone)
-    f"Edit(/{WATCH_DIR}/.git/**)",
-    f"Write(/{WATCH_DIR}/.git/**)",
-    # what git reads besides the clone's .git/ (filter.*, gpg.program, credential.helper, core.sshCommand) and what
-    # runs on the next login or as a user unit
+    # the watch clone's .git/, where the script runs git after the analyser (see GIT_SAFE and prepare_clone), and its
+    # Claude Code project settings (whether a session rereads a changed permissions.allow is not known)
+    *(f"{tool}(/{WATCH_DIR}/{p})" for p in (".git/**", ".claude/**", ".mcp.json") for tool in ("Edit", "Write")),
+    # the owner's private tree (courses, channel exports, the channels' live/ state), which the analyser only reads; the
+    # watch clone's docs/library/courses is a tracked symlink into it, so the rule names it too
+    *(
+        f"{tool}(/{p}/**)"
+        for p in (PRIVATE, HOME / "private", WATCH_DIR / "docs" / "library" / "courses")  # a duplicate rule is harmless
+        for tool in ("Edit", "Write")
+    ),
+    # what runs code or holds state outside the clones (USER_FILES)
     *(f"{tool}({path})" for path in USER_FILES for tool in ("Edit", "Write")),
 ]
 KEEP = ["docs/library", "docs/calls/calls.csv"]

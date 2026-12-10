@@ -353,6 +353,10 @@ $(head_utf8 3000 "$SUMMARY")" --button "🔀 Відкрити PR|$url"
 }
 
 PROMPT="$(cat .claude/nightly.md)"
+# 10.12: two runs ended with nothing delivered while the developer "waited" for a background test run.
+PROMPT="$PROMPT
+
+TESTS: put this line into every subagent brief that may run tests: «Run make test or a full pytest in the foreground with the Bash timeout 600000, never with run_in_background: a headless run ends while you wait.»"
 if [[ $MODE == continue ]]; then
   # The agents may read only inside the clone, so the previous run's transcript is copied into .agent/ (gitignored).
   prev="$(ls -t "$LOG_DIR"/*.transcript.md 2>/dev/null | head -1 || true)"
@@ -443,6 +447,7 @@ ALLOWED=(
   Read Write Edit Glob Grep WebSearch WebFetch Agent
   mcp__tradedesk  # our read-only MCP server (127.0.0.1:8000, registered for this clone with `claude mcp add`; owner 14.11)
   "Bash(uv run:*)" "Bash(uv sync:*)" "Bash(make:*)"
+  "Bash(uv lock --offline)" "Bash(uv lock --check --offline)" # uv.lock after a dependency change (10.12: edited by hand)
   "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git branch:*)"
   "Bash(git fetch:*)" "Bash(git rev-parse:*)" "Bash(git ls-tree:*)" "Bash(git ls-files:*)" "Bash(git add:*)"
   "Bash(ls:*)" "Bash(date:*)" "Bash(which:*)" "Bash(head:*)" "Bash(tail:*)" "Bash(wc:*)" "Bash(mkdir -p .agent:*)"
@@ -552,9 +557,12 @@ U0="$(usage_now)"
 set +e
 ${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} perl -e 'alarm shift; exec @ARGV' "${TRADEDESK_AGENTS_MAX_SECONDS:-18000}" "${TRADEDESK_CLAUDE_BIN:-$CLAUDE_BIN}" -p "$PROMPT" --permission-mode dontAsk \
   --model "${TRADEDESK_AGENTS_COORDINATOR_MODEL:-sonnet}" --add-dir "$CACHE_DIR" \
-  --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" | tee -a "$SUMMARY"
-rc=${PIPESTATUS[0]}
+  --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" >>"$SUMMARY"
+rc=$?
 set -e
+# To a file, not `| tee`: a pipeline also waits for every leftover process that holds claude's stdout (10.12: claude
+# was killed by the alarm at 00:16 and the launcher stood until 03:35).
+cat "$SUMMARY"
 echo "claude exit code $rc"
 secs=$(($(date +%s) - T0))
 COST="⏱ $((secs / 3600)) год $((secs % 3600 / 60)) хв"

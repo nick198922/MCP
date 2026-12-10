@@ -875,6 +875,9 @@ def test_analyser_may_not_edit_or_write_the_live_folders(tmp_path, monkeypatch):
     for channel in ("DataHawks", "qivty"):
         for tool in ("Edit", "Write"):
             assert f"{tool}(/{cw.live_dir(channel)}/**)" in denied and f"{tool}(//" in f"{tool}(/{cw.live_dir(channel)}/**)"
+            # review 2026-12-10-channel-watch-no-cp, item 2: the video folders are a source of copies (frames/) and of
+            # the `done` status (transcript.md); a planted file there would outlive git clean
+            assert f"{tool}(/{cw.videos_out(channel)}/**)" in denied
     assert set(cw.DENIED) <= set(denied) and not set(cw.ALLOWED) & set(denied)
 
 
@@ -890,6 +893,233 @@ def test_analyze_commits_plain_library_files(tmp_path, monkeypatch):
     assert cw.git("show", "--name-only", "--format=", "HEAD") == "docs/library/LIB-x.md"
     assert [p["status"] for p in cw.all_posts("DataHawks")] == ["done"]
     assert len(sent) == 1 and sent[0][1]["silent"] is True
+
+
+def test_analyser_has_no_cp_or_mkdir_and_may_not_write_git_or_login_files():
+    # item 604 / BACKLOG «дозволи аналізатора вотчера»: a prefix rule Bash(cp:*) did not limit paths, so a planted
+    # instruction could copy a secret into docs/library or overwrite ~/.gitconfig; the script copies the pictures now
+    assert not [t for t in cw.ALLOWED if re.match(r"Bash\((cp|mkdir|mv|ln|install|tee|dd|rsync)\b", t)]
+    assert all(t in ("Read", "Write", "Edit", "Glob", "Grep") or t.startswith("Bash(") for t in cw.ALLOWED)
+    # review 2026-12-10-channel-watch-no-cp, item 1: the Read denies do not bind a Bash command, so `head ~/.config/…`
+    # under Bash(head:*) would print a secret for Write to commit; the only Bash rule is the bounded show
+    assert [t for t in cw.ALLOWED if t.startswith("Bash")] == [f"Bash({cw.SHOW_CMD}:*)"]
+    for path in ("~/.gitconfig", "~/.config/git/**", "~/.bashrc", "~/.profile", "~/.config/systemd/**"):
+        for tool in ("Edit", "Write"):
+            assert f"{tool}({path})" in cw.DENIED
+    rules = (cw.REPO_DIR / "docs" / "agents" / "channel-watch.md").read_text(encoding="utf-8")
+    assert "(`cp`" not in rules and "Do not copy files" in rules
+
+
+def picture_setup(tmp_path, monkeypatch) -> tuple[dict, Path]:
+    """One qivty post with a photo, a TradingView chart and a video with frames; an empty watch clone."""
+    monkeypatch.setattr(cw, "PRIVATE", tmp_path / "private")
+    monkeypatch.setattr(cw, "WATCH_DIR", tmp_path / "watch")
+    post = {"channel": "qivty", "id": 6394, "photos": ["u"], "tv_files": ["tv-AbC123.png"], "videos": [{"file": "/v/6394.mp4"}]}
+    d = cw.live_dir("qivty") / "6394"
+    d.mkdir(parents=True)
+    (d / "photo-1.jpg").write_bytes(b"\xff\xd8photo")
+    (d / "tv-AbC123.png").write_bytes(b"\x89PNGchart")
+    frames = cw.videos_out("qivty") / "6394" / "frames"
+    frames.mkdir(parents=True)
+    (frames / "t00130.jpg").write_bytes(b"\xff\xd8frame")
+    (frames / "sheet-1.jpg").write_bytes(b"\xff\xd8sheet")
+    (frames / "index.md").write_text("not a picture", encoding="utf-8")
+    library = tmp_path / "watch" / "docs" / "library"
+    library.mkdir(parents=True)
+    return post, library
+
+
+def test_picture_sources_name_the_batch_pictures_only(tmp_path, monkeypatch):
+    post, _ = picture_setup(tmp_path, monkeypatch)
+    post["tv_files"].append("../../../secret")  # a name that is not a plain file name is never a source
+    assert sorted(cw.picture_sources([post])) == ["6394-photo-1.jpg", "6394-sheet-1.jpg", "6394-t00130.jpg", "6394-tv-AbC123.png"]
+
+
+def test_copy_pictures_copies_only_into_the_items_own_img_folder(tmp_path, monkeypatch):
+    post, library = picture_setup(tmp_path, monkeypatch)
+    (tmp_path / "evil.jpg").write_bytes(b"secret")
+    refs = [
+        "img/LIB-x/6394-photo-1.jpg",
+        "img/LIB-x/6394-tv-AbC123.png",
+        "img/LIB-x/6394-t00130.jpg",
+        "img/LIB-x/../../../../evil.jpg",  # .. out of the folder
+        "img/LIB-x/../LIB-y/6394-sheet-1.jpg",
+        "img/LIB-y/6394-sheet-1.jpg",  # another item's folder
+        "img//etc/passwd",
+        "img/LIB-x/6394-photo-9.jpg",  # not a picture of this batch
+        "img/LIB-x/6394-index.md",
+    ]
+    (library / "LIB-x.md").write_text("\n".join(f"![a]({r})" for r in refs), encoding="utf-8")
+    copied, skipped = cw.copy_pictures([post], ["LIB-x.md"])
+    img = library / "img"
+    assert copied == [f"docs/library/img/LIB-x/{n}" for n in ("6394-photo-1.jpg", "6394-tv-AbC123.png", "6394-t00130.jpg")]
+    assert (img / "LIB-x" / "6394-photo-1.jpg").read_bytes() == b"\xff\xd8photo"
+    assert (img / "LIB-x" / "6394-t00130.jpg").read_bytes() == b"\xff\xd8frame"
+    assert sorted(p.relative_to(img).as_posix() for p in img.rglob("*")) == [
+        "LIB-x",
+        "LIB-x/6394-photo-1.jpg",
+        "LIB-x/6394-t00130.jpg",
+        "LIB-x/6394-tv-AbC123.png",
+    ]
+    assert len(skipped) == 6 and all(s.startswith("LIB-x.md: img/") for s in skipped)
+    assert sum("not a file name" in s for s in skipped) == 4 and sum("not a picture of this batch" in s for s in skipped) == 2
+    assert (tmp_path / "evil.jpg").read_bytes() == b"secret" and not (tmp_path / "watch" / "evil.jpg").exists()
+    # a second run neither overwrites nor reports what is already there
+    (img / "LIB-x" / "6394-photo-1.jpg").write_bytes(b"kept")
+    assert cw.copy_pictures([post], ["LIB-x.md"])[0] == []
+    assert (img / "LIB-x" / "6394-photo-1.jpg").read_bytes() == b"kept"
+
+
+def test_copy_pictures_rejects_a_symlinked_source(tmp_path, monkeypatch):
+    post, library = picture_setup(tmp_path, monkeypatch)
+    secret = tmp_path / "secret"
+    secret.write_text("key", encoding="utf-8")
+    photo = cw.live_dir("qivty") / "6394" / "photo-1.jpg"
+    photo.unlink()
+    photo.symlink_to(secret)
+    frames = cw.videos_out("qivty") / "6394" / "frames"
+    shutil.rmtree(frames)
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "t00130.jpg").write_text("key", encoding="utf-8")
+    frames.symlink_to(tmp_path / "elsewhere")  # a symlinked frames folder gives no sources at all
+    (library / "LIB-x.md").write_text("![a](img/LIB-x/6394-photo-1.jpg) ![b](img/LIB-x/6394-t00130.jpg)", encoding="utf-8")
+    copied, skipped = cw.copy_pictures([post], ["LIB-x.md"])
+    assert copied == [] and len(skipped) == 2
+    assert "symlink" in skipped[0] and "not a picture of this batch" in skipped[1]
+    assert not (library / "img" / "LIB-x" / "6394-photo-1.jpg").exists()
+
+
+@pytest.mark.parametrize("link", ["img", "item"])
+def test_copy_pictures_does_not_write_through_a_symlinked_destination(tmp_path, monkeypatch, link):
+    post, library = picture_setup(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if link == "img":
+        (library / "img").symlink_to(outside)
+    else:
+        (library / "img").mkdir()
+        (library / "img" / "LIB-x").symlink_to(outside)
+    (library / "LIB-x.md").write_text("![a](img/LIB-x/6394-photo-1.jpg)", encoding="utf-8")
+    copied, skipped = cw.copy_pictures([post], ["LIB-x.md"])
+    assert copied == [] and len(skipped) == 1 and "destination is a symlink" in skipped[0]
+    assert list(outside.rglob("*")) == []
+
+
+def test_copy_pictures_does_not_write_through_a_symlinked_destination_file(tmp_path, monkeypatch):
+    post, library = picture_setup(tmp_path, monkeypatch)
+    victim = tmp_path / "bashrc"
+    victim.write_text("keep me\n", encoding="utf-8")
+    (library / "img" / "LIB-x").mkdir(parents=True)
+    (library / "img" / "LIB-x" / "6394-photo-1.jpg").symlink_to(victim)
+    (library / "LIB-x.md").write_text("![a](img/LIB-x/6394-photo-1.jpg)", encoding="utf-8")
+    assert cw.copy_pictures([post], ["LIB-x.md"])[0] == []  # lexists: left as is (unsafe_staged refuses a symlink)
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_copy_pictures_skips_a_picture_over_the_size_cap(tmp_path, monkeypatch):
+    post, library = picture_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(cw, "MAX_PICTURE_BYTES", 8)  # the photo is 7 bytes, the chart 9
+    (library / "LIB-x.md").write_text("![a](img/LIB-x/6394-photo-1.jpg) ![b](img/LIB-x/6394-tv-AbC123.png)", encoding="utf-8")
+    copied, skipped = cw.copy_pictures([post], ["LIB-x.md"])
+    assert copied == ["docs/library/img/LIB-x/6394-photo-1.jpg"]
+    assert len(skipped) == 1 and "over 8 bytes" in skipped[0]
+    assert not (library / "img" / "LIB-x" / "6394-tv-AbC123.png").exists()
+
+
+def test_analyze_copies_the_referenced_photo_and_commits_it(tmp_path, monkeypatch):
+    def analyser(text, dirs):
+        library = tmp_path / "watch" / "docs" / "library"
+        library.mkdir(parents=True)
+        (library / "LIB-x.md").write_text("![r](img/LIB-x/1139-photo-1.jpg) ![e](img/LIB-x/../../a.md)", encoding="utf-8")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    assert cw.run_one("analyze", "DataHawks", False) is True
+    files = cw.git("show", "--name-only", "--format=", "HEAD").splitlines()
+    assert sorted(files) == ["docs/library/LIB-x.md", "docs/library/img/LIB-x/1139-photo-1.jpg"]
+    assert (tmp_path / "watch" / "docs" / "library" / "img" / "LIB-x" / "1139-photo-1.jpg").read_bytes() == b"\xff\xd8jpg"
+    assert len(sent) == 1 and "Картинки не скопійовано, 1" in sent[0][0]
+
+
+# review 2026-12-10-channel-watch-no-cp, item 4: the guards inside copy_picture itself, which lexists and plain_below
+# in copy_pictures otherwise always reach first
+def test_copy_picture_never_overwrites_an_existing_file(tmp_path, monkeypatch):
+    picture_setup(tmp_path, monkeypatch)
+    dst = tmp_path / "watch" / "docs" / "library" / "img" / "LIB-x" / "6394-photo-1.jpg"
+    dst.parent.mkdir(parents=True)
+    dst.write_bytes(b"kept")
+    why = cw.copy_picture(cw.live_dir("qivty") / "6394" / "photo-1.jpg", dst)
+    assert why.startswith("FileExistsError") and dst.read_bytes() == b"kept"  # O_EXCL
+
+
+def test_copy_picture_does_not_follow_a_symlinked_source_past_the_path_check(tmp_path, monkeypatch):
+    picture_setup(tmp_path, monkeypatch)
+    secret = tmp_path / "secret"
+    secret.write_text("key", encoding="utf-8")
+    src = cw.live_dir("qivty") / "6394" / "photo-1.jpg"
+    src.unlink()
+    src.symlink_to(secret)
+    monkeypatch.setattr(cw, "plain_below", lambda path, base: True)  # the link appears after the check
+    dst = tmp_path / "watch" / "docs" / "library" / "img" / "LIB-x" / "6394-photo-1.jpg"
+    why = cw.copy_picture(src, dst)
+    assert why.startswith("OSError") and not dst.exists()  # O_NOFOLLOW on the source: ELOOP
+
+
+def test_copy_picture_does_not_follow_a_symlinked_destination_file_past_the_path_check(tmp_path, monkeypatch):
+    picture_setup(tmp_path, monkeypatch)
+    victim = tmp_path / "bashrc"
+    victim.write_text("keep me\n", encoding="utf-8")
+    dst = tmp_path / "watch" / "docs" / "library" / "img" / "LIB-x" / "6394-photo-1.jpg"
+    dst.parent.mkdir(parents=True)
+    dst.symlink_to(victim)
+    monkeypatch.setattr(cw, "plain_below", lambda path, base: True)
+    why = cw.copy_picture(cw.live_dir("qivty") / "6394" / "photo-1.jpg", dst)
+    assert why and victim.read_text(encoding="utf-8") == "keep me\n"  # O_EXCL | O_NOFOLLOW on the destination
+
+
+def test_copy_picture_checks_the_destination_again_after_mkdir(tmp_path, monkeypatch):
+    picture_setup(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    library = tmp_path / "watch" / "docs" / "library"
+    real_mkdir = Path.mkdir
+
+    def mkdir_then_swap(self, *a, **k):  # the folder becomes a symlink between the first check and the open
+        real_mkdir(self, *a, **k)  # with parents=True it calls the patched mkdir on itself again
+        if self == library / "img" / "LIB-x" and not self.is_symlink():
+            self.rmdir()
+            self.symlink_to(outside)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_then_swap)
+    why = cw.copy_picture(cw.live_dir("qivty") / "6394" / "photo-1.jpg", library / "img" / "LIB-x" / "6394-photo-1.jpg")
+    assert why == "destination is a symlink or outside the clone" and list(outside.iterdir()) == []
+
+
+def test_analyze_refuses_when_git_status_fails_before_the_copy(tmp_path, monkeypatch):
+    # review 2026-12-10-channel-watch-no-cp, item 3: changed_items() runs git status before git add; its failure went
+    # past refuse() as a plain error, the posts stayed `new` and the batch was analysed again every 20 min
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-ok.md").write_text("ok", encoding="utf-8")
+        return "done", True
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    monkeypatch.setattr(cw, "changed_items", lambda: cw.git("status", "--no-such-option"))
+    assert_refused(tmp_path, monkeypatch, origin, sent, "git status failed")
+
+
+def test_analyze_refuses_when_copying_the_pictures_fails(tmp_path, monkeypatch):
+    def analyser(text, dirs):
+        (tmp_path / "watch" / "docs" / "library").mkdir(parents=True)
+        (tmp_path / "watch" / "docs" / "library" / "LIB-ok.md").write_text("ok", encoding="utf-8")
+        return "done", True
+
+    def broken(posts, items):
+        raise OSError("unreadable item")
+
+    origin, sent = analyze_setup(tmp_path, monkeypatch, analyser)
+    monkeypatch.setattr(cw, "copy_pictures", broken)
+    assert_refused(tmp_path, monkeypatch, origin, sent, "copying the pictures failed: unreadable item")
 
 
 def test_main_runs_every_watched_channel(monkeypatch):

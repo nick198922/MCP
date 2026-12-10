@@ -59,9 +59,7 @@ def hl_address() -> str | None:
 
 def write_status(status: dict) -> None:
     STATE.mkdir(parents=True, exist_ok=True)
-    tmp = STATUS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(status, ensure_ascii=False))
-    tmp.replace(STATUS)
+    cmn.replace_text(STATUS, json.dumps(status, ensure_ascii=False))
 
 
 def read_status() -> dict:

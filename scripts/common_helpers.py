@@ -4,7 +4,8 @@ Read-only SQLite: a script that reads the live store opens it with ``mode=ro`` (
 URL-quoted, so a ``?``, ``#`` or ``%`` in the path cannot cut the file name short or drop the read-only flag.
 A verification script that works on a copy of the store makes it with ``backup_db`` (sqlite3 online backup).
 Long verification runs log their peak memory with ``rss_mb``; their per-file JSON caches go through ``read_json`` /
-``write_json`` (``needs_fetch`` tells which entries to fetch again), and day numbers / epoch milliseconds print as dates with ``ymd_day`` / ``ymd_ms``.
+``write_json`` (``needs_fetch`` tells which entries to fetch again; a writer with its own format renames through
+``replace_text`` / ``unique_tmp``), and day numbers / epoch milliseconds print as dates with ``ymd_day`` / ``ymd_ms``.
 """
 
 from __future__ import annotations
@@ -71,20 +72,30 @@ def read_json(p: Path) -> Any:
 _TMP_SEQ = itertools.count()  # next() on it is atomic under the GIL: threads of one process get distinct numbers
 
 
-def write_json(p: Path, obj: Any) -> None:
-    """Write ``obj`` to ``p`` as compact JSON (``,`` / ``:`` separators) atomically: ``p``'s directory is created if
-    needed, the text goes to a temp file ``<stem>.<PID>.<counter>.tmp`` beside ``p`` (never matches a ``*.json`` glob)
-    and is then renamed over ``p``. The name is unique per process and per call, so two processes (or threads) writing
-    the same ``p`` do not share one temp file: the last rename wins and neither fails. On any error the temp file is
-    removed and the exception goes on to the caller."""
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.stem}.{os.getpid()}.{next(_TMP_SEQ)}.tmp")
+def unique_tmp(p: Path, suffix: str = ".tmp") -> Path:
+    """A temp file name beside ``p``: ``<stem>.<PID>.<counter><suffix>`` (never matches a ``*.json`` glob). It is
+    unique per process and per call, so two processes (or threads) writing the same ``p`` never share a temp file."""
+    return p.with_name(f"{p.stem}.{os.getpid()}.{next(_TMP_SEQ)}{suffix}")
+
+
+def replace_text(p: Path, text: str, encoding: str | None = None, suffix: str = ".tmp") -> None:
+    """Write ``text`` to ``p`` atomically: into ``unique_tmp(p, suffix)`` (``Path.write_text`` with ``encoding``, so
+    the bytes are those of ``p.write_text(text, encoding)``), then renamed over ``p``; the last rename wins and neither
+    writer fails. ``p``'s directory is not created. On any error the temp file is removed and the exception goes on."""
+    tmp = unique_tmp(p, suffix)
     try:
-        tmp.write_text(json.dumps(obj, separators=(",", ":")))
+        tmp.write_text(text, encoding=encoding)
         tmp.replace(p)
     except BaseException:
         tmp.unlink(missing_ok=True)  # unique names would otherwise pile up
         raise
+
+
+def write_json(p: Path, obj: Any) -> None:
+    """Write ``obj`` to ``p`` as compact JSON (``,`` / ``:`` separators) atomically through ``replace_text`` (temp file
+    ``<stem>.<PID>.<counter>.tmp``, removed on error); ``p``'s directory is created if needed."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    replace_text(p, json.dumps(obj, separators=(",", ":")))
 
 
 _ERROR_HEAD = b'{"error":'

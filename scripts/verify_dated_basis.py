@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import statistics
 import time
 from datetime import UTC, datetime
@@ -70,9 +69,7 @@ REGIMES = {
 
 
 def write_json(p: Path, obj: Any) -> None:
-    tmp = p.with_suffix(p.suffix + ".part")
-    tmp.write_text(json.dumps(obj))
-    os.replace(tmp, p)
+    cmn.replace_text(p, json.dumps(obj), suffix=".part")  # JSON with spaces, no mkdir: bytes as they were
 
 
 # ----------------------------------------------------------------------------- fetch

@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channel_watch as cw  # noqa: E402
+import common_helpers as cmn  # noqa: E402
 
 ROOT = Path.home() / "private" / "library" / "courses"
 
@@ -41,9 +42,7 @@ def load(channel: str) -> dict[int, dict]:
 
 def save(channel: str, posts: dict[int, dict]) -> None:
     p = out_dir(channel) / "posts.json"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps([posts[k] for k in sorted(posts)], ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps([posts[k] for k in sorted(posts)], ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def quarter(date: str) -> str:

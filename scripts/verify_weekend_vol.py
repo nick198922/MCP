@@ -119,9 +119,7 @@ async def fetch(cache: Path) -> None:
                     await asyncio.sleep(10 * (k + 1))
             else:
                 raise RuntimeError(f"giving up on {url}")
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rows))
-            tmp.replace(p)
+            cmn.replace_text(p, json.dumps(rows))
             if i == 1:
                 el = time.perf_counter() - t0
                 print(f"  sample: 2 files in {el:.1f}s -> estimate {el / 2 * len(todo):.0f}s for all", flush=True)

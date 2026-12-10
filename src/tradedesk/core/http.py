@@ -103,10 +103,47 @@ def _short_ipv4(host: str) -> bool:
     return True
 
 
+# Loopback / link-local names from a stock /etc/hosts (Debian, Ubuntu, macOS) that the ``localhost`` check misses.
+_LOCAL_NAMES = frozenset({"localhost.localdomain", "ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-allnodes", "broadcasthost"})
+# Seconds the redirect hook waits for the resolver; on timeout the name counts as not private and httpx's own connect
+# (under the client timeout) decides.
+_RESOLVE_TIMEOUT = 5.0
+
+
+async def _resolve(host: str, port: int) -> list[str]:
+    """Addresses ``host`` resolves to through the system resolver (``/etc/hosts`` first, as the connect will use it)."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
+
+
+async def _resolves_non_global(host: str, port: int) -> str | None:
+    """The first non-global address ``host`` resolves to, else None. A resolver failure or timeout is None: the name
+    is not refused here and httpx fails on it in the usual way (``network``)."""
+    try:
+        addrs = await asyncio.wait_for(_resolve(host, port), _RESOLVE_TIMEOUT)
+    except (OSError, UnicodeError, TimeoutError):  # asyncio.TimeoutError is TimeoutError since 3.11
+        return None
+    for addr in addrs:
+        try:
+            ip = ipaddress.ip_address(addr.split("%", 1)[0])  # drop an IPv6 zone id
+        except ValueError:
+            continue
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            return addr
+    return None
+
+
 async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     """Response hook of a client that follows redirects: only to https, never to localhost, a non-global IP literal
     (the unauthenticated HTTP mode of this server listens on 127.0.0.1) or a short IPv4 form such as ``127.1`` (no
-    real storage host is named that way). A host name that resolves to a private address is not checked. A Location
+    real storage host is named that way). Nor to a local name from ``/etc/hosts`` (``localhost.localdomain``,
+    ``ip6-localhost``, ...) or a name that resolves to any non-global address (``127.0.0.1.nip.io``): the name is
+    resolved here, before the hop; a resolver failure is not a refusal (httpx then fails on the name as usual).
+    Known limit: this hook-time resolve does not close DNS rebinding (a name that answers a public address here and
+    a private one a moment later at connect); that needs a transport-level guard on the address actually connected
+    to (docs/BACKLOG.md, the ``_refuse_unsafe_redirect`` line). A Location
     httpx cannot parse (``0177.0.0.1``, full-width digits) is refused too: the provider's answer is broken, not our
     configuration, so it must not reach the ``config`` branch of ``Http._once``. ``url.host`` decodes punycode and
     raises ``idna.IDNAError`` (a ``UnicodeError``) on a bad A-label such as ``xn--``, so it is read inside the same
@@ -133,6 +170,20 @@ async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
         private = host == "localhost" or host.endswith(".localhost")
     if url.scheme != "https" or private:
         raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (https to a public host only)")
+    if host in _LOCAL_NAMES:
+        raise _RedirectRefused(f"redirect to https://{host} refused (local host name)")
+    if host and not _is_ip_literal(host):
+        addr = await _resolves_non_global(host, url.port or 443)
+        if addr is not None:
+            raise _RedirectRefused(f"redirect to https://{host} refused (resolves to non-global {addr})")
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 class Http:

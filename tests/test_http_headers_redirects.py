@@ -302,6 +302,57 @@ async def test_resolver_timeout_is_not_a_refusal(monkeypatch):
     await http.aclose()
 
 
+async def test_resolver_wait_capped_by_client_timeout(monkeypatch):
+    """The hook waits for the resolver no longer than the client's own timeout (review 2026-12-10, N2): with
+    ``timeout=0.05`` a hung resolver costs ~0.05 s per hop, not ``_RESOLVE_TIMEOUT``; the hop still goes ahead."""
+    asked: list[str] = []
+
+    async def hung(host: str, port: int) -> list[str]:
+        asked.append(host)
+        await asyncio.sleep(30)
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(http_mod, "_resolve", hung)
+    hits: list[str] = []
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to("https://storage.example/obj", hits)),
+        follow_redirects=True, timeout=0.05,
+    )  # fmt: skip
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    assert (await http.get_bytes("/download")).data == b"PAR1body"
+    assert loop.time() - start < 2.0  # the old fixed 5 s wait would exceed this
+    assert asked == ["storage.example"]
+    assert hits == ["https://example.test/download", "https://storage.example/obj"]
+    await http.aclose()
+
+
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    [
+        ({"connect": 2.0, "read": 7.0, "write": 7.0, "pool": 7.0}, 2.0),
+        ({"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0}, http_mod._RESOLVE_TIMEOUT),
+        ({"connect": None, "read": 1.5, "write": None, "pool": None}, 1.5),
+        ({"connect": None, "read": None, "write": None, "pool": None}, http_mod._RESOLVE_TIMEOUT),
+        ({"connect": 0, "read": None}, http_mod._RESOLVE_TIMEOUT),
+        ({"connect": True, "read": None}, http_mod._RESOLVE_TIMEOUT),
+        (None, http_mod._RESOLVE_TIMEOUT),
+        ("10", http_mod._RESOLVE_TIMEOUT),
+        ({"connect": 10**400, "read": None}, http_mod._RESOLVE_TIMEOUT),
+    ],
+)
+def test_resolve_budget(timeout, expected):
+    """Connect value, else read value, capped at `_RESOLVE_TIMEOUT`; anything else falls back to the default."""
+    assert http_mod._resolve_budget(timeout) == pytest.approx(expected)
+
+
+def test_resolve_budget_reads_httpx_request_extension():
+    """httpx puts the client timeout into `request.extensions["timeout"]` as a dict; the budget reads that shape."""
+    client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=1.25), transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    req = client.build_request("GET", "https://example.test/x")
+    assert http_mod._resolve_budget(req.extensions.get("timeout")) == pytest.approx(1.25)
+
+
 async def test_real_resolve_reads_getaddrinfo(monkeypatch):
     """`_resolve` returns the host part of each sockaddr from loop.getaddrinfo (IPv4 and IPv6 forms)."""
 

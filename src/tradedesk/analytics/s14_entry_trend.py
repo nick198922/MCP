@@ -10,6 +10,7 @@ come in, and only bars that open at or before ``signal_ts`` are used (time is th
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from statistics import median
@@ -150,3 +151,154 @@ def count_text(label: str, c: TrendCount) -> str:
         f"серія закриттів за EMA21 обірвана {c.run_broken}, EMA21 не росте {c.mid_not_rising}; "
         f"від вершини імпульсу свічок: медіана {med}, макс. {c.from_peak_max}; перевірка: trend_ok на вершині хибний {c.peak_not_ok}"
     )
+
+
+# Part A (next S14 reconciliation): the 1d branch apart. Registered thresholds of A.4 and B.
+BRANCH_MIN_N = 30  # A.4: closed 1d trades before the 1d row is read against its band
+BRANCH_MIN_BARS = 10  # A.4: distinct 1d signal bars before the same
+PLACEBO_MIN_SHORTS = 30  # B: closed 1d shorts before the same-candle placebo of the 1d shorts is run
+SHORTS_BAND_MIN_N = 30  # amendment 10.12 (before the first gated reading): closed 1d shorts before the shorts row is read
+REF_BAND_N = 30  # A.3: the reference band while A.4 does not apply
+
+
+def bar_key(timeframe: str, signal_ts: int) -> str:
+    """A.1 cluster «signal bar» = (timeframe, signal_ts): a 1d bar and a 4h bar of the same day are different clusters."""
+    return f"{timeframe}|{int(signal_ts)}"
+
+
+def branch_gate(n_1d: int, bars_1d: int) -> bool:
+    """A.4: the 1d row is compared with its band only with >= 30 closed 1d trades and >= 10 distinct 1d signal bars."""
+    return n_1d >= BRANCH_MIN_N and bars_1d >= BRANCH_MIN_BARS
+
+
+@dataclass(frozen=True)
+class BandReading:
+    n_fact: int  # demo rows with a finite R that the band is for (the n of r_band when the gate holds)
+    mean: float | None  # their mean R
+    band_n: int  # n of the band: n_fact when the gate holds, else REF_BAND_N (reference only)
+    band: dict[str, float]  # setup_passport.r_band output
+    windows: int  # non-overlapping windows of band_n in the passport rows
+    applies: bool  # A.4 gate (branch_gate) held
+    reading: str  # 'above' / 'inside' / 'below' (vs the rolling p95 / p5), 'no_band', 'no_demo' or 'descriptive'
+
+
+_NAN = float("nan")
+NO_BAND = {"iid_p5": _NAN, "iid_p50": _NAN, "iid_p95": _NAN, "roll_p5": _NAN, "roll_p50": _NAN, "roll_p95": _NAN, "windows": 0.0}
+
+
+def band_reading(
+    passport_r: Iterable[float], demo_r: Iterable[float], applies: bool, *, reps: int = 10_000, seed: int = 20261030
+) -> BandReading:
+    """A.3 / A.4: the passport band of the 1d rows set against the demo mean.
+
+    ``passport_r``: passport R of the band rows in time order (``finite_rows`` output); ``demo_r``: R of the compared
+    demo rows (non-finite ones are dropped; order does not matter). With ``applies`` (``branch_gate``) the band is
+    ``r_band(passport_r, n_fact)`` (amendment 09.12: the actual n, not 30) and the mean is read against the rolling
+    5th / 95th percentile; without it the n = 30 band is a reference and nothing is compared."""
+    from .setup_passport import r_band  # noqa: PLC0415 - keeps this module light for the count stage
+
+    pv = np.asarray(list(passport_r), dtype=float)
+    pv = pv[np.isfinite(pv)]
+    dv = np.asarray(list(demo_r), dtype=float)
+    dv = dv[np.isfinite(dv)]
+    n = int(dv.size)
+    mean = float(dv.mean()) if n else None
+    if applies and n == 0:  # gate met by the other side only (e.g. 1d longs): no demo rows of this side, no n_fact band
+        return BandReading(0, None, 0, dict(NO_BAND), 0, applies, "no_demo")
+    band_n = n if applies else REF_BAND_N
+    band = r_band(pv, band_n, reps=reps, seed=seed)
+    windows = non_overlapping_windows(int(pv.size), band_n)
+    if not applies:
+        reading = "descriptive"
+    elif not band["windows"] or mean is None:
+        reading = "no_band"
+    elif mean > band["roll_p95"]:
+        reading = "above"
+    elif mean < band["roll_p5"]:
+        reading = "below"
+    else:
+        reading = "inside"
+    return BandReading(n, mean, band_n, band, windows, applies, reading)
+
+
+READING_TEXT = {
+    "above": "вище 95-го перцентиля ковзної смуги → «1d вище паспорта»: не перевага, а підстава для плацебо 1d (п. B) і нової картки лише після нього",
+    "inside": "всередині ковзної смуги → нічого не змінюємо",
+    "below": "нижче 5-го перцентиля ковзної смуги → питання власнику (Q-…, пише координатор) про паузу гілки 1d; читати разом із кількістю неперекривних вікон",
+    "no_band": "рядків паспорта менше за n_факт → смуги нема, висновку про 1d нема",
+    "descriptive": "лише описово: 1d-угод < 30 або 1d-свічок < 10, зі смугою не порівнюється, висновку про 1d нема",
+    "no_demo": "1d-угод цієї сторони зі скінченним R нема → смуги для n_факт нема, висновку нема",
+}
+
+
+def band_text(label: str, b: BandReading, passport_n: int) -> str:
+    """One Ukrainian line of a band reading (the demo mean is printed only when the band is read, A.4)."""
+    bd = b.band
+    if b.reading == "no_demo":
+        band = f"рядків паспорта {passport_n}, смугу не будуємо"
+    elif not bd["windows"]:
+        band = f"смуга n {b.band_n}: рядків паспорта {passport_n} < n — смуги нема"
+    else:
+        band = (
+            f"смуга n {b.band_n} з {passport_n} рядків паспорта: i.i.d. {bd['iid_p5']:+.3f} / {bd['iid_p50']:+.3f} / {bd['iid_p95']:+.3f}, "
+            f"ковзні {int(bd['windows'])} вікон {bd['roll_p5']:+.3f} / {bd['roll_p50']:+.3f} / {bd['roll_p95']:+.3f} "
+            f"(неперекривних вікон {b.windows})"
+        )
+    head = f"{label}: n_факт {b.n_fact}"
+    if b.applies and b.mean is not None:
+        head += f", середнє демо {b.mean:+.3f}"
+    return f"{head}; {band} → {READING_TEXT[b.reading]}"
+
+
+# band_1d_rows.json (written by verify_s14_1d_branch.py --stage band, read by the S14 reconciliation): format marker and
+# the check numbers of the passport verdict sample it was cut from (OOS top-250: n 1868, E[R] -0.049, report 30.10).
+BAND_FILE_FORMAT = 1
+BAND_FILE_SETUP = "S14"
+PASSPORT_CHECK_N = 1868
+PASSPORT_CHECK_MEAN = -0.049
+
+
+_MAX_EXACT_INT = 2**53  # larger ints do not round-trip through float64 (and overflow np.isfinite past int64)
+
+
+def _finite_number(x: object) -> bool:
+    """A finite float, or a non-bool int a float64 holds exactly (a 400-digit int from a foreign file is not one)."""
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, float):
+        return math.isfinite(x)
+    return isinstance(x, int) and abs(x) < _MAX_EXACT_INT
+
+
+def band_file_problem(doc: object) -> str | None:
+    """Why a parsed ``band_1d_rows.json`` must not be used (None: usable). Checks the format, the setup, the passport
+    check numbers (n exact, mean to 3 decimals) and that every row set is a list of finite numbers. Never raises: an
+    unexpected value gives a problem string."""
+    try:
+        return _band_file_problem(doc)
+    except (TypeError, ValueError, OverflowError) as e:
+        return f"не перевіряється ({type(e).__name__})"
+
+
+def _band_file_problem(doc: object) -> str | None:
+    if not isinstance(doc, dict):
+        return "не об'єкт JSON"
+    if doc.get("format") != BAND_FILE_FORMAT:
+        return f"формат {doc.get('format')!r}, очікується {BAND_FILE_FORMAT}"
+    if doc.get("setup") != BAND_FILE_SETUP:
+        return f"сетап {doc.get('setup')!r}, очікується {BAND_FILE_SETUP}"
+    pc = doc.get("passport_check")
+    if not isinstance(pc, dict) or not isinstance(pc.get("n"), int) or not isinstance(pc.get("mean"), int | float):
+        return "нема контрольних чисел паспорта (passport_check)"
+    if not (_finite_number(pc["n"]) and _finite_number(pc["mean"])):
+        return "контроль паспорта: n або mean — не скінченне число в межах float64"
+    if pc["n"] != PASSPORT_CHECK_N or round(float(pc["mean"]), 3) != PASSPORT_CHECK_MEAN:
+        return f"контроль паспорта n {pc['n']}, {float(pc['mean']):+.3f}; очікується {PASSPORT_CHECK_N}, {PASSPORT_CHECK_MEAN:+.3f}"
+    rows = doc.get("rows")
+    if not isinstance(rows, dict):
+        return "нема rows"
+    for lab, pr in rows.items():
+        r = pr.get("r") if isinstance(pr, dict) else None
+        if not isinstance(r, list) or not all(_finite_number(x) for x in r):
+            return f"rows[{lab!r}].r — не список скінченних чисел"
+    return None

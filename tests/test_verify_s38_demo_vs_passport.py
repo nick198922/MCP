@@ -357,6 +357,219 @@ def test_s14_runs_against_its_passport_with_splits(tmp_path, migrated_db, offlin
     assert any("CHECKPOINT-2026-11-30.md:113" in x for x in lines)
 
 
+BAND_R = [0.0] * 40  # fake passport rows of the 1d band: every window mean is 0
+
+
+def _band_doc(**over) -> dict:
+    rows = {"1d шорти": {"r": BAND_R, "days": 20}, "1d обидва боки": {"r": BAND_R + [0.0] * 5, "days": 22}}
+    doc = {
+        "format": 1,
+        "setup": "S14",
+        "passport_check": {"n": 1868, "mean": -0.0491},
+        "sample": "fake",
+        "made": "2026-12-10 00:00 UTC",
+        "rows": rows,
+    }
+    return {**doc, **over}
+
+
+def _band_file(tmp_path: Path, **over) -> Path:
+    p = tmp_path / "band_1d_rows.json"
+    p.write_text(json.dumps(_band_doc(**over), ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def test_s14_run_prints_the_1d_branch_rows_of_the_09_12_registration(tmp_path, migrated_db, offline, s14):
+    """A.1-A.4 on a fake DB: the untagged U* trades become 1d shorts (3 trades, 3 bars), the 12 tagged stay 4h shorts."""
+    from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci
+
+    db = _store(migrated_db)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE demo_trade SET setup = 'S14', version = 'v3'")
+    con.execute("UPDATE demo_trade SET timeframe = '1d' WHERE symbol LIKE 'U%'")
+    con.commit()
+    con.close()
+    assert mod.run(str(db), CUTOFF, tmp_path, "bybit", "t", now_ms=NOW, s14_band=_band_file(tmp_path)) == 0
+    lines = (tmp_path / "t.txt").read_text(encoding="utf-8").splitlines()
+    assert "## S14: гілка 1d окремо (реєстрація 09.12, A.1–A.4; R на ризик угоди, не на капітал)" in lines
+    main, ci = _line(lines, "- A.1 основний рядок, усі 15: ")
+    assert "n 15, днів 12" in main and f"середнє {statistics.fmean(TAGGED_R + UNTAGGED_R):+.3f}" in main
+    # the bar CI: the same rows (closed in signal order), seed and draws as the daily stat, cluster (timeframe, signal_ts)
+    trades = sorted(
+        [(T0 + i * DAY, "4h", r) for i, r in enumerate(TAGGED_R)]
+        + [(T0 + j * DAY + 4 * 3_600_000, "1d", r) for j, r in enumerate(UNTAGGED_R)]
+    )
+    lo, hi = cluster_bootstrap_ci([r for *_, r in trades], [f"{tf}|{t}" for t, tf, _ in trades], n_boot=10_000, seed=20261030)
+    assert f"кластер «свічка сигналу» (timeframe, signal_ts) [{lo:+.3f}; {hi:+.3f}], свічок 15;" in ci
+    assert "днів 12; рішення — за ширшим: " in ci
+    no1d, _ = _line(lines, "- A.2 без 1d (4h, обидва боки): ")
+    assert "n 12," in no1d and f"середнє {statistics.fmean(TAGGED_R):+.3f}" in no1d
+    one, share = _line(lines, "- A.2 1d (лише 1d-угоди): ")
+    assert "n  3," in one and "сума +1.05" in one
+    assert share.startswith(
+        "    1d-свічок сигналу 3 (для 1d день = свічка): днів сигналу 3; найкращий день 2026-10-27: n 1, Σ R +2.00 з +1.05"
+    )
+    assert "- 1d-шортів 3 з 30; плацебо 1d ще не рахується" in lines
+    gate, band = _line(lines, "- A.4 поріг читання 1d: ")
+    assert gate.endswith("1d-угод 3 (≥ 30), 1d-свічок 3 (≥ 10) → не досягнуто, рядок 1d лише описовий")
+    assert band.startswith("- A.3 смуга паспорта 1d (band_1d_rows.json: fake;")
+    sh, both = _line(lines, "    1d шорти (днів сигналу паспорта 20): n_факт 3; смуга n 30 з 40 рядків паспорта")
+    assert "(неперекривних вікон 1) → лише описово" in sh and "середнє демо" not in sh
+    assert both.startswith("    1d обидва боки (днів сигналу паспорта 22): n_факт 3; смуга n 30 з 45 рядків")
+    assert any(x.startswith("- A.4 смуга n 50 (docs/CHECKPOINT-2026-11-30.md:113): основний ") for x in lines)
+    # no band file: the rows A.1-A.2 stay, the band row says how to make it
+    assert mod.run(str(db), CUTOFF, tmp_path, "bybit", "t", now_ms=NOW, s14_band=tmp_path / "none.json") == 0
+    lines = (tmp_path / "t.txt").read_text(encoding="utf-8").splitlines()
+    assert any(x.startswith("- A.3 смуга паспорта 1d: файлу ") and "verify_s14_1d_branch.py --stage band" in x for x in lines)
+    assert any(x.startswith("- A.2 без 1d") for x in lines)
+
+
+def test_s14_branch_reads_the_1d_band_at_the_actual_n_once_the_gate_holds(tmp_path, s14):
+    """30 closed 1d shorts on 10 bars (gate met, A.4): the band is r_band(v, 30) of the passport rows, the mean is read."""
+    rows = [
+        {"timeframe": "1d", "side": "short", "signal_ts": T0 + (i % 10) * DAY, "r_demo": 0.5, "link_id": f"d{i}", "symbol": "X/USDT:USDT"}
+        for i in range(31)
+    ]
+    rows += [
+        {"timeframe": "4h", "side": "long", "signal_ts": T0 + i * DAY, "r_demo": -1.0, "link_id": f"h{i}", "symbol": "Y/USDT:USDT"}
+        for i in range(3)
+    ]
+    out = mod.s14_branch_lines(rows, _band_file(tmp_path))
+    assert "- 1d-шортів 31 ≥ 30: плацебо 1d (п. B) — окремим кроком, протокол v2 з горизонтом 30 діб" in out
+    assert any(x.endswith("1d-угод 31 (≥ 30), 1d-свічок 10 (≥ 10) → читається") for x in out)
+    sh = next(x for x in out if x.startswith("    1d шорти"))
+    assert "n_факт 31, середнє демо +0.500; смуга n 31 з 40 рядків паспорта" in sh and "ковзні 10 вікон" in sh
+    assert "(неперекривних вікон 1) → вище 95-го перцентиля ковзної смуги" in sh
+    # main row: 31 x +0.5 and 3 x -1.0; «без 1d» = the three 4h longs (CI below 0): no A.4 caveat (needs «без 1d» CI to hold 0)
+    assert not any("ЗАСТЕРЕЖЕННЯ" in x for x in out)
+    assert not any("n_факт смуги шортів" in x for x in out)  # every 1d trade is a short: n of the band = n of the gate
+
+
+def _d1(i: int, side: str, r: float | None = 0.5) -> dict:
+    return {
+        "timeframe": "1d",
+        "side": side,
+        "signal_ts": T0 + (i % 10) * DAY,
+        "r_demo": r,
+        "link_id": f"{side}{i}",
+        "symbol": "X/USDT:USDT",
+    }
+
+
+def test_s14_branch_shorts_band_is_for_the_shorts_n_when_1d_longs_are_present(tmp_path, s14):
+    """Review 10.12, п. 2: 30 1d shorts + 6 1d longs on 10 bars (gate on all 36): the shorts band is r_band(v, 30), the
+    both-sides band r_band(v, 36), and a line says which n the shorts band used."""
+    rows = [_d1(i, "short") for i in range(30)] + [_d1(i, "long", -0.2) for i in range(6)]
+    out = mod.s14_branch_lines(rows, _band_file(tmp_path))
+    assert any(x.endswith("1d-угод 36 (≥ 30), 1d-свічок 10 (≥ 10) → читається") for x in out)
+    assert (
+        "    n_факт смуги шортів = 1d-шортів 30 (смуга для того самого n, що й середнє); поріг A.4 — за всіма 1d-угодами 36; "
+        "тлумачення правки 09.12, записано 10.12 до першої звірки"
+    ) in out
+    sh = next(x for x in out if x.startswith("    1d шорти"))
+    both = next(x for x in out if x.startswith("    1d обидва боки"))
+    assert "n_факт 30, середнє демо +0.500; смуга n 30 з 40 рядків паспорта" in sh
+    assert f"n_факт 36, середнє демо {(30 * 0.5 - 6 * 0.2) / 36:+.3f}; смуга n 36 з 45 рядків паспорта" in both
+
+
+def test_s14_branch_shorts_row_is_not_read_below_30_shorts_when_longs_meet_the_gate(tmp_path, s14):
+    """Review 10.12, п. 9 (amendment 10.12): 25 1d shorts + 6 1d longs meet the gate (31 trades, 10 bars), but the
+    shorts row is not compared with a band of n 25; the both-sides row is read at n 31."""
+    rows = [_d1(i, "short") for i in range(25)] + [_d1(i, "long", -0.2) for i in range(6)]
+    out = mod.s14_branch_lines(rows, _band_file(tmp_path))
+    assert any(x.endswith("1d-угод 31 (≥ 30), 1d-свічок 10 (≥ 10) → читається") for x in out)
+    sh = [x for x in out if x.startswith("    1d шорти")]
+    assert sh == ["    1d шорти: шорти 1d 25 з 30: смугу не читаємо (правка 10.12)"]
+    assert not any("n_факт смуги шортів" in x for x in out)
+    both = next(x for x in out if x.startswith("    1d обидва боки"))
+    assert f"n_факт 31, середнє демо {(25 * 0.5 - 6 * 0.2) / 31:+.3f}; смуга n 31 з 45 рядків паспорта" in both
+
+
+def test_s14_branch_gate_met_by_1d_longs_only_gives_no_shorts_band(tmp_path, s14):
+    """Review 10.12, п. 1: the gate holds (31 1d longs, 10 bars) with no closed 1d short: no exception; the shorts row
+    is not read (amendment 10.12: fewer than 30 1d shorts). The no-demo reading itself is tested in the analytics."""
+    rows = [_d1(i, "long") for i in range(31)] + [_d1(99, "short", None)]  # a short without R does not count
+    out = mod.s14_branch_lines(rows, _band_file(tmp_path))
+    sh = next(x for x in out if x.startswith("    1d шорти"))
+    assert sh == "    1d шорти: шорти 1d 0 з 30: смугу не читаємо (правка 10.12)"
+    assert "n_факт смуги шортів" not in "\n".join(out)
+    assert any(x.startswith("    1d обидва боки") and "смуга n 31 з 45" in x for x in out)
+
+
+@pytest.mark.parametrize(
+    ("content", "why"),
+    [
+        ('{"format": 1, "setup": "S14", "rows": {"1d шорти": {"r": [0.0, ', "не читається як JSON, JSONDecodeError"),
+        (json.dumps({k: v for k, v in _band_doc().items() if k != "format"}), "формат None, очікується 1"),
+        (json.dumps(_band_doc(format=2)), "формат 2, очікується 1"),
+        (json.dumps(_band_doc(setup="S12")), "сетап 'S12', очікується S14"),
+        (json.dumps(_band_doc(passport_check={"n": 1500, "mean": -0.049})), "контроль паспорта n 1500, -0.049; очікується 1868, -0.049"),
+        (json.dumps(_band_doc(rows={"1d шорти": {"days": 3}})), "rows['1d шорти'].r — не список скінченних чисел"),
+        # review 10.12, п. 8: a deeply nested array (RecursionError in json.loads) and 400-digit ints (np.isfinite / float)
+        ("[" * 100_000 + "]" * 100_000, "не читається як JSON, RecursionError"),
+        (json.dumps(_band_doc(rows={"1d шорти": {"r": [10**399], "days": 1}})), "rows['1d шорти'].r — не список скінченних чисел"),
+        (
+            json.dumps(_band_doc(passport_check={"n": 1868, "mean": 10**399})),
+            "контроль паспорта: n або mean — не скінченне число в межах float64",
+        ),
+    ],
+)
+def test_s14_branch_unusable_band_file_is_named_and_a1_a2_go_on(tmp_path, s14, content, why):
+    """Review 10.12, п. 3: a cut-off, foreign or old-format band file prints why and the A.1-A.2 rows stay."""
+    p = tmp_path / "band_1d_rows.json"
+    p.write_text(content, encoding="utf-8")
+    out = mod.s14_branch_lines([_d1(i, "short") for i in range(3)], p)
+    assert (
+        f"- A.3: файл смуги непридатний (band_1d_rows.json: {why}), перезапустити uv run python scripts/verify_s14_1d_branch.py --stage band"
+        in out
+    )
+    assert any(x.startswith("- A.1 основний рядок, усі 3: ") for x in out) and any(x.startswith("- A.2 1d (лише 1d-угоди): ") for x in out)
+    assert not any(x.startswith("    1d шорти") for x in out)
+
+
+def test_s14_band_file_written_by_the_band_stage_is_read_back(tmp_path, s14):
+    """verify_s14_1d_branch.band_doc + write_atomic: format / setup / passport check written, no temp file left, the
+    reconciliation reads it; a passport check off 1868 / -0.049 makes the same file unusable."""
+    import verify_s14_1d_branch as b14
+
+    p = tmp_path / "band_1d_rows.json"
+    rows = {"1d шорти": {"r": BAND_R, "days": 20}}
+    b14.write_atomic(p, json.dumps(b14.band_doc(rows, {"n": 1868, "mean": -0.04904}, "2026-12-10 05:00 UTC"), ensure_ascii=False))
+    assert not (tmp_path / "band_1d_rows.json.tmp").exists()
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    assert (doc["format"], doc["setup"], doc["passport_check"]) == (1, "S14", {"n": 1868, "mean": -0.04904})
+    out = mod.s14_branch_lines([_d1(i, "short") for i in range(3)], p)
+    assert any(x.startswith("- A.3 смуга паспорта 1d (band_1d_rows.json: ") and "контроль паспорта n 1868, -0.049;" in x for x in out)
+    assert any(x.startswith("    1d шорти (днів сигналу паспорта 20): n_факт 3; смуга n 30 з 40") for x in out)
+    b14.write_atomic(p, json.dumps(b14.band_doc(rows, {"n": 1869, "mean": -0.049}, "x")))
+    assert any(
+        x.startswith("- A.3: файл смуги непридатний (band_1d_rows.json: контроль паспорта n 1869") for x in mod.s14_branch_lines([], p)
+    )
+
+
+def test_s14_branch_caveat_and_flag_when_the_excess_sits_on_the_1d_branch(tmp_path, s14):
+    """Review 10.12, пп. 4-5: main mean above the n 50 band and its wider CI above 0, «без 1d» inside the band with a CI
+    holding 0 -> the A.4 caveat and the band flag (both band kinds named)."""
+    rows = [_d1(i, "short", 2.0) for i in range(20)]
+    rows += [
+        {
+            "timeframe": "4h",
+            "side": "long",
+            "signal_ts": T0 + i * DAY + 3_600_000,
+            "r_demo": 1.0 if i % 2 else -1.0,
+            "link_id": f"h{i}",
+            "symbol": "Y/USDT:USDT",
+        }
+        for i in range(20)
+    ]
+    out = mod.s14_branch_lines(rows, _band_file(tmp_path))
+    assert any(x.startswith("- A.4 ЗАСТЕРЕЖЕННЯ першим рядком звіту") for x in out)
+    assert (
+        "- A.4 ПРАПОРЕЦЬ першим рядком звіту (смуга n 50: i.i.d. і ковзна): основний вище, «без 1d» всередині — "
+        "надлишок над паспортом тримається на гілці 1d; статус не підвищується"
+    ) in out
+
+
 def test_open_and_other_are_classified_at_the_cutoff():
     """opened_ts < cutoff <= closed_ts -> open at the cutoff, whatever the status is today; filled after it -> other."""
     c = CUTOFF

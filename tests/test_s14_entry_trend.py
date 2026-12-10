@@ -116,3 +116,76 @@ def test_finite_rows_count_days_on_the_same_rows_as_n():
     v0, d0 = et.finite_rows(np.array([], dtype=np.int64), np.array([]))
     assert v0.size == 0 and d0 == 0
     assert (et.non_overlapping_windows(109, 30), et.non_overlapping_windows(29, 30), et.non_overlapping_windows(5, 0)) == (3, 0, 0)
+
+
+def test_bar_key_and_the_registered_gate():
+    assert et.bar_key("1d", 1000) != et.bar_key("4h", 1000) and et.bar_key("4h", 1000) == et.bar_key("4h", 1000.0)
+    assert et.branch_gate(30, 10) and not et.branch_gate(29, 10) and not et.branch_gate(30, 9)
+
+
+def test_band_reading_uses_the_actual_n_only_when_the_gate_holds():
+    flat = [0.0] * 60  # every window mean is 0: the band is a point
+    up, mid, down = [0.5] * 35, [0.0] * 35, [-0.5] * 35
+    a = et.band_reading(flat, up, True, reps=200)
+    assert (a.n_fact, a.band_n, a.windows, a.reading) == (35, 35, 1, "above")  # r_band(v, n_fact), 60 // 35 windows
+    assert a.mean == pytest.approx(0.5) and a.band["windows"] == 26  # 60 - 35 + 1 rolling windows
+    assert et.band_reading(flat, mid, True, reps=200).reading == "inside"
+    assert et.band_reading(flat, down, True, reps=200).reading == "below"
+    d = et.band_reading(flat, up[:8], False, reps=200)
+    assert (d.n_fact, d.band_n, d.windows, d.reading) == (8, 30, 2, "descriptive")  # reference band n 30, nothing compared
+    assert "середнє демо" not in et.band_text("x", d, 60) and "лише описово" in et.band_text("x", d, 60)
+    nb = et.band_reading(flat, [0.1] * 70, True, reps=200)
+    assert nb.reading == "no_band" and "смуги нема" in et.band_text("x", nb, 60)
+    # analytic rolling band: values 0..59 in time order, n 30 -> window means 14.5 .. 44.5 (31 windows), median 29.5
+    r = et.band_reading(np.arange(60.0), [100.0] * 30 + [float("nan")], True, reps=200)
+    assert r.n_fact == 30 and r.band["roll_p50"] == pytest.approx(29.5) and r.band["windows"] == 31 and r.reading == "above"
+    # the demo order does not change the reading; non-finite passport rows are dropped
+    assert et.band_reading([*flat, float("nan")], list(reversed(up)), True, reps=200) == a
+
+
+def test_band_reading_with_no_demo_rows_and_the_gate_met_builds_no_band():
+    """Review 10.12, п. 1: r_band(pv, 0) used to raise; with no finite demo R of the side there is no n_fact band."""
+    for demo in ([], [float("nan")]):
+        b = et.band_reading([0.0] * 40, demo, True, reps=50)
+        assert (b.n_fact, b.mean, b.band_n, b.windows, b.applies, b.reading) == (0, None, 0, 0, True, "no_demo")
+        assert b.band["windows"] == 0 and np.isnan(b.band["roll_p5"])
+        t = et.band_text("1d шорти", b, 40)
+        assert t == "1d шорти: n_факт 0; рядків паспорта 40, смугу не будуємо → " + et.READING_TEXT["no_demo"]
+    # below the gate an empty side is still the n 30 reference band, nothing compared
+    d = et.band_reading([0.0] * 40, [], False, reps=50)
+    assert (d.n_fact, d.band_n, d.windows, d.reading) == (0, 30, 1, "descriptive")
+
+
+def _doc(**over):
+    doc = {"format": 1, "setup": "S14", "passport_check": {"n": 1868, "mean": -0.04912}, "rows": {"1d шорти": {"r": [0.1, -1, 2]}}}
+    return {**doc, **over}
+
+
+def test_band_file_problem_checks_format_setup_passport_and_rows():
+    assert et.band_file_problem(_doc()) is None
+    assert et.band_file_problem(_doc(rows={})) is None  # a missing label is reported by the reader row by row
+    assert et.band_file_problem([1, 2]) == "не об'єкт JSON"
+    assert et.band_file_problem({k: v for k, v in _doc().items() if k != "format"}) == "формат None, очікується 1"
+    assert et.band_file_problem(_doc(format="1")) == "формат '1', очікується 1"
+    assert et.band_file_problem(_doc(setup="S12")) == "сетап 'S12', очікується S14"
+    assert et.band_file_problem(_doc(passport_check=None)) == "нема контрольних чисел паспорта (passport_check)"
+    assert et.band_file_problem(_doc(passport_check={"n": 1868, "mean": -0.0496})).startswith("контроль паспорта n 1868, -0.050")
+    assert et.band_file_problem(_doc(passport_check={"n": 1867, "mean": -0.049})).startswith("контроль паспорта n 1867")
+    assert et.band_file_problem(_doc(rows=[])) == "нема rows"
+    for bad in ({"days": 3}, {"r": "0.1"}, {"r": [0.1, None]}, {"r": [float("nan")]}, {"r": [True]}, 5, {"r": [10**399]}, {"r": [2**53]}):
+        assert et.band_file_problem(_doc(rows={"1d шорти": bad})) == "rows['1d шорти'].r — не список скінченних чисел"
+    assert et.band_file_problem(_doc(rows={"1d шорти": {"r": [2**53 - 1, -1, 0.5]}})) is None  # ints a float64 holds exactly
+    big = "контроль паспорта: n або mean — не скінченне число в межах float64"
+    assert et.band_file_problem(_doc(passport_check={"n": 1868, "mean": 10**399})) == big
+    assert et.band_file_problem(_doc(passport_check={"n": 10**399, "mean": -0.049})) == big
+    assert et.band_file_problem(_doc(passport_check={"n": 1868, "mean": float("inf")})) == big
+
+
+def test_band_file_problem_never_raises_on_an_unexpected_value():
+    """Review 10.12, п. 8: a value the checks do not foresee gives a problem string, not an exception."""
+
+    class Weird(dict):
+        def get(self, key, default=None):
+            raise TypeError("odd")
+
+    assert et.band_file_problem(Weird()) == "не перевіряється (TypeError)"

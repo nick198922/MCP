@@ -10,7 +10,8 @@ Registration: docs/ideas/IDEA-20261030-demo-setups-depth.md, section «Попе�
   band   part A.3: the passport's n = 30 band of the 1d rows (the passport verdict sample V = top-250 >= $1M + demo
          selection, its own chain, OOS from 2025-03, tf 1d; shorts and both sides), from the passport cache
          (~/.cache/tradedesk-agents/setup_passport/S14/cands); plus the 1d-only chain (``--tf 1d`` of the passport)
-         as a descriptive row. Passport R only.
+         as a descriptive row. Passport R only. Writes the verdict-sample 1d rows to ``band_1d_rows.json`` in the
+         cache dir for ``verify_s38_demo_vs_passport.py --setup S14 --stage run`` (A.3 / A.4 rows).
 
   uv run python scripts/verify_s14_1d_branch.py --stage count --cutoff 2026-12-09T15:40
   uv run python scripts/verify_s14_1d_branch.py --stage band
@@ -21,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import json
 import sqlite3
 import sys
 from collections import Counter
@@ -109,7 +111,34 @@ def stage_count(db: str, cutoff_ms: int, cache: Path, venue: str = "bybit") -> l
     return out
 
 
-def stage_band(passport: Path, s1_cache: Path, data_dir: Path) -> list[str]:
+BAND_SAMPLE = "вибірка вердикту паспорта S14 (топ-250 попереднього дня, ≥ $1M, відбір демо, спільний ланцюг), OOS ≥ 2025-03, tf 1d, R B у порядку t_in"
+
+
+def band_doc(rows: dict[str, Any], check: dict[str, Any], made: str) -> dict[str, Any]:
+    """The ``band_1d_rows.json`` document (checked on read by ``s14_entry_trend.band_file_problem``)."""
+    return {
+        "format": et.BAND_FILE_FORMAT,
+        "setup": et.BAND_FILE_SETUP,
+        "passport_check": check,
+        "sample": BAND_SAMPLE,
+        "made": made,
+        "rows": rows,
+    }
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write through a temp file in the same directory and ``replace``: a cut-off write never leaves a half file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def stage_band(
+    passport: Path, s1_cache: Path, data_dir: Path, rows_out: dict[str, Any] | None = None, check_out: dict[str, Any] | None = None
+) -> list[str]:
+    """``rows_out`` (if given) gets the passport R of the verdict-sample 1d rows by label (``band_1d_rows.json``, read
+    by ``verify_s38_demo_vs_passport.py --setup S14 --stage run`` for A.3 / A.4); ``check_out`` gets the n and E[R] of
+    the whole verdict sample (OOS), the passport check written next to them."""
     import verify_course_s14_ema as s1
     import verify_setup_passport as vsp
 
@@ -130,12 +159,16 @@ def stage_band(passport: Path, s1_cache: Path, data_dir: Path) -> list[str]:
         chain_name = "спільний ланцюг 4h+1d (вибірка вердикту паспорта)" if tf_only is None else "власний ланцюг лише 1d (--tf 1d, описово)"
         if tf_only is None:
             r = vsp.ci(T, V & OOS)
+            if check_out is not None:
+                check_out.update(n=int(r["n"]), mean=float(r["m"]))
             out.append(
                 f"звірка з паспортом (вердикт OOS топ-250; там n 1868, −0.049 [−0.188; +0.108]): n {int(r['n'])}, {r['m']:+.3f} [{r['lo']:+.3f}; {r['hi']:+.3f}]"
             )
         for lab, m in (("1d шорти", V & OOS & (T["tf"] == "1d") & (T["side"] == "short")), ("1d обидва боки", V & OOS & (T["tf"] == "1d"))):
             idx = np.flatnonzero(m)
             v, days = et.finite_rows(T["t_in"][idx], T["B"][idx])  # days over the same finite rows as n (review 09.12, п. 4)
+            if rows_out is not None and tf_only is None:
+                rows_out[lab] = {"r": [float(x) for x in v], "days": days}
             r = vsp.ci(T, m)
             line = f"{chain_name}, {lab}, OOS: n {v.size}, днів сигналу {days}, E[R] {r['m']:+.3f} [{r['lo']:+.3f}; {r['hi']:+.3f}]"
             if v.size >= 30:
@@ -167,7 +200,14 @@ def main(argv: list[str] | None = None) -> int:
     if a.stage == "count":
         lines = stage_count(a.db, ms(a.cutoff), cache)
     else:
-        lines = stage_band(Path(a.passport).expanduser(), Path(a.s1_cache).expanduser(), Path(a.data_dir).expanduser())
+        rows: dict[str, Any] = {}
+        check: dict[str, Any] = {}
+        lines = stage_band(Path(a.passport).expanduser(), Path(a.s1_cache).expanduser(), Path(a.data_dir).expanduser(), rows, check)
+        doc = band_doc(rows, check, f"{t0:%Y-%m-%d %H:%M} UTC")
+        write_atomic(cache / "band_1d_rows.json", json.dumps(doc, ensure_ascii=False))
+        sizes = ", ".join(f"{k} {len(v['r'])}" for k, v in rows.items())
+        bad = et.band_file_problem(doc)
+        lines.append(f"рядки смуги 1d: {cache / 'band_1d_rows.json'} ({sizes}); перевірка файлу: {bad or 'придатний'}")
     head = f"verify_s14_1d_branch --stage {a.stage} at {t0:%Y-%m-%d %H:%M} UTC; peak rss {cmn.rss_mb():.0f} MB"
     text = "\n".join([head, *lines]) + "\n"
     (cache / f"{a.stage}.txt").write_text(text, encoding="utf-8")

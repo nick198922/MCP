@@ -23,7 +23,9 @@ the scenario «each closed at the initial stop, -1R», missed entries and the sh
 while a group has fewer than 30 trades); ``--setup S3`` repeats the 30.10 S3 comparison
 (``scripts/verify_s3_demo_vs_passport.py``, same passport numbers) with the fee / exit-slippage rows and the
 timeframe x side and break-even-rule splits; ``--setup S14`` sets the S14 demo trades (v3) against the S14 passport
-(``docs/verification/2026-10-30-passport-s14-s16.md``) with the same splits; ``--seen-cutoff`` (a repeat comparison) adds, per group, the rows of the trades
+(``docs/verification/2026-10-30-passport-s14-s16.md``) with the same splits and the 1d-branch rows A.1-A.4 of the 09.12
+registration (CI by signal bar next to the daily one, «без 1d», «1d», the 1d passport band from ``--s14-band-rows``,
+written by ``verify_s14_1d_branch.py --stage band``); ``--seen-cutoff`` (a repeat comparison) adds, per group, the rows of the trades
 an earlier comparison saw (closed before it) and of the new ones.
 CI: bootstrap clustered by the UTC day of the signal bar (``liquidation_flush.cluster_bootstrap_ci`` through the S12
 script's ``stat``). R is per trade risk, not on capital. The passport bands are defined for n = 30: a group with fewer
@@ -43,6 +45,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import math
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -54,10 +57,12 @@ import demo_vs_backtest as dvb  # scripts/demo_vs_backtest.py: read-only loaders
 import verify_demo_vs_placebo as vp  # protocol v2 deltas and rows (stage placebo of the S38 review)
 import verify_s12_demo_vs_passport as v12  # loader by status, candle caches, clustered stat and its format
 
-from tradedesk.analytics import demo_shadow, gold_tokens
+from tradedesk.analytics import demo_shadow, gold_tokens, signal_days
 from tradedesk.analytics import s12_demo_audit as audit
+from tradedesk.analytics import s14_entry_trend as et
 from tradedesk.analytics import s38_demo_review as s38r
 from tradedesk.analytics.demo_vs_backtest import TURNOVER_GROUPS, Replay
+from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci
 from tradedesk.config import Settings
 from tradedesk.core.envelope import Builder
 from tradedesk.runtime import Runtime
@@ -379,6 +384,154 @@ def passport_lines(s: dict[str, Any], review: bool = False) -> list[str]:
     return out
 
 
+# S14, the 1d branch apart (registration 09.12 in IDEA-20261030-demo-setups-depth, «Попередня реєстрація: S14, гілка 1d
+# і trend_ok на свічці входу», A.1-A.4): the passport rows of the 1d band come from verify_s14_1d_branch.py --stage band.
+S14_BAND_ROWS = "~/.cache/tradedesk-agents/s14-1d-branch/band_1d_rows.json"
+S14_BAND_LABELS = ("1d шорти", "1d обидва боки")  # A.3: the main band (all 1d demo trades so far are shorts), the second
+
+
+def has_r(r: dict[str, Any], key: str = "r_demo") -> bool:
+    """A row with a finite R. The S14 branch rows filter with this everywhere (stat, bar CI, gate, band), so their n
+    agree; SQLite stores NaN as NULL, so on journal rows it keeps exactly the rows ``v12.stat`` keeps (``is not None``)."""
+    x = r.get(key)
+    return x is not None and math.isfinite(float(x))
+
+
+def bar_ci(rows: list[dict[str, Any]], key: str = "r_demo") -> tuple[tuple[float, float] | None, int]:
+    """A.1: the cluster bootstrap CI with the cluster «signal bar» (timeframe, signal_ts), and the number of such bars;
+    the same rows, seed and draws as the daily ``v12.stat``."""
+    pairs = [(float(r[key]), et.bar_key(str(r["timeframe"]), int(r["signal_ts"]))) for r in rows if has_r(r, key)]
+    bars = [c for _, c in pairs]
+    ci = cluster_bootstrap_ci([v for v, _ in pairs], bars, n_boot=v12.N_BOOT, seed=v12.SEED) if len(pairs) >= 2 else None
+    return ci, len(set(bars))
+
+
+def fin_stat(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """``v12.stat`` over the rows with a finite R (the same rows as ``bar_ci`` and the A.4 gate)."""
+    return v12.stat([r for r in rows if has_r(r)], "r_demo")
+
+
+def load_band_rows(path: Path | None) -> tuple[dict[str, Any] | None, str]:
+    """(the parsed, checked ``band_1d_rows.json`` or None, the A.3 header line). A missing, unreadable or foreign file
+    gives None and a line saying why; the rows A.1-A.2 go on regardless."""
+    redo = "uv run python scripts/verify_s14_1d_branch.py --stage band"
+    if path is None or not path.exists():
+        return None, f"- A.3 смуга паспорта 1d: файлу {path} нема ({redo})"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:  # RecursionError: deeply nested JSON
+        return None, f"- A.3: файл смуги непридатний ({path.name}: не читається як JSON, {type(e).__name__}), перезапустити {redo}"
+    bad = et.band_file_problem(doc)
+    if bad is not None:
+        return None, f"- A.3: файл смуги непридатний ({path.name}: {bad}), перезапустити {redo}"
+    pc = doc["passport_check"]
+    return doc, (
+        f"- A.3 смуга паспорта 1d ({path.name}: {doc.get('sample', '?')}; контроль паспорта n {pc['n']}, {float(pc['mean']):+.3f}; "
+        f"зроблено {doc.get('made', '?')})"
+    )
+
+
+def ci_pair(rows: list[dict[str, Any]]) -> tuple[str, tuple[float, float] | None]:
+    """A.1 line under a row: the CI by signal bar and by signal day with their cluster counts; the wider one decides."""
+    s = fin_stat(rows)
+    bci, nbar = bar_ci(rows)
+    dci = s.get("ci")
+    txt = lambda c: "[—]" if c is None else f"[{c[0]:+.3f}; {c[1]:+.3f}]"  # noqa: E731
+    if bci is None or dci is None:
+        wide, which = (dci or bci), "одного з CI нема (кластерів < 2)"
+    elif dci[1] - dci[0] >= bci[1] - bci[0]:
+        wide, which = dci, "денний"
+    else:
+        wide, which = bci, "свічковий (ширший за денний — не так, як очікувала реєстрація)"
+    line = (
+        f"    CI кластер «свічка сигналу» (timeframe, signal_ts) {txt(bci)}, свічок {nbar}; "
+        f"кластер «день сигналу» {txt(dci)}, днів {s.get('days', 0)}; рішення — за ширшим: {which}"
+    )
+    return line, wide
+
+
+def band_pos(m: float, band: tuple[float, float]) -> str:
+    return "вище" if m > band[1] else ("нижче" if m < band[0] else "всередині")
+
+
+def s14_branch_lines(rows: list[dict[str, Any]], band_rows: Path | None) -> list[str]:  # noqa: PLR0912 - one linear block
+    """Rows A.1-A.4 of the S14 registration 09.12 over the main row's sample (R per trade risk, not on capital)."""
+    out = ["", "## S14: гілка 1d окремо (реєстрація 09.12, A.1–A.4; R на ризик угоди, не на капітал)"]
+    main = fin_stat(rows)
+    line, main_wide = ci_pair(rows)
+    out += [f"- A.1 основний рядок, усі {len(rows)}: {v12.fmt(main)}", line]
+    no1d = [r for r in rows if r.get("timeframe") != "1d"]
+    one = [r for r in rows if r.get("timeframe") == "1d" and has_r(r)]  # closed 1d trades with a finite R
+    tfs = "/".join(sorted({str(r.get("timeframe")) for r in no1d})) or "—"
+    s_no = fin_stat(no1d)
+    line, no_wide = ci_pair(no1d)
+    out += [f"- A.2 без 1d ({tfs}, обидва боки): {v12.fmt(s_no)}", line]
+    v1, bars_1d = et.finite_rows([int(r["signal_ts"]) for r in one], [float(r["r_demo"]) for r in one])  # 1d: a UTC day is one bar
+    d1 = signal_days.day_share(one, key="r_demo", ts_key="signal_ts")
+    out.append(f"- A.2 1d (лише 1d-угоди): {v12.fmt(fin_stat(one))}")
+    out.append(f"    1d-свічок сигналу {bars_1d} (для 1d день = свічка): {signal_days.day_share_text(d1)}")
+    shorts_1d = [r for r in one if r.get("side") == "short"]
+    k = len(shorts_1d)
+    if k < et.PLACEBO_MIN_SHORTS:
+        out.append(f"- 1d-шортів {k} з {et.PLACEBO_MIN_SHORTS}; плацебо 1d ще не рахується")
+    else:
+        out.append(f"- 1d-шортів {k} ≥ {et.PLACEBO_MIN_SHORTS}: плацебо 1d (п. B) — окремим кроком, протокол v2 з горизонтом 30 діб")
+    gate = et.branch_gate(int(v1.size), bars_1d)
+    out.append(
+        f"- A.4 поріг читання 1d: 1d-угод {v1.size} (≥ {et.BRANCH_MIN_N}), 1d-свічок {bars_1d} (≥ {et.BRANCH_MIN_BARS}) → "
+        + ("читається" if gate else "не досягнуто, рядок 1d лише описовий")
+    )
+    data, head = load_band_rows(band_rows)
+    out.append(head)
+    # amendment 10.12 (before the first gated reading): with the gate met but fewer than 30 closed 1d shorts (e.g. met by
+    # 1d longs) the shorts row is not compared with a band of a small n
+    shorts_read = k >= et.SHORTS_BAND_MIN_N
+    if data is not None and gate and shorts_read and k != v1.size:
+        out.append(
+            f"    n_факт смуги шортів = 1d-шортів {k} (смуга для того самого n, що й середнє); поріг A.4 — за всіма 1d-угодами "
+            f"{v1.size}; тлумачення правки 09.12, записано 10.12 до першої звірки"
+        )
+    for lab in S14_BAND_LABELS:
+        if data is None:
+            break
+        pr = data["rows"].get(lab)
+        if pr is None:
+            out.append(f"    {lab}: у файлі рядків нема")
+            continue
+        if lab == "1d шорти" and gate and not shorts_read:
+            out.append(f"    {lab}: шорти 1d {k} з {et.SHORTS_BAND_MIN_N}: смугу не читаємо (правка 10.12)")
+            continue
+        # n_fact of a band = the demo rows its mean is over: the 1d shorts for «1d шорти» (k), all 1d trades for «обидва
+        # боки»; the gate stays on all 1d trades (A.4). Reading of the 09.12 amendment («n_факт — кількість закритих
+        # 1d-угод»), recorded 10.12 before the first reconciliation; printed above when k differs from the 1d count.
+        demo = [float(r["r_demo"]) for r in (shorts_1d if lab == "1d шорти" else one)]
+        b = et.band_reading(pr["r"], demo, gate, reps=v12.N_BOOT, seed=v12.SEED)
+        out.append("    " + et.band_text(f"{lab} (днів сигналу паспорта {pr.get('days')})", b, len(pr["r"])))
+    n_ref, iid, sl, src = REF_BAND
+    if main.get("n") and s_no.get("n"):
+        out.append(
+            f"- A.4 смуга n {n_ref} ({src}): основний {band_pos(main['mean'], iid)} i.i.d. / {band_pos(main['mean'], sl)} ковзної; "
+            f"«без 1d» {band_pos(s_no['mean'], iid)} i.i.d. / {band_pos(s_no['mean'], sl)} ковзної "
+            "(основний вище, «без 1d» всередині → першим рядком «надлишок над паспортом тримається на гілці 1d», статус не підвищується)"
+        )
+        hit = [
+            nm
+            for nm, bd in (("i.i.d.", iid), ("ковзна", sl))
+            if band_pos(main["mean"], bd) == "вище" and band_pos(s_no["mean"], bd) == "всередині"
+        ]
+        if hit:
+            out.append(
+                f"- A.4 ПРАПОРЕЦЬ першим рядком звіту (смуга n {n_ref}: {' і '.join(hit)}): основний вище, «без 1d» всередині — "
+                "надлишок над паспортом тримається на гілці 1d; статус не підвищується"
+            )
+    if main_wide is not None and no_wide is not None and main_wide[0] > 0 and no_wide[0] <= 0 <= no_wide[1]:
+        out.append(
+            "- A.4 ЗАСТЕРЕЖЕННЯ першим рядком звіту: нижня межа ширшого CI основного рядка > 0, а CI «без 1d» містить 0 — "
+            "надлишок тримається на гілці 1d; перевагою S14 це не називати"
+        )
+    return out
+
+
 def ts_txt(ms: int) -> str:
     return f"{datetime.fromtimestamp(int(ms) / 1000, UTC):%Y-%m-%d %H:%M:%S}"
 
@@ -601,6 +754,11 @@ def main(argv: list[str] | None = None) -> int:
         "--run-rows",
         help="stage placebo: <tag>_rows.json of the review run (its link_id and sample_hash); default <cache-dir>/<out-tag>_rows.json",
     )
+    ap.add_argument(
+        "--s14-band-rows",
+        default=S14_BAND_ROWS,
+        help="--setup S14, stage run: band_1d_rows.json of verify_s14_1d_branch.py --stage band (passport R of the 1d band, A.3)",
+    )
     a = ap.parse_args(argv)
     configure(a.setup)
     bounds = tuple(sorted(v12.parse_utc(x) for x in a.seen_cutoff or ()))
@@ -634,9 +792,10 @@ def main(argv: list[str] | None = None) -> int:
         return smoke(a.db, cutoff_ms, cache, a.venue, seen_ms=seen_ms)
     # «один день сигналу — одна ставка» (09.12): with --placebo-rows the shorts of the main row get their v2 Δ by link_id
     pr = Path(a.placebo_rows).expanduser() if a.placebo_rows else None
+    sb = Path(a.s14_band_rows).expanduser()
     if len(bounds) > 1:
-        return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, seen_bounds=bounds, placebo_rows=pr)
-    return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, placebo_rows=pr)
+        return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, seen_bounds=bounds, placebo_rows=pr, s14_band=sb)
+    return run(a.db, cutoff_ms, cache, a.venue, a.out_tag, seen_ms=seen_ms, placebo_rows=pr, s14_band=sb)
 
 
 def run(  # noqa: PLR0912, PLR0915 - one linear report
@@ -651,8 +810,12 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
     review_n: int | None = None,
     review_hash: str | None = None,
     placebo_rows: Path | None = None,
+    s14_band: Path | None = None,
 ) -> int:
     """The registered comparison: prints the report and writes ``<tag>.txt`` and ``<tag>_rows.json`` to ``cache``.
+
+    ``--setup S14`` adds the rows A.1-A.4 of the 09.12 registration (``s14_branch_lines``); ``s14_band`` is the
+    ``band_1d_rows.json`` of ``verify_s14_1d_branch.py --stage band`` (passport R of the 1d band).
 
     ``review_n`` (the S38 review, ``run_first_n``): the sample is the first ``review_n`` v5 trades without gold closed
     before the cutoff (``s38_demo_review.sample``); it must have the hash ``review_hash`` of the selection that set the
@@ -737,6 +900,10 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
         elif s.get("n"):
             p(f"    паспорта для версій {sorted(str(x) for x in pk - {SETUP})} тут немає: з паспортом {SETUP} не звіряю")
         if name == all_name:  # registered 09.12 (IDEA-20261030-demo-setups-depth): under the main row only
+            if SETUP == "S14":  # A.1: the CI above is the daily one; the lower bound is read off the wider of the two
+                p(
+                    "    CI тут — кластер «день сигналу»; нижня межа для вердикту — за ширшим з CI день / свічка (розділ «S14: гілка 1d», A.1)"
+                )
             L.extend(v12.signal_day_lines(sub, placebo_rows))
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»,
     # as in docs/changes/2026-11-12-checkpoint-orphan-stop-scenario.md, descriptive only
@@ -756,6 +923,8 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
         "відкритих / orphaned на cutoff немає" if first is None else f"сигнал < {datetime.fromtimestamp(first / 1000, UTC):%Y-%m-%d %H:%M}"
     )
     p(f"- розв'язана когорта ({since}; описово, без вердикту) {fmt(stat(coh, 'r_demo'))}")
+    if SETUP == "S14":  # registration 09.12, A.1-A.4: over the main row «усі N»
+        L.extend(s14_branch_lines(rows, s14_band))
     p("")
     s38 = [r for r in rows if r["passport"] == SETUP]  # the name stays from the S38-only version: trades with this passport
     p(f"## Оборот монети в день входу (денна свічка Bybit, UTC), угоди з паспортом {SETUP}")

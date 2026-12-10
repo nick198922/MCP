@@ -506,7 +506,10 @@ def s14_branch_lines(rows: list[dict[str, Any]], band_rows: Path | None) -> list
         # 1d-угод»), recorded 10.12 before the first reconciliation; printed above when k differs from the 1d count.
         demo = [float(r["r_demo"]) for r in (shorts_1d if lab == "1d шорти" else one)]
         b = et.band_reading(pr["r"], demo, gate, reps=v12.N_BOOT, seed=v12.SEED)
-        out.append("    " + et.band_text(f"{lab} (днів сигналу паспорта {pr.get('days')})", b, len(pr["r"])))
+        # «days» of a foreign or edited file may be anything: print it only as a plain int (bool is an int subclass)
+        days = pr.get("days")
+        days_txt = str(days) if isinstance(days, int) and not isinstance(days, bool) else "?"
+        out.append("    " + et.band_text(f"{lab} (днів сигналу паспорта {days_txt})", b, len(pr["r"])))
     n_ref, iid, sl, src = REF_BAND
     if main.get("n") and s_no.get("n"):
         out.append(

@@ -265,6 +265,31 @@ def _guarded_transport() -> httpx.AsyncHTTPTransport:
     return transport
 
 
+def _parse_location(resp: httpx.Response) -> httpx.URL:
+    """The redirect target of a 3xx answer, or ``_RedirectRefused`` when the Location is malformed. Reads every part
+    httpx reads later in ``Client._build_redirect_request`` (which runs after the response hooks, also with
+    ``follow_redirects=False``, to fill ``response.next_request``), so a broken Location fails here, as the provider's
+    answer, instead of escaping from ``client.request`` as ``InvalidURL`` / ``idna.IDNAError`` that ``Http._once``
+    would file as ``config``. No DNS lookup, no scheme or address policy."""
+    try:
+        location = httpx.URL(resp.headers["location"])
+        no_host = bool(location.scheme) and not location.host
+        url = resp.request.url.join(location)
+        url.host  # noqa: B018  (decodes punycode: idna.IDNAError, a UnicodeError, on a bad A-label such as ``xn--``)
+    except (httpx.InvalidURL, UnicodeError) as e:
+        raise _RedirectRefused(f"malformed redirect Location refused ({type(e).__name__}: {e})") from None
+    if no_host:
+        raise _RedirectRefused("malformed redirect Location refused (scheme without a host)")
+    return url
+
+
+async def _check_location(resp: httpx.Response) -> None:
+    """Response hook of a client that does not follow redirects: only ``_parse_location`` (a 3xx is returned to the
+    caller, nothing is followed, so the target policy of ``_refuse_unsafe_redirect`` does not apply)."""
+    if resp.has_redirect_location:
+        _parse_location(resp)
+
+
 async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     """Response hook of a client that follows redirects: only to https, never to localhost, a non-global IP literal
     (the unauthenticated HTTP mode of this server listens on 127.0.0.1) or a short IPv4 form such as ``127.1`` (no
@@ -278,23 +303,15 @@ async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     a client given its own transport (tests, ``scripts/binance_import.py`` under test) has only this hook, and the
     hook-time lookup is a second DNS query per hop (the stub resolver usually caches it). A Location
     httpx cannot parse (``0177.0.0.1``, full-width digits) is refused too: the provider's answer is broken, not our
-    configuration, so it must not reach the ``config`` branch of ``Http._once``. ``url.host`` decodes punycode and
-    raises ``idna.IDNAError`` (a ``UnicodeError``) on a bad A-label such as ``xn--``, so it is read inside the same
-    ``try``. A Location with a scheme but no host (``https:\\\\127.0.0.1/x``, ``https:///x``) is refused as well:
-    ``Client._redirect_url`` parses the Location itself (not via ``join``), copies in the origin host outside this
-    hook and, for the backslash form, fails there with ``InvalidURL`` (the ``config`` branch again). A relative
-    ``/path`` has no scheme, gets its host from the join and is followed."""
+    configuration, so it must not reach the ``config`` branch of ``Http._once``; ``_parse_location`` does that part
+    (``url.host`` decodes punycode and raises ``idna.IDNAError`` on ``xn--``; a Location with a scheme but no host,
+    ``https:\\\\127.0.0.1/x`` or ``https:///x``, is refused because ``Client._redirect_url`` would copy in the origin
+    host outside this hook and, for the backslash form, fail there with ``InvalidURL``). A relative ``/path`` has no
+    scheme, gets its host from the join and is followed."""
     if not resp.has_redirect_location:
         return
-    try:
-        location = httpx.URL(resp.headers["location"])
-        no_host = bool(location.scheme) and not location.host
-        url = resp.request.url.join(location)
-        host = (url.host or "").lower().rstrip(".")
-    except (httpx.InvalidURL, UnicodeError) as e:
-        raise _RedirectRefused(f"malformed redirect Location refused ({type(e).__name__}: {e})") from None
-    if no_host:
-        raise _RedirectRefused("malformed redirect Location refused (scheme without a host)")
+    url = _parse_location(resp)
+    host = (url.host or "").lower().rstrip(".")
     if _short_ipv4(host):
         raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (short IPv4 form)")
     if _is_ip_literal(host):
@@ -353,7 +370,9 @@ class Http:
             # Off by default (httpx's own default); on for a download endpoint that answers with a redirect to storage.
             "follow_redirects": follow_redirects,
             "max_redirects": MAX_REDIRECTS,
-            "event_hooks": {"response": [_refuse_unsafe_redirect]} if follow_redirects else {},
+            # httpx parses a 3xx Location even when it does not follow it (response.next_request): _check_location
+            # turns a malformed one into backend_error there too.
+            "event_hooks": {"response": [_refuse_unsafe_redirect if follow_redirects else _check_location]},
         }
         self._client_obj: httpx.AsyncClient | None = None
         self._limiter = TokenBucket(rate, burst)
@@ -420,11 +439,16 @@ class Http:
                 last = ProviderError(self.provider, "network", f"timeout: {type(e).__name__}")
                 if self._unsent_only and not isinstance(e, _UNSENT):
                     break
-            except (httpx.InvalidURL, httpx.CookieConflict, UnicodeEncodeError) as e:
+            except (httpx.InvalidURL, httpx.CookieConflict, UnicodeError) as e:
                 # Deterministic, before anything is sent, the same on every attempt, so no retry: a broken URL (it may
-                # carry an API key, scrubbed by _fail) or a non-ASCII header value (UnicodeEncodeError from the lazy
-                # client; the message names only codec and positions). CookieConflict is defensive: httpx 0.28 raises
-                # it only from Cookies.get(), never while sending. Not ValueError broadly: it would hide parsing bugs.
+                # carry an API key, scrubbed by _fail), a bad A-label in our base URL (`xn--`: idna.IDNAError, a
+                # UnicodeError) or a non-ASCII header value (UnicodeEncodeError from the lazy client; the message names
+                # only codec and positions). A malformed redirect Location (bad A-label, `https:\\host`) is the
+                # provider's answer, not ours: the response hook of every client (_refuse_unsafe_redirect when it
+                # follows redirects, _check_location when not) parses it first and raises _RedirectRefused
+                # (backend_error below). CookieConflict is
+                # defensive: httpx 0.28 raises it only from Cookies.get(), never while sending. Not ValueError broadly
+                # (UnicodeError is one): it would hide parsing bugs.
                 raise self._fail("config", f"{type(e).__name__}: {e}") from None
             except _RedirectRefused as e:
                 raise self._fail("backend_error", str(e)) from None  # the same answer on every attempt: no retry

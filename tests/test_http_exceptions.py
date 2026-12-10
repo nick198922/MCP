@@ -118,6 +118,70 @@ async def test_non_ascii_header_value_is_config_error():
     assert key not in (snap["last_detail"] or "")
 
 
+@pytest.mark.parametrize("redirects", [False, True])
+async def test_bad_idna_base_url_is_config_error(redirects):
+    """A base URL with a bad A-label (`xn--`) makes httpx raise idna.IDNAError, a UnicodeError but not a
+    UnicodeEncodeError, before anything is sent. It is our configuration: `config`, no retry
+    (review docs/reviews/2026-12-10-connect-time-address-check.md, item 5)."""
+    handler, calls = _raising(AssertionError("must not be sent"))
+    health = HealthRegistry()
+    http = Http(
+        "test", "https://xn--.com", transport=httpx.MockTransport(handler), health=health, follow_redirects=redirects,
+        retries=2, backoff_base=0.0,
+    )  # fmt: skip
+    with pytest.raises(ProviderError) as ei:
+        await http.get_json("/x")
+    assert ei.value.reason == "config"
+    assert "IDNAError" in ei.value.detail
+    assert calls["n"] == 0
+    snap = health.snapshot()["providers"]["test"]
+    assert snap["failures"] == 1 and snap["last_reason"] == "config"
+
+
+def _redirecting(location: bytes):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(302, headers=[(b"Location", location)], content=b"moved")
+
+    return handler, calls
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        b"https://xn--/x",  # bad A-label: idna.IDNAError (a UnicodeError) from url.host
+        b"https://xn--zz.example.com/x",
+        b"https:\\\\127.0.0.1/x",  # scheme, no host: httpx would copy in the origin host, then InvalidURL
+        b"https://0177.0.0.1/x",  # unparsable: was RemoteProtocolError -> network with a retry
+    ],
+)
+async def test_malformed_location_without_follow_redirects_is_backend_error(location):
+    """httpx builds `response.next_request` from a 3xx Location even with follow_redirects=False, after the server
+    answered; a broken Location used to escape as IDNAError / InvalidURL and land in the `config` branch, so health
+    blamed our configuration (review docs/reviews/2026-12-10-http-bad-base-url.md, item 1). It is the provider's
+    answer: `backend_error`, one request, no retry."""
+    handler, calls = _redirecting(location)
+    http, health = make_http(handler, retries=2)
+    with pytest.raises(ProviderError) as ei:
+        await http.get_json("/x")
+    assert ei.value.reason == "backend_error"
+    assert "malformed redirect Location" in ei.value.detail
+    assert calls["n"] == 1
+    snap = health.snapshot()["providers"]["test"]
+    assert snap["failures"] == 1 and snap["last_reason"] == "backend_error"
+
+
+async def test_parseable_location_without_follow_redirects_is_returned():
+    """The hook of a non-following client only parses the Location: no https / address policy (nothing is followed),
+    so a 3xx to http://127.0.0.1 comes back to the caller as before."""
+    handler, calls = _redirecting(b"http://127.0.0.1/x")
+    http, _ = make_http(handler, retries=2)
+    assert (await http.get_bytes("/x")).data == b"moved"
+    assert calls["n"] == 1
+
+
 async def test_secret_in_stream_error_is_scrubbed():
     handler, _ = _raising(httpx.StreamError(f"stream for https://example.test/v2/{SECRET}/rpc closed"))
     http, _ = make_http(handler, secrets=(SECRET,))

@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import os
 import re
@@ -396,7 +397,8 @@ def test_analyser_may_run_show_and_the_prompt_gives_the_call(tmp_path, monkeypat
     assert f"Bash({cw.SHOW_CMD}:*)" in cw.ALLOWED and cw.SHOW_CMD.startswith(f"/usr/bin/python3 -I {cw.REPO_DIR}/scripts/")
     for tool in ("Edit", "Write"):
         assert f"{tool}(/{cw.REPO_DIR}/**)" in cw.DENIED and f"{tool}(//" in f"{tool}(/{cw.REPO_DIR}/**)"
-        assert f"{tool}(~/.local/bin/**)" in cw.DENIED
+        assert f"{tool}(~/.*/**)" in cw.DENIED  # covers ~/.local/bin, first in the analyser's PATH
+        assert f"{tool}(~/.local/**)" in cw.DENIED  # the same without a mask (review 606, second round, item 1)
         assert f"{tool}(/{cw.WATCH_DIR}/.git/**)" in cw.DENIED  # the watch clone's .git/: git runs there after the analyser
         assert str(cw.WATCH_DIR).startswith("/")  # so the rule starts with //, an absolute path
     assert "Read(//etc/**)" in cw.DENIED and "Read(/etc/**)" not in cw.DENIED  # /etc/** would be project-relative
@@ -903,11 +905,134 @@ def test_analyser_has_no_cp_or_mkdir_and_may_not_write_git_or_login_files():
     # review 2026-12-10-channel-watch-no-cp, item 1: the Read denies do not bind a Bash command, so `head ~/.config/…`
     # under Bash(head:*) would print a secret for Write to commit; the only Bash rule is the bounded show
     assert [t for t in cw.ALLOWED if t.startswith("Bash")] == [f"Bash({cw.SHOW_CMD}:*)"]
-    for path in ("~/.gitconfig", "~/.config/git/**", "~/.bashrc", "~/.profile", "~/.config/systemd/**"):
-        for tool in ("Edit", "Write"):
-            assert f"{tool}({path})" in cw.DENIED
+    for target in (".gitconfig", ".bashrc", ".profile", ".config/git/config", ".config/systemd/user/x.service"):
+        assert denied_edit_write(Path.home() / target)
     rules = (cw.REPO_DIR / "docs" / "agents" / "channel-watch.md").read_text(encoding="utf-8")
     assert "(`cp`" not in rules and "Do not copy files" in rules
+
+
+def covers(rule: str, target: Path) -> bool:
+    """A model of an Edit / Write rule path (gitignore syntax: `*` within a segment, a trailing `/**` for what lies
+    under it, a pattern that names a directory covers its contents): // is the root, ~ the home."""
+    if rule == "~" or rule.startswith("~/"):
+        root, rest = Path.home(), rule[2:]
+    else:
+        assert rule.startswith("//"), rule
+        root, rest = Path("/"), rule[2:]
+    pattern = [s for s in rest.split("/") if s]
+    under = bool(pattern) and pattern[-1] == "**"
+    pattern = pattern[:-1] if under else pattern
+    assert "**" not in pattern, rule
+    try:
+        parts = target.relative_to(root).parts
+    except ValueError:
+        return False
+    if len(parts) < len(pattern) + under:
+        return False
+    return all(fnmatch.fnmatchcase(p, q) for p, q in zip(parts, pattern, strict=False))
+
+
+def edit_write_rules() -> list[str]:
+    return [t[t.index("(") + 1 : -1] for t in cw.denied_tools() if t.startswith(("Edit(", "Write("))]
+
+
+def denied_edit_write(target: Path) -> bool:
+    """Both Edit and Write of target are denied."""
+    rules = [t for t in cw.denied_tools() if t.startswith(("Edit(", "Write("))]
+    return all(any(t.startswith(f"{tool}(") and covers(t[len(tool) + 1 : -1], target) for t in rules) for tool in ("Edit", "Write"))
+
+
+def test_covers_models_the_rules():
+    home = Path.home()
+    assert covers("~/.local/**", home / ".local" / "bin" / "uv") and covers("//etc/**", Path("/etc/x"))
+    assert not covers("~/.local/**", home / ".local") and not covers("//etc/**", Path("/var/x"))
+    assert covers("~/**", home / "tradedesk-watch" / "docs" / "library" / "LIB-x.md")  # review 606, item 6
+    assert covers("~/.*", home / ".gitconfig") and covers("~/.*", home / ".config" / "gh" / "hosts.yml")
+    assert covers("~/.*/**", home / ".ssh" / "config") and not covers("~/.*/**", home / ".netrc")
+    assert not covers("~/.*", home / "tradedesk-watch" / ".git" / "config")  # a dot segment below the first one
+    assert not covers("~/.*", home / "bin" / "git") and covers("~/bin/**", home / "bin" / "git")
+
+
+def test_analyser_may_not_write_the_files_that_run_code_outside_the_clones():
+    # item 606 (BACKLOG «залишок пункту 604»): Write / Edit stay allowed everywhere but DENIED until a live probe shows
+    # how acceptEdits treats a path-scoped allow rule, so the deny-list names the paths that run code or hold state.
+    # Review 606, item 3: a list of dotfiles by name is never complete, so every dot path of the home and ~/bin are denied
+    for path in ("~/.*", "~/.*/**", "~/bin/**", "~/tradedesk-agents/**", "//var/lib/tradedesk-mcp/**"):
+        for tool in ("Edit", "Write"):
+            assert f"{tool}({path})" in cw.DENIED
+    # review 606, second round, item 1: the masks rest on an unprobed split of `~/.*` by Claude Code, so the riskiest
+    # dot paths are also denied by name; checked literally (as on main), not through the covers() model
+    denied = cw.denied_tools()
+    for path in (
+        "~/.gitconfig",
+        "~/.git-credentials",
+        "~/.bashrc",
+        "~/.profile",
+        "~/.bash_profile",
+        "~/.bash_login",
+        "~/.bash_logout",
+        "~/.netrc",
+        "~/.tmux.conf",
+        "~/.claude.json",
+        "~/.ssh/**",
+        "~/.config/**",
+        "~/.local/**",
+        "~/.cache/**",
+        "~/.claude/**",
+        "~/.gnupg/**",
+    ):
+        for tool in ("Edit", "Write"):
+            assert f"{tool}({path})" in denied, (tool, path)
+    home = Path.home()
+    for target in (
+        ".ssh/config",  # ProxyCommand on a push over ssh
+        ".bash_profile",
+        ".bash_logout",
+        ".local/bin/uv",
+        ".cache/uv/x.py",  # uv's package cache
+        ".claude/settings.json",  # Claude Code hooks
+        ".claude.json",
+        ".tmux.conf",
+        ".netrc",
+        "bin/git",  # the stock ~/.profile puts ~/bin in PATH
+        "tradedesk-agents/tests/conftest.py",  # the agents' pytest runs it
+    ):
+        assert denied_edit_write(home / target), target
+    assert denied_edit_write(Path("/var/lib/tradedesk-mcp/demo.db"))
+    # every absolute rule starts with //, a home rule with ~/ (a single / would be relative to the project)
+    paths = edit_write_rules()
+    assert all(p.startswith(("//", "~/")) for p in paths)
+
+    # none of them covers what the analyser has to write: docs/library/** and docs/calls/calls.csv of the watch clone
+    # (so WATCH_DIR is no dot path of the home, nor under ~/bin or ~/private)
+    for target in (cw.WATCH_DIR / "docs" / "library" / "LIB-x.md", cw.WATCH_DIR / "docs" / "calls" / "calls.csv"):
+        assert not [p for p in paths if covers(p, target)]
+    assert cw.KEEP == ["docs/library", "docs/calls/calls.csv"]
+
+
+def test_analyser_may_not_write_the_private_tree_or_the_watch_clone_settings():
+    # review 606, item 1: docs/library/courses is a tracked symlink into ~/private/library/courses (the owner's paid
+    # courses, channel exports and the live/ state), so it lies inside docs/library/** and must be denied by name
+    assert (cw.REPO_DIR / "docs" / "library" / "courses").is_symlink()
+    home = Path.home()
+    for target in (
+        home / "private" / "library" / "courses" / "qivty" / "live" / "posts.json",
+        home / "private" / "tg-inbox" / "x",
+        cw.PRIVATE / "x",
+        cw.WATCH_DIR / "docs" / "library" / "courses" / "x" / "lesson.md",
+        # review 606, item 2: the watch clone's Claude Code project settings (a rewritten permissions.allow)
+        cw.WATCH_DIR / ".claude" / "settings.local.json",
+        cw.WATCH_DIR / ".mcp.json",
+        cw.WATCH_DIR / ".git" / "config",
+    ):
+        assert denied_edit_write(target), target
+    for tool in ("Edit", "Write"):
+        assert f"{tool}(/{cw.WATCH_DIR}/docs/library/courses/**)" in cw.DENIED
+        assert f"{tool}(/{home}/private/**)" in cw.DENIED
+        assert f"{tool}(/{cw.WATCH_DIR}/.claude/**)" in cw.DENIED and f"{tool}(/{cw.WATCH_DIR}/.mcp.json)" in cw.DENIED
+    library = cw.WATCH_DIR / "docs" / "library"
+    for target in (library / "LIB-x.md", library / "README.md", library / "img" / "LIB-x" / "1-a.png"):
+        assert not denied_edit_write(target), target
 
 
 def picture_setup(tmp_path, monkeypatch) -> tuple[dict, Path]:

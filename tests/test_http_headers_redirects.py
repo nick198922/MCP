@@ -4,15 +4,20 @@ httpx asks for zstd on its own once the zstandard package is installed (the dev 
 research scripts, review docs/reviews/2026-12-08-cryptohftdata-provider.md item 1), so `Http` pins the header. A
 client built with ``follow_redirects=True`` follows only https redirects to public hosts (same review, item 6), never
 to a short IPv4 form (``127.1``), and at most ``MAX_REDIRECTS`` hops without retrying a redirect loop
-(docs/reviews/2026-12-09-review-leftovers-disk-fold.md, items 1-2).
+(docs/reviews/2026-12-09-review-leftovers-disk-fold.md, items 1-2). Nor to a local /etc/hosts name or a name that
+resolves to a non-global address (standing card item 600); the resolver is faked, no DNS query is made.
 """
 
 from __future__ import annotations
+
+import asyncio
+import socket
 
 import httpx
 import pytest
 import zstandard  # noqa: F401  (installed in the dev extra: the case where httpx would add zstd)
 
+from tradedesk.core import http as http_mod
 from tradedesk.core.errors import ProviderError
 from tradedesk.core.health import HealthRegistry
 from tradedesk.core.http import MAX_REDIRECTS, Http, _short_ipv4
@@ -161,6 +166,154 @@ async def test_malformed_redirect_location_is_backend_error(location):
     p = health.snapshot()["providers"]["test"]
     assert p["failures"] == 1 and p["last_reason"] == "backend_error"
     await http.aclose()
+
+
+REAL_RESOLVE = http_mod._resolve  # before the autouse stub in tests/conftest.py (no_redirect_dns)
+
+
+def _redirect_to(location: str, hits: list[str]):
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(str(req.url))
+        if req.url.path == "/download":
+            return httpx.Response(302, headers={"location": location})
+        return httpx.Response(200, content=b"PAR1body")
+
+    return handler
+
+
+def _fake_resolver(table: dict[str, list[str]], asked: list[tuple[str, int]]):
+    async def resolve(host: str, port: int) -> list[str]:
+        asked.append((host, port))
+        if host not in table:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return table[host]
+
+    return resolve
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["localhost.localdomain", "ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-allnodes", "broadcasthost",
+     "LOCALHOST.LOCALDOMAIN."],
+)  # fmt: skip
+async def test_redirect_to_local_hosts_name_refused(host, monkeypatch):
+    """Names from a stock /etc/hosts are refused even when the resolver says nothing (item 600)."""
+    hits: list[str] = []
+    asked: list[tuple[str, int]] = []
+    monkeypatch.setattr(http_mod, "_resolve", _fake_resolver({}, asked))
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to(f"https://{host}/x", hits)),
+        follow_redirects=True, retries=2, backoff_base=0.0,
+    )  # fmt: skip
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "backend_error" and "local host name" in e.value.detail
+    assert hits == ["https://example.test/download"]  # not followed, and not retried
+    assert asked == []  # refused by name, before any lookup
+    await http.aclose()
+
+
+@pytest.mark.parametrize(
+    "addrs",
+    [["10.0.0.5"], ["::1"], ["93.184.216.34", "127.0.0.1"], ["::ffff:127.0.0.1"], ["fe80::1%eth0"]],
+)
+async def test_redirect_to_name_resolving_non_global_refused(addrs, monkeypatch):
+    """A public-looking name (``127.0.0.1.nip.io``) that resolves to any non-global address is refused."""
+    hits: list[str] = []
+    asked: list[tuple[str, int]] = []
+    monkeypatch.setattr(http_mod, "_resolve", _fake_resolver({"storage.example": addrs}, asked))
+    health = HealthRegistry()
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to("https://storage.example:8443/o", hits)),
+        follow_redirects=True, retries=2, backoff_base=0.0, health=health,
+    )  # fmt: skip
+    with pytest.raises(ProviderError) as e:
+        await http.get_bytes("/download")
+    assert e.value.reason == "backend_error" and "resolves to non-global" in e.value.detail
+    assert hits == ["https://example.test/download"]
+    assert asked == [("storage.example", 8443)]
+    p = health.snapshot()["providers"]["test"]
+    assert p["failures"] == 1 and p["last_reason"] == "backend_error"
+    await http.aclose()
+
+
+async def test_redirect_to_name_resolving_public_followed(monkeypatch):
+    hits: list[str] = []
+    asked: list[tuple[str, int]] = []
+    monkeypatch.setattr(http_mod, "_resolve", _fake_resolver({"storage.example": ["93.184.216.34", "2606:2800::1"]}, asked))
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to("https://storage.example/obj", hits)),
+        follow_redirects=True,
+    )  # fmt: skip
+    f = await http.get_bytes("/download")
+    assert f.data == b"PAR1body"
+    assert hits == ["https://example.test/download", "https://storage.example/obj"]
+    assert asked == [("storage.example", 443)]
+    await http.aclose()
+
+
+async def test_ip_literal_redirect_not_resolved(monkeypatch):
+    asked: list[tuple[str, int]] = []
+    monkeypatch.setattr(http_mod, "_resolve", _fake_resolver({}, asked))
+    hits: list[str] = []
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to("https://93.184.216.34/obj", hits)),
+        follow_redirects=True,
+    )  # fmt: skip
+    assert (await http.get_bytes("/download")).data == b"PAR1body"
+    assert asked == []
+    await http.aclose()
+
+
+async def test_resolver_failure_is_not_a_refusal(monkeypatch):
+    """The real `_resolve` (loop.getaddrinfo) failing: the hop goes ahead and httpx decides (here the mock answers)."""
+    monkeypatch.setattr(http_mod, "_resolve", REAL_RESOLVE)
+    asked: list[str] = []
+
+    async def getaddrinfo(host, port, **kwargs):
+        asked.append(host)
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    hits: list[str] = []
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to("https://storage.example/obj", hits)),
+        follow_redirects=True,
+    )  # fmt: skip
+    assert (await http.get_bytes("/download")).data == b"PAR1body"
+    assert asked == ["storage.example"]
+    assert hits == ["https://example.test/download", "https://storage.example/obj"]
+    await http.aclose()
+
+
+async def test_resolver_timeout_is_not_a_refusal(monkeypatch):
+    async def slow(host: str, port: int) -> list[str]:
+        await asyncio.sleep(10)
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(http_mod, "_resolve", slow)
+    monkeypatch.setattr(http_mod, "_RESOLVE_TIMEOUT", 0.01)
+    hits: list[str] = []
+    http = Http(
+        "test", "https://example.test", transport=httpx.MockTransport(_redirect_to("https://storage.example/obj", hits)),
+        follow_redirects=True,
+    )  # fmt: skip
+    assert (await http.get_bytes("/download")).data == b"PAR1body"
+    await http.aclose()
+
+
+async def test_real_resolve_reads_getaddrinfo(monkeypatch):
+    """`_resolve` returns the host part of each sockaddr from loop.getaddrinfo (IPv4 and IPv6 forms)."""
+
+    async def getaddrinfo(host, port, **kwargs):
+        assert kwargs.get("type") == socket.SOCK_STREAM
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0)),
+        ]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    assert await REAL_RESOLVE("storage.example", 443) == ["10.0.0.5", "::1"]
 
 
 def _chain(hits: list[str], hops: int):

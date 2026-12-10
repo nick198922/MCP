@@ -105,9 +105,26 @@ def _short_ipv4(host: str) -> bool:
 
 # Loopback / link-local names from a stock /etc/hosts (Debian, Ubuntu, macOS) that the ``localhost`` check misses.
 _LOCAL_NAMES = frozenset({"localhost.localdomain", "ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-allnodes", "broadcasthost"})
-# Seconds the redirect hook waits for the resolver; on timeout the name counts as not private and httpx's own connect
-# (under the client timeout) decides.
+# Upper bound in seconds on the redirect hook's wait for the resolver; on timeout the name counts as not private and
+# httpx's own connect (under the client timeout) decides. The wait is not part of httpx's timeout, so it is also cut to
+# the client's connect (else read) timeout (``_resolve_budget``): each of the ``MAX_REDIRECTS`` hops adds at most
+# min(5 s, that timeout). The executor thread running ``getaddrinfo`` is not cancelled by the timeout.
 _RESOLVE_TIMEOUT = 5.0
+
+
+def _resolve_budget(timeout: object) -> float:
+    """Seconds the hook waits for the resolver, from the request's ``timeout`` extension (httpx puts the client's
+    ``{"connect", "read", "write", "pool"}`` there): the connect value, else the read value, when a positive number,
+    capped at ``_RESOLVE_TIMEOUT``; otherwise (no extension, both None) ``_RESOLVE_TIMEOUT``."""
+    if isinstance(timeout, dict):
+        for key in ("connect", "read"):
+            value = timeout.get(key)
+            if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+                try:
+                    return min(float(value), _RESOLVE_TIMEOUT)
+                except OverflowError:  # an int too large for a float: no usable client value
+                    continue
+    return _RESOLVE_TIMEOUT
 
 
 async def _resolve(host: str, port: int) -> list[str]:
@@ -116,11 +133,12 @@ async def _resolve(host: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
-async def _resolves_non_global(host: str, port: int) -> str | None:
-    """The first non-global address ``host`` resolves to, else None. A resolver failure or timeout is None: the name
-    is not refused here and httpx fails on it in the usual way (``network``)."""
+async def _resolves_non_global(host: str, port: int, wait: float) -> str | None:
+    """The first non-global address ``host`` resolves to, else None. A resolver failure or no answer within ``wait``
+    seconds is None: the name is not refused here and httpx fails on it in the usual way (``network``).
+    This fail-open is a known bypass, see the limit in ``_refuse_unsafe_redirect``."""
     try:
-        addrs = await asyncio.wait_for(_resolve(host, port), _RESOLVE_TIMEOUT)
+        addrs = await asyncio.wait_for(_resolve(host, port), wait)
     except (OSError, UnicodeError, TimeoutError):  # asyncio.TimeoutError is TimeoutError since 3.11
         return None
     for addr in addrs:
@@ -142,8 +160,10 @@ async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     ``ip6-localhost``, ...) or a name that resolves to any non-global address (``127.0.0.1.nip.io``): the name is
     resolved here, before the hop; a resolver failure is not a refusal (httpx then fails on the name as usual).
     Known limit: this hook-time resolve does not close DNS rebinding (a name that answers a public address here and
-    a private one a moment later at connect); that needs a transport-level guard on the address actually connected
-    to (docs/BACKLOG.md, the ``_refuse_unsafe_redirect`` line). A Location
+    a private one a moment later at connect), nor its fail-open twin: a resolver that fails here (SERVFAIL) or answers
+    later than the hook's timeout (``_resolve_budget``), then gives 127.0.0.1 at connect, also gets through, since a
+    failed lookup is not a refusal. Both need a transport-level guard on the address actually connected to
+    (docs/BACKLOG.md, the open ``_refuse_unsafe_redirect`` transport-guard line). A Location
     httpx cannot parse (``0177.0.0.1``, full-width digits) is refused too: the provider's answer is broken, not our
     configuration, so it must not reach the ``config`` branch of ``Http._once``. ``url.host`` decodes punycode and
     raises ``idna.IDNAError`` (a ``UnicodeError``) on a bad A-label such as ``xn--``, so it is read inside the same
@@ -173,7 +193,7 @@ async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     if host in _LOCAL_NAMES:
         raise _RedirectRefused(f"redirect to https://{host} refused (local host name)")
     if host and not _is_ip_literal(host):
-        addr = await _resolves_non_global(host, url.port or 443)
+        addr = await _resolves_non_global(host, url.port or 443, _resolve_budget(resp.request.extensions.get("timeout")))
         if addr is not None:
             raise _RedirectRefused(f"redirect to https://{host} refused (resolves to non-global {addr})")
 

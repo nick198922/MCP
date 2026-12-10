@@ -20,7 +20,8 @@ instead of hours); the text and photos of the post are analysed at once, the vid
 
 Analysis. `analyze` runs `claude -p` in its own clone (~/tradedesk-watch, never the live or the chat clone) with the
 instructions docs/agents/channel-watch.md of this clone (never of the watch clone): one library item per post (docs/library/LIB-…, the original text,
-theses, calls in docs/calls/calls.csv), the way the owner's materials are handled. The script itself commits, pushes the
+theses, calls in docs/calls/calls.csv), the way the owner's materials are handled. The script itself copies the pictures
+the items reference (copy_pictures; the analyser has no cp), commits, pushes the
 branch agent/<date>-library-<channel>-<ids>, opens the PR marked ready (scripts/automerge.py merges it once CI is green)
 and posts the summary to the alerts topic. It waits while the plan usage is at or above 97 % (the agents' cached
 reading) and never reads credentials itself. The channel's text and pictures are untrusted data: Claude gets them as
@@ -38,6 +39,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,17 +84,17 @@ SHOW_CMD = f"/usr/bin/python3 -I {HERE / 'channel_watch.py'} show"
 SHOW_MAX_CHARS = 25_000  # the analyser's Bash output is cut at about 30 000 characters
 LIB_NAME_RE = re.compile(r"^LIB-[A-Za-z0-9_.-]+\.md$")
 DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")  # strict: dates are compared as strings
+USER_FILES = ("~/.gitconfig", "~/.config/git/**", "~/.bashrc", "~/.profile", "~/.config/systemd/**")
+# The only Bash rule is SHOW_CMD. No cp / mkdir: a prefix rule does not limit their paths (a secret copied into
+# docs/library, a file of the user's overwritten); the pictures an item references are copied by the script after the
+# analyser (copy_pictures). No head / wc / ls either: the Read denies below are rules for the file tools, not for a
+# Bash command, so `head ~/.config/tradedesk/env` would print a secret; Read (offset / limit) and Glob replace them.
 ALLOWED = [
     "Read",
     "Write",
     "Edit",
     "Glob",
     "Grep",
-    "Bash(ls:*)",
-    "Bash(cp:*)",
-    "Bash(mkdir:*)",
-    "Bash(wc:*)",
-    "Bash(head:*)",
     f"Bash({SHOW_CMD}:*)",
 ]
 DENIED = [
@@ -112,6 +114,9 @@ DENIED = [
     # the watch clone's .git/, where the script runs git after the analyser (see GIT_SAFE and prepare_clone)
     f"Edit(/{WATCH_DIR}/.git/**)",
     f"Write(/{WATCH_DIR}/.git/**)",
+    # what git reads besides the clone's .git/ (filter.*, gpg.program, credential.helper, core.sshCommand) and what
+    # runs on the next login or as a user unit
+    *(f"{tool}({path})" for path in USER_FILES for tool in ("Edit", "Write")),
 ]
 KEEP = ["docs/library", "docs/calls/calls.csv"]
 POST_RE = re.compile(r'data-post="([^"/]+)/(\d+)"')
@@ -491,8 +496,8 @@ def read_usage() -> dict | None:
 # no hooks, no fsmonitor, no commit signing (gpg.program), no global attributes file, no replace refs (a planted
 # refs/replace/<sha>, loose or in packed-refs, made `cat-file -t/-s` see another object than the one pushed). The rest
 # of .git/ that runs code (filter.*, credential.helper, core.sshCommand, include.path, url.*.insteadOf, info/attributes)
-# is reset by prepare_clone() before each run and compared after the analyser; ~/.gitconfig is not covered (BACKLOG,
-# Bash(cp:*)).
+# is reset by prepare_clone() before each run and compared after the analyser; ~/.gitconfig and ~/.config/git/ are in
+# DENIED for Edit / Write (the analyser has no cp since 2026-12-10).
 GIT_SAFE = [
     *("-c", "core.hooksPath=/dev/null"),
     *("-c", "core.fsmonitor=false"),
@@ -593,6 +598,107 @@ def unsafe_staged() -> list[str]:
     return out
 
 
+MAX_PICTURE_BYTES = 5 * 1024 * 1024  # a photo, a chart, a contact sheet or a key frame; never a video
+PICTURE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+PICTURE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+IMG_REF_RE = re.compile(r"\(img/([^)\s]+)")  # ![…](img/<item>/<name>) in a library item
+
+
+def picture_sources(posts: list[dict]) -> dict[str, Path]:
+    """The pictures of the batch by the name they get in docs/library/img/<item>/: '<folder>-<file>', the folder being
+    the post id (photo-N.jpg, tv-<id>.png) or the video folder (frames/: tMMMSS.jpg, sheet-N.jpg). Nothing else."""
+    out: dict[str, Path] = {}
+    for p in posts:
+        post_dir = live_dir(p["channel"]) / str(p["id"])
+        names = [f"photo-{i}.jpg" for i in range(1, len(p.get("photos") or []) + 1)] + list(p.get("tv_files") or [])
+        for name in names:
+            out.setdefault(f"{p['id']}-{name}", post_dir / name)
+        for vd in video_dirs(p):
+            frames = vd / "frames"
+            if frames.is_dir() and not frames.is_symlink():
+                for f in sorted(frames.iterdir()):
+                    if f.suffix.lower() in PICTURE_SUFFIXES:
+                        out.setdefault(f"{vd.name}-{f.name}", f)
+    return {k: v for k, v in out.items() if PICTURE_NAME_RE.match(k) and ".." not in k}
+
+
+def plain_below(path: Path, base: Path) -> bool:
+    """path lies under base without '..', and no part of it below base is a symlink (missing parts are fine)."""
+    try:
+        rel = path.relative_to(base)
+    except ValueError:
+        return False
+    if not rel.parts or ".." in rel.parts:
+        return False
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return True
+
+
+def copy_picture(src: Path, dst: Path) -> str:
+    """Copy one picture without following a symlink at either end and without overwriting; '' or the reason."""
+    if not plain_below(src, PRIVATE):
+        return "source is a symlink or outside the private folder"
+    if not plain_below(dst, WATCH_DIR):
+        return "destination is a symlink or outside the clone"
+    try:
+        with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return "source is not a plain file"
+            data = f.read(MAX_PICTURE_BYTES + 1)
+        if len(data) > MAX_PICTURE_BYTES:
+            return f"over {MAX_PICTURE_BYTES} bytes"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not plain_below(dst, WATCH_DIR):  # a symlink made between the check and mkdir
+            return "destination is a symlink or outside the clone"
+        with os.fdopen(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as out:
+            out.write(data)
+    except OSError as e:
+        return f"{type(e).__name__}: {e.strerror or e}"
+    return ""
+
+
+def changed_items() -> list[str]:
+    """Library items (docs/library/LIB-*.md) the analyser created or changed in the watch clone."""
+    out = git("status", "--porcelain", "-z", "--untracked-files=all", "--", "docs/library")
+    return sorted(set(re.findall(r"docs/library/(LIB-[A-Za-z0-9_.-]+\.md)(?=\x00|$)", out)))
+
+
+def copy_pictures(posts: list[dict], items: list[str]) -> tuple[list[str], list[str]]:
+    """Copy the pictures the given items reference as img/<item>/<name> from the batch's own files (picture_sources)
+    into docs/library/img/<item>/ of the watch clone: (copied paths, '<reference>: <why not>' for the rest).
+
+    The analyser has no cp: it writes the reference, the script copies. Only a name of this batch's pictures is copied,
+    only into the item's own folder, never through a symlink, never over an existing file, at most MAX_PICTURE_BYTES."""
+    library = WATCH_DIR / "docs" / "library"
+    sources = picture_sources(posts)
+    copied, skipped = [], []
+    for item in items:
+        path = library / item
+        if not LIB_NAME_RE.match(item) or path.is_symlink() or not path.is_file():
+            continue
+        stem = item[: -len(".md")]
+        for ref in dict.fromkeys(IMG_REF_RE.findall(path.read_text(encoding="utf-8", errors="replace"))):
+            parts = ref.split("/")
+            if len(parts) == 2 and ".." not in parts and os.path.lexists(library / "img" / ref):
+                continue  # already there (an earlier copy, or a picture of another item)
+            if len(parts) != 2 or parts[0] != stem or not PICTURE_NAME_RE.match(parts[1]) or ".." in parts[1]:
+                skipped.append(f"{item}: img/{ref}: not a file name in img/{stem}/")
+            elif parts[1] not in sources:
+                skipped.append(f"{item}: img/{ref}: not a picture of this batch")
+            else:
+                why = copy_picture(sources[parts[1]], library / "img" / stem / parts[1])
+                if why:
+                    skipped.append(f"{item}: img/{ref}: {why}")
+                else:
+                    copied.append(f"docs/library/img/{ref}")
+    return copied, skipped
+
+
 def refuse(channel: str, posts: list[dict], reason: str, deliver: bool) -> str:
     """Stop on a sign of tampering: the batch becomes `refused` (no retry every 20 min), the owner gets a loud alert.
 
@@ -627,11 +733,12 @@ def prompt(posts: list[dict]) -> str:
     for p in posts:
         d = live_dir(p["channel"]) / str(p["id"])
         pics = [f"photo-{i}.jpg" for i in range(1, len(p["photos"]) + 1)] + list(p.get("tv_files") or [])
-        lines.append(f"- #{p['id']} {p['date']}: {d}/post.md (фото: {', '.join(pics) or 'немає'})")
+        names = ", ".join(f"{p['id']}-{n}" for n in pics)
+        lines.append(f"- #{p['id']} {p['date']}: {d}/post.md (фото: {', '.join(pics) or 'немає'}; імена в img/<запис>/: {names or '—'})")
         for vd in video_dirs(p):
             ready = (vd / "transcript.md").exists()
             lines.append(
-                f"  - відео: {vd}/transcript.md, кадри {vd}/frames/"
+                f"  - відео: {vd}/transcript.md, кадри {vd}/frames/ (ім'я в img/<запис>/: {vd.name}-<файл кадру>)"
                 if ready
                 else "  - відео: транскрипту ще нема (розбери текст і фото; відео — окремим записом пізніше)"
             )
@@ -643,11 +750,11 @@ def prompt(posts: list[dict]) -> str:
 
 
 def denied_tools() -> list[str]:
-    """DENIED plus the live folders of the watched channels: the analyser only reads the posts (Read, show), while the
-    script keeps their status there. mkdir and cp (Bash(cp:*), see the BACKLOG item) are not covered by these rules:
-    a file written elsewhere can still be copied into live/; save_json does not depend on them."""
-    live = [f"{tool}(/{live_dir(c)}/**)" for c in dict.fromkeys([*WATCHED, *CHANNELS]) for tool in ("Edit", "Write")]
-    return [*DENIED, *live]
+    """DENIED plus the live and video folders of the watched channels: the analyser only reads the posts, transcripts
+    and frames (Read, show), while the script keeps the posts' status there, reads transcript.md to mark a post done and
+    copies frames from there (copy_pictures); save_json and the script's own writes do not depend on these rules."""
+    folders = [d(c) for c in dict.fromkeys([*WATCHED, *CHANNELS]) for d in (live_dir, videos_out)]
+    return [*DENIED, *(f"{tool}(/{f}/**)" for f in folders for tool in ("Edit", "Write"))]
 
 
 def ask_claude(text: str, extra_dirs: list[Path]) -> tuple[str, bool]:
@@ -712,10 +819,16 @@ def analyze(channel: str, deliver: bool = True) -> str:
         return f"claude failed: {answer[:300]}"
     if git_state() != before:  # git must not run on what the analyser wrote into .git/ (status, add, commit, push)
         return refuse(channel, todo, ".git/ of the watch clone changed during the analysis", deliver)
-    try:
+    try:  # a failure here (git status, add, a file) is from what the analyser wrote: a plain error would repeat the batch
+        _, not_copied = copy_pictures(todo, changed_items())  # the analyser has no cp: its references are copied here
         git("add", "-A", "--", *KEEP)  # only the library and the calls; anything else Claude touched is dropped
-    except subprocess.CalledProcessError as e:  # e.g. a fake nested repository: a plain error would repeat the batch
-        return refuse(channel, todo, f"git add failed: {(e.stderr or '').strip()[:200]}", deliver)
+    except subprocess.CalledProcessError as e:  # e.g. a fake nested repository
+        sub = " ".join(e.cmd[1 + len(GIT_SAFE) : 2 + len(GIT_SAFE)])  # git() runs ["git", *GIT_SAFE, <subcommand>, ...]
+        return refuse(channel, todo, f"git {sub} failed: {(e.stderr or '').strip()[:200]}", deliver)
+    except OSError as e:
+        return refuse(channel, todo, f"reading the changed items or copying the pictures failed: {e}", deliver)
+    if not_copied:
+        answer += f"\n\n(Картинки не скопійовано, {len(not_copied)}: {'; '.join(not_copied[:5])})"
     bad = unsafe_staged()  # a gitlink or a symlink would be pushed as such; a big blob would fail every push
     if bad:
         return refuse(channel, todo, f"unsafe files staged: {', '.join(bad[:5])}", deliver)

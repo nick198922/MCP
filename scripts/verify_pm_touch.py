@@ -67,9 +67,7 @@ def log(msg: str) -> None:
 
 
 def _write(p: Path, obj: Any) -> None:
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps(obj))  # JSON with spaces and no mkdir, unlike cmn.write_json: bytes as they were
 
 
 async def _retry(coro_fn, what: str, tries: int = 5):  # noqa: ANN001, ANN202

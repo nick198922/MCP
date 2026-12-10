@@ -26,7 +26,6 @@ import argparse
 import asyncio
 import dataclasses
 import json
-import os
 import sqlite3
 import sys
 import time
@@ -382,9 +381,7 @@ def write_json(path: str, doc: dict[str, Any]) -> None:
     """``doc`` as JSON at ``path`` (parent created), replaced atomically: a reader never sees half a file."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    cmn.replace_text(p, json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")  # unique temp name
 
 
 async def run(

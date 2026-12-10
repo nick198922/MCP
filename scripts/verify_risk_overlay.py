@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import replace_text, rss_mb
 
 from tradedesk.analytics.listing_drift import symbol_eligible
 from tradedesk.analytics.per_asset import persistence
@@ -87,9 +87,7 @@ def ms2d(ms: float) -> date:
 
 
 def _write(p: Path, data: str) -> None:
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(data)
-    tmp.replace(p)
+    replace_text(p, data)  # unique temp name per process and call, removed on error
 
 
 # ----------------------------------------------------------------------------- prereg / fetch

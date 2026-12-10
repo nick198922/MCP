@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import replace_text, rss_mb
 
 from tradedesk.analytics.macro_crossasset import (
     UUP_EXDIV_LOG,
@@ -89,9 +89,7 @@ def emit(s: str = "") -> None:
 
 
 def _write(p: Path, data: str) -> None:
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(data)
-    tmp.replace(p)
+    replace_text(p, data)  # unique temp name per process and call, removed on error
 
 
 # ----------------------------------------------------------------------------- prereg / fetch

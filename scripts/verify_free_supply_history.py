@@ -53,16 +53,18 @@ def log(msg: str) -> None:
 
 def wr(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps(obj))  # JSON with spaces, unlike cmn.write_json: bytes as they were
 
 
 def wr_bytes(p: Path, b: bytes) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_bytes(gzip.compress(b))
-    tmp.replace(p)
+    tmp = cmn.unique_tmp(p)  # per process and call: two writers of p never share a temp file
+    try:
+        tmp.write_bytes(gzip.compress(b))
+        tmp.replace(p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def rd_bytes(p: Path) -> bytes:

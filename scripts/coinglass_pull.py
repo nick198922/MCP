@@ -37,6 +37,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
+
 from tradedesk.core.errors import ProviderError
 from tradedesk.core.http import Http
 
@@ -168,11 +170,16 @@ async def fetch_series(http: Http, s: Series, now_ms: int) -> list[dict[str, Any
 
 
 def save(path: Path, obj: dict[str, Any]) -> None:
-    """Through a temporary file: an interrupted run never leaves half a file that the next run would skip."""
-    tmp = path.with_suffix(".tmp")
-    with gzip.open(tmp, "wt") as f:
-        json.dump(obj, f)
-    os.replace(tmp, path)
+    """Through a temporary file: an interrupted run never leaves half a file that the next run would skip. The temp
+    name is unique per process and call (``cmn.unique_tmp``) and is removed on error."""
+    tmp = cmn.unique_tmp(path)
+    try:
+        with gzip.open(tmp, "wt") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 async def pull(http: Http, series: list[Series], out: Path, now_ms: int) -> tuple[int, list[str]]:

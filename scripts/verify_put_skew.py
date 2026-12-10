@@ -135,9 +135,15 @@ def day_path(tdir: Path, d: datetime, gz: bool) -> Path:
 
 def write_day(p: Path, blob: dict[str, Any]) -> None:
     raw = json.dumps(blob, separators=(",", ":")).encode()
-    tmp = p.with_name(p.name + ".part")  # atomic: an interrupted run never leaves a truncated day file
-    tmp.write_bytes(gzip.compress(raw, 6) if p.suffix == ".gz" else raw)
-    os.replace(tmp, p)
+    # atomic: an interrupted run never leaves a truncated day file; the temp name is unique per process and call and
+    # ends with ".part", which the "*.json*" masks here and in stage0_condor_forward leave out
+    tmp = cmn.unique_tmp(p, ".part")
+    try:
+        tmp.write_bytes(gzip.compress(raw, 6) if p.suffix == ".gz" else raw)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_day(p: Path) -> dict[str, Any]:

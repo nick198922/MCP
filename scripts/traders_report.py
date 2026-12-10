@@ -57,10 +57,14 @@ def open_db(db: str | None, cache: Path) -> tuple[sqlite3.Connection, str]:
         cache.mkdir(parents=True, exist_ok=True)
         dst = cache / src.name[: -len(".gz")]
         if not dst.exists():
-            tmp = dst.with_suffix(".part")
-            with gzip.open(src) as f, open(tmp, "wb") as g:
-                shutil.copyfileobj(f, g, 1 << 20)
-            tmp.rename(dst)
+            tmp = cmn.unique_tmp(dst, ".part")  # per process and call: two runs never share a half-copied file
+            try:
+                with gzip.open(src) as f, open(tmp, "wb") as g:
+                    shutil.copyfileobj(f, g, 1 << 20)
+                tmp.replace(dst)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         return cmn.connect_ro(dst), src.name
     return cmn.connect_ro(src), src.name
 

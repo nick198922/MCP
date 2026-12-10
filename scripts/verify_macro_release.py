@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import replace_text, rss_mb, unique_tmp
 
 from tradedesk.analytics.macro_regimes import parse_fed_changes, parse_nasdaq_historical
 from tradedesk.analytics.macro_release import (
@@ -89,12 +89,16 @@ def emit(s: str = "") -> None:
 
 
 def _write(p: Path, data: bytes | str) -> None:
-    tmp = p.with_suffix(p.suffix + ".tmp")
     if isinstance(data, str):
-        tmp.write_text(data)
-    else:
+        replace_text(p, data)  # unique temp name per process and call, removed on error
+        return
+    tmp = unique_tmp(p)
+    try:
         tmp.write_bytes(data)
-    tmp.replace(p)
+        tmp.replace(p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # ----------------------------------------------------------------------------- prereg

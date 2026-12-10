@@ -24,7 +24,6 @@ import argparse
 import asyncio
 import hashlib
 import json
-import os
 import random
 import statistics
 import time
@@ -33,6 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import common_helpers as cmn
 from common_helpers import needs_fetch as _needs_fetch  # an error file of any size is fetched again (item 561)
 
 from tradedesk.analytics.pm_calibration import (
@@ -116,9 +116,7 @@ async def _retry(coro_fn, what: str, tries: int = 5):  # noqa: ANN001, ANN202
 
 def _write(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")  # per process: two fetchers may share the cache
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps(obj))  # per process and call: two fetchers may share the cache; removed on error
 
 
 def registration_hash() -> str:

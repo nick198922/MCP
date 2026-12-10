@@ -35,7 +35,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common_helpers import rss_mb  # noqa: E402
+from common_helpers import replace_text, rss_mb  # noqa: E402
 
 from tradedesk.analytics.pm_calibration import cluster_bootstrap_ci  # noqa: E402
 from tradedesk.analytics.pm_favorites import cochran_q  # noqa: E402
@@ -90,9 +90,7 @@ def log(msg: str) -> None:
 
 
 def _write(p: Path, obj: Any) -> None:
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    replace_text(p, json.dumps(obj))  # JSON with spaces and no mkdir, unlike write_json: bytes as they were
 
 
 def _jl(x: Any) -> list[Any]:

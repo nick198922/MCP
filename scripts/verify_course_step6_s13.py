@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from common_helpers import rss_mb
+from common_helpers import replace_text, rss_mb
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -130,9 +130,7 @@ async def stage_fetch(cache: Path) -> None:
                     await asyncio.sleep(10 * (k + 1))
             else:
                 raise RuntimeError(f"giving up on {s} {y}-{m:02d}")
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rows))
-            tmp.replace(p)
+            replace_text(p, json.dumps(rows))
             if i == 1:
                 el = time.perf_counter() - t0
                 emit(f"  sample: 2 files in {el:.1f}s -> estimate {el / 2 * len(todo):.0f}s for all")

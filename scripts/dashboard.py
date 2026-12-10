@@ -284,9 +284,7 @@ def read_usage(now: float | None = None) -> dict | None:
             data = json.load(resp)
         if (data.get("seven_day") or {}).get("utilization") is None:
             raise ValueError("no utilization")
-        tmp = USAGE_CACHE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(USAGE_CACHE)
+        cmn.replace_text(USAGE_CACHE, json.dumps(data))  # unique temp name: page threads may write it at once
         return _usage_from(data)
     except Exception:  # noqa: BLE001 - usage is optional on the page
         return _usage_from(cached) if cached and age < 3600 else None
@@ -11505,9 +11503,8 @@ def start_journal_refresh(now: float | None = None, status: dict | None = None, 
     if spawn is None:
         STATE.mkdir(parents=True, exist_ok=True)
         # the status file says 'running' at once, so the redirected page already shows it
-        tmp = REFRESH_STATUS.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"state": "running", "started": now, "finished": None, "venues": {}}), encoding="utf-8")
-        tmp.replace(REFRESH_STATUS)
+        running = json.dumps({"state": "running", "started": now, "finished": None, "venues": {}})
+        cmn.replace_text(REFRESH_STATUS, running, encoding="utf-8")
         subprocess.Popen(
             cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
         )  # noqa: S603

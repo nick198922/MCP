@@ -82,9 +82,7 @@ def ymd(day: int | None) -> str:
 
 def wr(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj))
-    tmp.replace(p)
+    cmn.replace_text(p, json.dumps(obj))  # JSON with spaces, unlike cmn.write_json: the cache bytes stay as they were
 
 
 class Pacer:

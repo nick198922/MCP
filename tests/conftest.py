@@ -199,9 +199,10 @@ def no_real_network(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_redirect_dns(request, monkeypatch):
-    """The redirect hook of core.http resolves the target name (getaddrinfo, not caught by no_real_network's connect
-    guard); in tests the resolver fails at once, so a redirect to a fake host is followed as before and no DNS query
-    leaves the machine. tests/test_http_headers_redirects.py swaps in its own resolver."""
+    """The redirect hook and the connect-time check (``_GuardedBackend``) of core.http resolve names (getaddrinfo, not
+    caught by no_real_network's connect guard); in tests the resolver fails at once, so a redirect to a fake host is
+    followed as before (MockTransport) and no DNS query leaves the machine. tests/test_http_headers_redirects.py swaps
+    in its own resolver."""
     if request.node.get_closest_marker("allow_network") is None:
         from tradedesk.core import http  # noqa: PLC0415
 

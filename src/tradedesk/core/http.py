@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import httpcore
 import httpx
 
 from .cache import TTLCache
@@ -133,24 +134,135 @@ async def _resolve(host: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
+_NAT64 = (ipaddress.IPv6Network("64:ff9b::/96"), ipaddress.IPv6Network("64:ff9b:1::/48"))
+
+
+def _non_global(addr: str) -> bool:
+    """True when ``addr`` (an IP string; an IPv6 zone id is dropped) is not a global address, or is an IPv6 form that
+    carries a non-global IPv4: mapped (``::ffff:127.0.0.1``), IPv4-compatible (``::127.0.0.1``), NAT64
+    (``64:ff9b::7f00:1``), 6to4 (``2002:7f00:1::``) or Teredo; ``is_global`` says True for some of these. A string
+    that is not an IP address counts as non-global: nothing vouches for it."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return True
+    if not ip.is_global:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return False
+    embedded = [ip.ipv4_mapped, ip.sixtofour, ip.teredo[1] if ip.teredo else None]
+    if int(ip) >> 32 == 0 or any(ip in net for net in _NAT64):
+        embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    return any(v4 is not None and not v4.is_global for v4 in embedded)
+
+
 async def _resolves_non_global(host: str, port: int, wait: float) -> str | None:
     """The first non-global address ``host`` resolves to, else None. A resolver failure or no answer within ``wait``
-    seconds is None: the name is not refused here and httpx fails on it in the usual way (``network``).
-    This fail-open is a known bypass, see the limit in ``_refuse_unsafe_redirect``."""
+    seconds is None: the name is not refused here; the connect-time check (``_GuardedBackend``) resolves again and
+    connects only to vetted addresses."""
     try:
         addrs = await asyncio.wait_for(_resolve(host, port), wait)
     except (OSError, UnicodeError, TimeoutError):  # asyncio.TimeoutError is TimeoutError since 3.11
         return None
-    for addr in addrs:
+    return next((addr for addr in addrs if _non_global(addr)), None)
+
+
+class _AddressRefused(_RedirectRefused):
+    """A connection ``_GuardedBackend`` does not open (the host resolves to a non-global address); like a refused
+    redirect it is the same on every attempt, so ``Http._once`` records ``backend_error`` without a retry."""
+
+
+_MIN_ATTEMPT = 0.25  # seconds; anyio's happy_eyeballs_delay, the stagger httpcore's own backend used before item 607
+
+
+def _interleave(addrs: list[str]) -> list[str]:
+    """Addresses with the families alternating, starting with the family of the resolver's first answer (RFC 8305
+    section 4): ``[v6a, v6b, v4a]`` -> ``[v6a, v4a, v6b]``, so a broken family costs one attempt before the other one."""
+    first_v6 = ":" in addrs[0]
+    same = [a for a in addrs if (":" in a) == first_v6]
+    other = [a for a in addrs if (":" in a) != first_v6]
+    out: list[str] = []
+    for i in range(max(len(same), len(other))):
+        out.extend(group[i] for group in (same, other) if i < len(group))
+    return out
+
+
+def _default_backend() -> httpcore.AsyncNetworkBackend:
+    """The backend that opens the socket to an already vetted IP address (tests put a fake one here)."""
+    return httpcore.AnyIOBackend()
+
+
+class _GuardedBackend(httpcore.AsyncNetworkBackend):
+    """httpcore network backend of a client that follows redirects: resolves the host itself, refuses the connection
+    when any address is non-global (``_non_global``), else connects to those exact addresses in resolver order, so the
+    socket goes where the check looked (no second lookup between check and connect; TLS still verifies the host name,
+    which httpcore passes to ``start_tls`` itself). Covers every connection of the client: the provider's own host and
+    each redirect hop. A resolver failure is a connect failure (``httpcore.ConnectError`` -> ``network``, retried like
+    any DNS failure), never a pass; the lookup and the connect share the connect timeout.
+    The vetted addresses are tried one at a time with the families alternating (``_interleave``); every attempt but
+    the last gets at most its share of the time left, ``max(left / attempts_left, 0.25 s)``, so an address that hangs
+    (an IPv6 route dropping packets) cannot eat the whole timeout. That replaces anyio's happy eyeballs, which raced
+    the addresses 250 ms apart: a blackholed first address now costs its share (half of a 30 s timeout with one AAAA
+    and one A record) instead of 250 ms, but the next address still connects. Without a timeout (``None``) each attempt
+    is unbounded, as in httpcore; ``Http`` always sets one."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109 (httpcore's AsyncNetworkBackend signature)
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        start = time.monotonic()
         try:
-            ip = ipaddress.ip_address(addr.split("%", 1)[0])  # drop an IPv6 zone id
-        except ValueError:
-            continue
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        if not ip.is_global:
-            return addr
-    return None
+            addrs = list(dict.fromkeys(await asyncio.wait_for(_resolve(host, port), timeout)))
+        except TimeoutError:
+            raise httpcore.ConnectTimeout(f"resolving {host} timed out") from None
+        except (OSError, UnicodeError) as e:
+            raise httpcore.ConnectError(f"resolving {host} failed: {e}") from None
+        if not addrs:
+            raise httpcore.ConnectError(f"{host} resolved to no address")
+        bad = next((addr for addr in addrs if _non_global(addr)), None)
+        if bad is not None:
+            raise _AddressRefused(f"connect to {host} refused (resolves to non-global {bad})")
+        last: Exception | None = None
+        order = _interleave(addrs)
+        for i, addr in enumerate(order):
+            left = None if timeout is None else max(timeout - (time.monotonic() - start), 0.0)
+            if left is not None and i < len(order) - 1:
+                left = min(left, max(left / (len(order) - i), _MIN_ATTEMPT))
+            try:
+                return await self._inner.connect_tcp(addr, port, timeout=left, local_address=local_address, socket_options=socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                last = e
+        assert last is not None
+        raise last
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _GuardUnavailable(Exception):
+    """httpx/httpcore no longer have the private attributes ``_guarded_transport`` sets the backend through."""
+
+
+def _guarded_transport() -> httpx.AsyncHTTPTransport:
+    """httpx's default transport with ``_GuardedBackend`` under its connection pool (httpx has no public parameter for
+    the backend, so this goes through ``_pool._network_backend``). When an httpx/httpcore upgrade renames either
+    attribute this raises ``_GuardUnavailable`` (``Http`` turns it into a ``config`` failure: no unguarded client)
+    instead of setting a new attribute nobody reads. Such a client does not use an ``HTTPS_PROXY`` from the
+    environment (an explicit transport turns env proxies off in httpx): the check needs the direct connection; none of
+    our hosts sets a proxy."""
+    transport = httpx.AsyncHTTPTransport()
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        raise _GuardUnavailable("httpx internals changed: no AsyncHTTPTransport._pool._network_backend")
+    pool._network_backend = _GuardedBackend(_default_backend())
+    return transport
 
 
 async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
@@ -158,12 +270,13 @@ async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
     (the unauthenticated HTTP mode of this server listens on 127.0.0.1) or a short IPv4 form such as ``127.1`` (no
     real storage host is named that way). Nor to a local name from ``/etc/hosts`` (``localhost.localdomain``,
     ``ip6-localhost``, ...) or a name that resolves to any non-global address (``127.0.0.1.nip.io``): the name is
-    resolved here, before the hop; a resolver failure is not a refusal (httpx then fails on the name as usual).
-    Known limit: this hook-time resolve does not close DNS rebinding (a name that answers a public address here and
-    a private one a moment later at connect), nor its fail-open twin: a resolver that fails here (SERVFAIL) or answers
-    later than the hook's timeout (``_resolve_budget``), then gives 127.0.0.1 at connect, also gets through, since a
-    failed lookup is not a refusal. Both need a transport-level guard on the address actually connected to
-    (docs/BACKLOG.md, the open ``_refuse_unsafe_redirect`` transport-guard line). A Location
+    resolved here, before the hop, for an early and clear refusal; a resolver failure is not a refusal here.
+    The hook alone does not close DNS rebinding (a public address here, a private one a moment later at connect) nor
+    its fail-open twin (a lookup that fails or times out here, then 127.0.0.1 at connect). These are closed at
+    connect time by ``_GuardedBackend``, which ``Http`` puts under a redirect-following client built without its own
+    ``transport=``: it resolves once, refuses any non-global address and connects to the vetted one. What remains:
+    a client given its own transport (tests, ``scripts/binance_import.py`` under test) has only this hook, and the
+    hook-time lookup is a second DNS query per hop (the stub resolver usually caches it). A Location
     httpx cannot parse (``0177.0.0.1``, full-width digits) is refused too: the provider's answer is broken, not our
     configuration, so it must not reach the ``config`` branch of ``Http._once``. ``url.host`` decodes punycode and
     raises ``idna.IDNAError`` (a ``UnicodeError``) on a bad A-label such as ``xn--``, so it is read inside the same
@@ -184,9 +297,9 @@ async def _refuse_unsafe_redirect(resp: httpx.Response) -> None:
         raise _RedirectRefused("malformed redirect Location refused (scheme without a host)")
     if _short_ipv4(host):
         raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (short IPv4 form)")
-    try:
-        private = not ipaddress.ip_address(host).is_global
-    except ValueError:
+    if _is_ip_literal(host):
+        private = _non_global(host)  # also ``[::127.0.0.1]`` / ``[64:ff9b::7f00:1]``, which ``is_global`` lets through
+    else:
         private = host == "localhost" or host.endswith(".localhost")
     if url.scheme != "https" or private:
         raise _RedirectRefused(f"redirect to {url.scheme}://{host} refused (https to a public host only)")
@@ -259,9 +372,18 @@ class Http:
     @property
     def _client(self) -> httpx.AsyncClient:
         """Created on first use and re-created after aclose(), so a server can be restarted in-process
-        (MCP sessions come and go; the runtime must survive them)."""
+        (MCP sessions come and go; the runtime must survive them). A client that follows redirects and has no transport
+        of its own gets a fresh ``_guarded_transport()`` (connect-time address check); every other client is as before.
+        If that check cannot be installed the call fails as ``config`` (a ``ProviderError``, so a tool still answers)
+        rather than going out unguarded."""
         if self._client_obj is None or self._client_obj.is_closed:
-            self._client_obj = httpx.AsyncClient(**self._client_args)
+            args = self._client_args
+            if args["transport"] is None and args["follow_redirects"]:
+                try:
+                    args = {**args, "transport": _guarded_transport()}
+                except _GuardUnavailable as e:
+                    raise self._fail("config", str(e)) from None
+            self._client_obj = httpx.AsyncClient(**args)
         return self._client_obj
 
     async def aclose(self) -> None:

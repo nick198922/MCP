@@ -1858,6 +1858,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
     { name = "ccxt" },
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1885,6 +1886,7 @@ history = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.19" },
     { name = "ccxt", specifier = ">=4.4" },
+    { name = "httpcore", specifier = ">=1.0,<2" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=2.2" },
     { name = "numpy", specifier = ">=1.26" },

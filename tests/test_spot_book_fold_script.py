@@ -38,8 +38,10 @@ def _runtime(body: bytes, hits: list[str]) -> Runtime:
 NOW = datetime(2026, 12, 8, 12, 30, tzinfo=UTC)
 
 
-async def _run(out: Path, body: bytes, hits: list[str], *extra: str, end: str = "2026-12-07T15", now: datetime = NOW) -> int:
-    args = sbf.parse_args(["--start", "2026-12-07T14", "--end", end, "--warm-hours", "0", *extra])
+async def _run(
+    out: Path, body: bytes, hits: list[str], *extra: str, start: str = "2026-12-07T14", end: str = "2026-12-07T15", now: datetime = NOW
+) -> int:
+    args = sbf.parse_args(["--start", start, "--end", end, "--warm-hours", "0", *extra])
     return await sbf.run(args, out, rt=_runtime(body, hits), now=now)
 
 
@@ -126,7 +128,10 @@ async def test_end_too_close_to_now_is_refused(tmp_path, capsys):
     assert await _run(tmp_path, b"", hits, end="2026-12-08T11") == 2
     assert hits == [] and not list(tmp_path.iterdir())
     assert "may not be published" in capsys.readouterr().err
-    assert await _run(tmp_path, FIXTURE.read_bytes(), hits, "--min-warm-min", "0", end="2026-12-08T10") == 0
+    # the latest allowed end is accepted; one hour before it is enough (each download waits 1 s on .pace)
+    args = ("--min-warm-min", "0")
+    assert await _run(tmp_path, FIXTURE.read_bytes(), hits, *args, start="2026-12-08T09", end="2026-12-08T10") == 0
+    assert hits == ["binance_spot/2026-12-08/09/BTCUSDT_orderbook.parquet"]
 
 
 async def test_schema_change_stops_the_run_without_marking_hours(tmp_path):

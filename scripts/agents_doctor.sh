@@ -6,6 +6,9 @@
 set -euo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 # wait for background work instead of stopping it after 10 minutes
+# `pytest -n auto` = 6 workers of 0.3-0.8 GB each; with claude and a step's leftovers that crossed the agents'
+# MemoryHigh (6 GB) on 11.12. Four workers keep a doctor's test run near 3 GB.
+export PYTEST_XDIST_AUTO_NUM_WORKERS="${PYTEST_XDIST_AUTO_NUM_WORKERS:-4}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WT="${TRADEDESK_AGENTS_WORKTREE:-$(dirname "$REPO")/tradedesk-agents}"
 DOC="${TRADEDESK_DOCTOR_CLONE:-$(dirname "$REPO")/tradedesk-doctor}"
@@ -74,9 +77,15 @@ DENIED=(
 set +e
 perl -e 'alarm shift; exec @ARGV' "${TRADEDESK_DOCTOR_MAX_SECONDS:-3600}" "${TRADEDESK_CLAUDE_BIN:-$REPO/scripts/claude_run.sh}" -p "$PROMPT" \
   --permission-mode dontAsk --model "$MODEL" --add-dir "$LOG_DIR" \
-  --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" | tee "$REPORT"
-rc=${PIPESTATUS[0]}
+  --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" >"$REPORT"
+rc=$?
+# To a file, not `| tee` (same fix as nightly_agents.sh on 10.12): a pipeline waits for every leftover process that
+# holds claude's stdout. 11.12: the alarm killed the doctor's claude mid `make test`, its pytest workers lived on in the
+# agents' service, held it over MemoryHigh for 2 hours and throttled everything there (git fetch failed with 128).
+# Whatever the doctor started in its clone dies with it.
+pkill -TERM -f "^$DOC/.venv/bin/python" 2>/dev/null && sleep 5 && pkill -KILL -f "^$DOC/.venv/bin/python" 2>/dev/null
 set -e
+cat "$REPORT"
 echo "claude exit code $rc"
 
 deliver "$REPORT" '^agent/[0-9]{4}-[0-9]{2}-[0-9]{2}-fix-[a-z0-9][a-z0-9-]*$' || echo "delivery refused: $NOTE"

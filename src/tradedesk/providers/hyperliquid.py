@@ -140,6 +140,39 @@ def parse_positions(state: Any) -> list[dict[str, Any]]:
     return out
 
 
+def parse_position_rows(state: Any, coins: Collection[str] = ()) -> list[dict[str, Any]]:
+    """Open perp positions from ``clearinghouseState`` for a liquidation map (only ``coins`` if given): ``coin``,
+    ``side``, ``size`` (coins, unsigned), ``entry_px``, ``liq_px`` (None when the account cannot be liquidated by this
+    position alone, e.g. a well-funded cross account), ``lev_type`` (cross | isolated), ``lev``, ``margin_used`` (USD)
+    and ``value_usd``. Rows without a size are dropped; any other shape is a ``backend_error``."""
+    if not isinstance(state, dict):
+        raise ProviderError("hyperliquid", "backend_error", "unexpected clearinghouseState shape")
+    want = set(coins)
+    out: list[dict[str, Any]] = []
+    for ap in state.get("assetPositions") or []:
+        pos = ap.get("position") if isinstance(ap, dict) else None
+        if not isinstance(pos, dict) or (want and pos.get("coin") not in want):
+            continue
+        szi = _f(pos.get("szi"))
+        if not szi:
+            continue
+        lev = pos.get("leverage") if isinstance(pos.get("leverage"), dict) else {}
+        out.append(
+            {
+                "coin": str(pos.get("coin")),
+                "side": "long" if szi > 0 else "short",
+                "size": abs(szi),
+                "entry_px": _f(pos.get("entryPx")),
+                "liq_px": _f(pos.get("liquidationPx")),
+                "lev_type": lev.get("type"),
+                "lev": _f(lev.get("value")),
+                "margin_used": _f(pos.get("marginUsed")),
+                "value_usd": _f(pos.get("positionValue")),
+            }
+        )
+    return out
+
+
 def is_address(x: Any) -> bool:
     """A lower-case 0x + 40 hex address (the form the collector stores)."""
     return isinstance(x, str) and _ADDRESS.fullmatch(x) is not None

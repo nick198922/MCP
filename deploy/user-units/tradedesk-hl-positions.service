@@ -1,0 +1,11 @@
+[Unit]
+Description=tradedesk: sweep of real Hyperliquid positions with liquidation prices (scripts/hl_positions_sweep.py; full once a day, core list hourly)
+# Public API, no key. Data goes to ~/private/data/hl_positions (outside git).
+OnFailure=tradedesk-failed@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+ExecStart=/home/tradedesk/.local/bin/uv run --quiet python scripts/hl_positions_sweep.py --mode auto
+TimeoutStartSec=85min
+NoNewPrivileges=true

@@ -1,0 +1,114 @@
+{
+ "source": "POST https://api.hyperliquid.xyz/info clearinghouseState, 2026-12-11 (assetPositions cut to BTC, ETH, SOL, HYPE)",
+ "state": {
+  "marginSummary": {
+   "accountValue": "31380002.3546589985",
+   "totalNtlPos": "75867614.8641649932",
+   "totalRawUsd": "95188892.0324320048",
+   "totalMarginUsed": "8025087.1325209998"
+  },
+  "crossMarginSummary": {
+   "accountValue": "31379993.6411519982",
+   "totalNtlPos": "75867606.6496369988",
+   "totalRawUsd": "95188875.1043969989",
+   "totalMarginUsed": "8025078.4190140003"
+  },
+  "crossMaintenanceMarginUsed": "2694330.7414250001",
+  "withdrawable": "12430124.5395890009",
+  "assetPositions": [
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "BTC",
+     "szi": "-434.94111",
+     "leverage": {
+      "type": "cross",
+      "value": 20
+     },
+     "entryPx": "46593.4",
+     "positionValue": "20333061.9513899982",
+     "unrealizedPnl": "-67665.485568",
+     "returnOnEquity": "-0.0667793356",
+     "liquidationPx": "111887.7469749876",
+     "marginUsed": "1016653.097569",
+     "maxLeverage": 40,
+     "cumFunding": {
+      "allTime": "-5266037.2788319997",
+      "sinceOpen": "-1163.831918",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "ETH",
+     "szi": "-11804.6982",
+     "leverage": {
+      "type": "cross",
+      "value": 15
+     },
+     "entryPx": "1445.92",
+     "positionValue": "17043623.2611600012",
+     "unrealizedPnl": "25106.160932",
+     "returnOnEquity": "0.0220632951",
+     "liquidationPx": "3826.1733944592",
+     "marginUsed": "1136241.5507439999",
+     "maxLeverage": 25,
+     "cumFunding": {
+      "allTime": "-8557141.5421130005",
+      "sinceOpen": "-17981.554982",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "SOL",
+     "szi": "-245294.7",
+     "leverage": {
+      "type": "cross",
+      "value": 20
+     },
+     "entryPx": "58.6063",
+     "positionValue": "13818922.2192000002",
+     "unrealizedPnl": "556904.602165",
+     "returnOnEquity": "0.7747792306",
+     "liquidationPx": "170.4273871563",
+     "marginUsed": "690946.11096",
+     "maxLeverage": 20,
+     "cumFunding": {
+      "allTime": "-2670567.3488170002",
+      "sinceOpen": "-451537.410764",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "HYPE",
+     "szi": "-29313.82",
+     "leverage": {
+      "type": "cross",
+      "value": 3
+     },
+     "entryPx": "58.7051",
+     "positionValue": "1714448.0765199999",
+     "unrealizedPnl": "6425.353793",
+     "returnOnEquity": "0.0112013243",
+     "liquidationPx": "976.4501825752",
+     "marginUsed": "571482.692173",
+     "maxLeverage": 10,
+     "cumFunding": {
+      "allTime": "-3748409.8821390001",
+      "sinceOpen": "-101.542384",
+      "sinceChange": "0.0"
+     }
+    }
+   }
+  ],
+  "time": 1797016813830
+ }
+}

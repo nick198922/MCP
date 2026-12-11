@@ -1,0 +1,1 @@
+- Дані: щогодинний збір справжніх позицій Hyperliquid з цінами ліквідації (BTC, ETH, SOL; рахунки ≥ $10k, повний обхід раз на добу) і карта ліквідацій з них — `scripts/hl_positions_sweep.py`, `analytics/hl_liq_map.py`, таймер `tradedesk-hl-positions`. Безкоштовно, публічний API.

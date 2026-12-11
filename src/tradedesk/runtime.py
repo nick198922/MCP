@@ -113,7 +113,7 @@ class Runtime:
         )
         # Candles for the Coinbase premium (market_flow). Public limit is ~10 requests/s per IP; we stay well below.
         self.coinbase = Coinbase(http("coinbase", coinbase_mod.BASE_URL, rate=3, burst=6))
-        # Public kline archive incl. delisted symbols (research scripts, not tools).
+        # Public archive incl. delisted symbols (research scripts; daily metrics also for the liquidation_map tool).
         self.binance_vision = BinanceVision(
             files=http("binance_vision", vision_mod.FILES_URL, rate=20, burst=40),
             listing=http("binance_vision:s3", vision_mod.LISTING_URL, rate=5, burst=10),

@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: Hyperliquid positions sweep, hourly (a running sweep is not started twice)
+
+[Timer]
+OnCalendar=*:07:00
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

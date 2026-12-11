@@ -1,0 +1,74 @@
+{
+ "source": "POST https://api.hyperliquid.xyz/info metaAndAssetCtxs, 2026-12-11, BTC/ETH/SOL only",
+ "raw": [
+  {
+   "universe": [
+    {
+     "szDecimals": 5,
+     "name": "BTC",
+     "maxLeverage": 40,
+     "marginTableId": 56
+    },
+    {
+     "szDecimals": 4,
+     "name": "ETH",
+     "maxLeverage": 25,
+     "marginTableId": 55
+    },
+    {
+     "szDecimals": 2,
+     "name": "SOL",
+     "maxLeverage": 20,
+     "marginTableId": 54
+    }
+   ]
+  },
+  [
+   {
+    "funding": "0.0000125",
+    "openInterest": "43603.80202",
+    "prevDayPx": "47456.0",
+    "dayNtlVlm": "2646592367.7977685928",
+    "premium": "-0.0004041147",
+    "oraclePx": "46768.9",
+    "markPx": "46749.0",
+    "midPx": "46749.5",
+    "impactPxs": [
+     "46749.0",
+     "46750.0"
+    ],
+    "dayBaseVlm": "56695.41115"
+   },
+   {
+    "funding": "-0.0000004961",
+    "openInterest": "759382.9416",
+    "prevDayPx": "1468.8",
+    "dayNtlVlm": "760686960.6953201294",
+    "premium": "-0.0005537865",
+    "oraclePx": "1444.6",
+    "markPx": "1443.8",
+    "midPx": "1443.75",
+    "impactPxs": [
+     "1443.7",
+     "1443.8"
+    ],
+    "dayBaseVlm": "526616.3632999999"
+   },
+   {
+    "funding": "0.0000125",
+    "openInterest": "4448394.4200000009",
+    "prevDayPx": "59.202",
+    "dayNtlVlm": "164353291.3247699738",
+    "premium": "-0.0004968503",
+    "oraclePx": "56.355",
+    "markPx": "56.336",
+    "midPx": "56.3265",
+    "impactPxs": [
+     "56.326",
+     "56.327"
+    ],
+    "dayBaseVlm": "2859244.4400000018"
+   }
+  ]
+ ]
+}

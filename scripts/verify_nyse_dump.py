@@ -26,9 +26,10 @@ from typing import Any
 
 import numpy as np
 import verify_nyse_open_absorption as noa
-from common_helpers import rss_mb
+from common_helpers import rss_mb, write_json
 
 from tradedesk.analytics import nyse_dump as nd
+from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci, cluster_bootstrap_p, holm, without_top_days
 from tradedesk.analytics.nyse_open_absorption import split_days
 from tradedesk.analytics.oi_flush import archive_obs_times
 from tradedesk.analytics.tradfi_offhours import et_ms
@@ -214,7 +215,7 @@ async def fetch_oi() -> None:
             except ProviderError as e:
                 bad.append(f"{s} {d} {e.reason}")
                 return
-            p.write_text(json.dumps([[int(r[0]), r[1]] for r in rows]))
+            write_json(p, [[int(r[0]), r[1]] for r in rows])
 
     try:
         await asyncio.gather(*[one(*j) for j in jobs])
@@ -254,6 +255,127 @@ def count() -> None:
         print("  ", k, Counter(x[k] for x in f))
 
 
+Row = dict[str, Any]
+
+
+def outcome(x: Row, cost_in: float = nd.SIDE_COST, target_r: float | None = None) -> Row:
+    e: nd.Entry = x["e"]
+    tp = None if target_r is None else e.fill + target_r * e.risk
+    px, kind = nd.walk(x["d"], e, EXIT, target=tp)
+    g, c = nd.r_of(e, px, cost_in)
+    return {**x, "g": g, "net": g - c, "kind": kind}
+
+
+def line(name: str, rows: list[Row], key: str = "net") -> list[float]:
+    """Print one result row and return its net R values."""
+    net, day = [x["net"] for x in rows], [x["day"] for x in rows]
+    if len(set(day)) < 10:
+        print(f"| {name} | {len(rows)} | замало | | | |")
+        return net
+    g = [x["g"] for x in rows]
+    cg, cn = cluster_bootstrap_ci(g, day), cluster_bootstrap_ci(net, day)
+    win = np.mean([v > 0 for v in g])
+    print(
+        f"| {name} | {len(rows)} | {win:.1%} | {np.mean(g):+.3f} [{cg[0]:+.3f}; {cg[1]:+.3f}] "
+        f"| {np.mean(net):+.3f} [{cn[0]:+.3f}; {cn[1]:+.3f}] | {Counter(x['kind'] for x in rows).most_common()} |"
+    )
+    return net
+
+
+def diff(a: list[Row], b: list[Row], key: str = "net", n: int = 10_000) -> tuple[float, float, float]:
+    """Mean of a minus mean of b with a 95 % CI: one bootstrap over the dates of both."""
+    days = sorted({x["day"] for x in a + b})
+    at = {d: i for i, d in enumerate(days)}
+    m = np.zeros((len(days), 4))
+    for j, rows in ((0, a), (2, b)):
+        for x in rows:
+            m[at[x["day"]], j] += x[key]
+            m[at[x["day"]], j + 1] += 1
+    rng = np.random.default_rng(20261211)
+    w = np.stack([m[rng.integers(0, len(days), len(days))].sum(axis=0) for _ in range(n)])
+    z = w[:, 0] / w[:, 1] - w[:, 2] / w[:, 3]
+    t = m.sum(axis=0)
+    return float(t[0] / t[1] - t[2] / t[3]), float(np.quantile(z, 0.025)), float(np.quantile(z, 0.975))
+
+
+def report() -> None:
+    syms = {s: Sym.load(s) for s in SYMS}
+    raw = {sh: [x for z in syms.values() for x in entries(z, sh)[0]] for sh in SHIFTS}
+    res = {sh: [outcome(x) for x in raw[sh]] for sh in SHIFTS}
+    nyse, plac = res[0], [x for sh in SHIFTS[1:] for x in res[sh]]
+    h1 = [x for x in nyse if x["h"] == "H1"]
+    h3 = [x for x in nyse if x["h"] == "H3"]
+    lng = [x for x in h1 if x["e"].side > 0]
+    sht = [x for x in h3 if x["e"].side < 0]
+    weak = [x for x in lng if x["f"]["spot_weak"] is True]
+    top = [x for x in h1 if (sign_share(x["f"]) or 0) >= 2 / 3]
+    prim = {"H1": lng, "H2": weak, "H3": sht, "S": top}
+    print("| rule | n | gross > 0 | gross R | net R | exits |\n|---|---|---|---|---|---|")
+    ps = []
+    for k, rows in prim.items():
+        net = line(k, rows)
+        ps.append(cluster_bootstrap_p(net, [x["day"] for x in rows]))
+    print("p", dict(zip(prim, ps, strict=True)), "holm", dict(zip(prim, holm(ps), strict=True)))
+    for k, rows in prim.items():
+        print(
+            k, "days", len({x["day"] for x in rows}), "SD", round(float(np.std([x["net"] for x in rows])), 2),
+            "cost R", round(float(np.mean([x["g"] - x["net"] for x in rows])), 3),
+            "median rr", round(float(np.median([x["e"].rr for x in rows])), 2),
+            "breakeven win at that rr and cost", round(float(np.mean([(1 + x["g"] - x["net"]) / (1 + x["e"].rr) for x in rows])), 3),
+        )  # fmt: skip
+
+    def pl(h: str, side: int) -> list[Row]:
+        return [x for x in plac if x["h"] == h and x["e"].side == side]
+
+    print("\nplacebo clocks")
+    for k, rows, p in (("H1 long", lng, pl("H1", 1)), ("H3 short", sht, pl("H3", -1))):
+        line(k + " placebo all", p)
+        for sh in SHIFTS[1:]:
+            line(f"{k} +{sh}h", [x for x in p if x["shift"] == sh])
+        print(k, "NYSE - placebo net", diff(rows, p), "gross", diff(rows, p, "g"))
+    weak_no = [x for x in lng if x["f"]["spot_weak"] is False]
+    rest = [x for x in h1 if sign_share(x["f"]) is not None and x not in top]
+    print("H2 yes - no", diff(weak, weak_no), "S top - rest", diff(top, rest), "n", len(weak_no), len(rest))
+
+    print("\nrobustness\n| rule | n | gross > 0 | gross R | net R | exits |\n|---|---|---|---|---|---|")
+    for k, rows in prim.items():
+        for s in SYMS:
+            line(f"{k} {s}", [x for x in rows if x["sym"] == s])
+        line(f"{k} 2021-2023", [x for x in rows if x["day"] < "2024"])
+        line(f"{k} 2024+", [x for x in rows if x["day"] >= "2024"])
+        line(f"{k} maker entry", [outcome(x, 0.0002) for x in rows])
+        kept, _, _ = without_top_days([x["net"] for x in rows], [x["day"] for x in rows], 5)
+        print(f"| {k} without 5 best days | {len(kept)} | | | {np.mean(kept):+.3f} | |")
+    line("H1 mirror short", [x for x in h1 if x["e"].side < 0])
+    line("H1 both sides", h1)
+    line("H1 both sides BTC", [x for x in h1 if x["sym"] == "BTCUSDT"])
+    line("H1 target 1.5R", [outcome(x, target_r=1.5) for x in lng])
+    line("H1 target 1R", [outcome(x, target_r=1.0) for x in lng])
+    line("H3 mirror long", [x for x in h3 if x["e"].side > 0])
+    line("H3 1R", [outcome(x, target_r=1.0) for x in sht])
+    for thr in (0.005, 0.0075, 0.015):
+        line(
+            f"H1 dump {thr:.2%}", [outcome(x) for z in syms.values() for x in entries(z, thr=thr)[0] if x["h"] == "H1" and x["e"].side > 0]
+        )
+    print("\nsigns, H1 both sides: True / False / difference net")
+    for k in SIGNS:
+        a, b = ([x for x in h1 if x["f"][k] is not None and bool(x["f"][k]) is v] for v in (True, False))
+        line(f"{k} yes", a)
+        line(f"{k} no", b)
+        print("   diff", diff(a, b))
+    kn = [x for x in h1 if sign_share(x["f"]) is not None]
+    q = np.array([sign_share(x["f"]) for x in kn])
+    y = np.array([x["g"] for x in kn])
+    print("slope gross R per +1 sign of 6:", round(float(np.polyfit(q * 6, y, 1)[0]), 3), "corr", round(float(np.corrcoef(q, y)[0, 1]), 3))
+    for lo, hi in ((0, 1 / 3), (1 / 3, 0.5), (0.5, 2 / 3), (2 / 3, 5 / 6), (5 / 6, 1.01)):
+        line(f"share {lo:.2f}-{hi:.2f}", [x for x, w in zip(kn, q, strict=True) if lo <= w + 1e-9 < hi])
+    top_b = [x for x in top if x["sym"] == "BTCUSDT" and x["e"].side > 0]
+    line("S, BTC long only", top_b)
+    out = [{"h": x["h"], "sym": x["sym"], "day": x["day"], "side": x["e"].side, "sig": x["e"].sig, "fill": x["e"].fill,
+            "stop": x["e"].stop, "target": x["e"].target, "g": x["g"], "net": x["net"], "kind": x["kind"]} for x in nyse]  # fmt: skip
+    write_json(CACHE / "trades.json", out)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True)
@@ -262,5 +384,7 @@ if __name__ == "__main__":
         asyncio.run(fetch())
     elif stage == "oi":
         asyncio.run(fetch_oi())
+    elif stage == "report":
+        report()
     elif stage == "count":
         count()

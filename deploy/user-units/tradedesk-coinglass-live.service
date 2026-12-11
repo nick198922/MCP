@@ -1,0 +1,13 @@
+[Unit]
+Description=tradedesk: minute snapshots of CoinGlass depth, taker flow and liquidations (scripts/coinglass_live.py, Hobbyist key until 2027-01-08)
+# No key or the plan is over -> nothing runs. Data goes to ~/private/data/coinglass/live (outside git, personal use).
+ConditionPathExists=/home/tradedesk/.config/tradedesk/coinglass.env
+ConditionPathExists=!/home/tradedesk/private/data/coinglass/live/.plan_over
+OnFailure=tradedesk-failed@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+ExecStart=/home/tradedesk/.local/bin/uv run --quiet python scripts/coinglass_live.py --once
+TimeoutStartSec=3min
+NoNewPrivileges=true

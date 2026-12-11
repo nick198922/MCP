@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: hourly check of the verdicts the owner asked to hear about
+
+[Timer]
+OnCalendar=*:27:00
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

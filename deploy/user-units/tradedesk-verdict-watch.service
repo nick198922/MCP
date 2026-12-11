@@ -1,0 +1,10 @@
+[Unit]
+Description=tradedesk: verdicts the owner asked to hear about; Claude writes its own message to «💬 Claude» (scripts/verdict_watch.sh)
+OnFailure=tradedesk-failed@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+ExecStart=/bin/bash scripts/verdict_watch.sh
+TimeoutStartSec=25min
+NoNewPrivileges=true

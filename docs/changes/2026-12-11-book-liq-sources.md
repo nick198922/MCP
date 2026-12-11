@@ -1,1 +1,1 @@
-- Дані: де брати хітмапу стакана, footprint і карти ліквідацій з історією — архів стакана Bybit (перп з 2023-01, спот з 2025-04, безкоштовно), Tardis (перше число місяця), вендори карт ліквідацій; рядки в `docs/knowledge/data-sources.md`.
+- Дані: карти ліквідацій з історією — вендори (Hyperdash зі справжніми позиціями Hyperliquid з 2025-07-28, Hyblock, CoinAnk, CoinGlass Professional) і власна модель з OI; рядок у `docs/knowledge/data-sources.md`.

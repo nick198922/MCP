@@ -1,0 +1,1 @@
+- Дані: карти ліквідацій з історією — вендори (Hyperdash зі справжніми позиціями Hyperliquid з 2025-07-28, Hyblock, CoinAnk, CoinGlass Professional) і власна модель з OI; рядок у `docs/knowledge/data-sources.md`.

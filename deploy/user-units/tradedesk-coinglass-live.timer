@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: CoinGlass minute snapshots, every minute
+
+[Timer]
+OnCalendar=*:*:05
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

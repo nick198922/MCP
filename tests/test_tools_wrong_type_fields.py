@@ -92,6 +92,7 @@ def known_failures_match(failures: dict[str, str], pattern: str) -> bool:
 # the calculators and store tools of NO_NETWORK, plus this one (carry_paper_close, the other, was removed 2026-11-18).
 NO_FIELDS: dict[str, str] = {
     "plan_review": "each tool gets a fresh store here, so there is no open plan whose candles it would fetch",
+    "liquidation_map": "its provider answers are zip archives (Binance metrics CSV), no JSON field; bad archives: test_liq_map_tool.py",
 }
 
 

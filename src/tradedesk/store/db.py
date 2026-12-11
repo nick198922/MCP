@@ -987,6 +987,59 @@ class Store:
         )
         return [r[0] for r in await cur.fetchall()]
 
+    async def trader_positions_as_of(
+        self, venue: str, markets: list[str], at_ts: int, max_age_s: int, *, min_share: float = 0.9
+    ) -> dict[str, Any] | None:
+        """Open positions in ``markets`` of the accounts that a collector run at or before ``at_ts`` (and not older
+        than ``max_age_s``) polled successfully (``trader_polls`` ok = 1), as of that run; None without such a run.
+
+        The run: the latest one in the window where at least ``min_share`` of its poll markers are ok, else (only
+        partial runs: a restart, kill or a burst of 429 leaves the rest at ok = 0 for good) the one with the most ok
+        accounts. Returns ``run_ts``, ``accounts`` (polled ok), ``intended`` (the run's markers) and ``rows``
+        [{account, market, side, size, value_usd, liq_px, ts}] (``ts`` = the row's own time: liq_px is as of then).
+
+        ``trader_positions`` is a change log since schema 12 (an account's first row group after the cutover is its
+        full baseline, later rows are changes, a close is side 'closed'), so a position's state at the run is its
+        latest row at or before it, counted only from the account's baseline on. Rows before schema 12 were full
+        snapshots without 'closed' rows: a position that vanished from one would otherwise stay open for good. The
+        cutover is found as ``analytics.smart_money.detect_delta_start`` does (the venue's last row time before its
+        first 'closed' row); a log without any 'closed' row is taken as a change log from its first row."""
+        cur = await self.conn.execute(
+            "SELECT ts, SUM(ok), COUNT(*) FROM trader_polls WHERE venue = ? AND ts <= ? AND ts >= ? GROUP BY ts ORDER BY ts DESC",
+            (venue, at_ts, at_ts - max_age_s),
+        )
+        runs = [(int(t), int(ok or 0), int(n)) for t, ok, n in await cur.fetchall() if ok]
+        if not runs:
+            return None
+        full = [x for x in runs if x[1] >= min_share * x[2]]
+        run_ts, accounts, intended = full[0] if full else max(runs, key=lambda x: (x[1], x[0]))
+        out: dict[str, Any] = {"run_ts": run_ts, "accounts": accounts, "intended": intended, "rows": []}
+        if not markets:  # `IN ()` is an SQL syntax error
+            return out
+        cur = await self.conn.execute("SELECT MIN(ts) FROM trader_positions WHERE venue = ? AND side = 'closed'", (venue,))
+        first_closed = (await cur.fetchone())[0]
+        delta_start = 0
+        if first_closed is not None:
+            cur = await self.conn.execute("SELECT MAX(ts) FROM trader_positions WHERE venue = ? AND ts < ?", (venue, first_closed))
+            before = (await cur.fetchone())[0]
+            delta_start = before if before is not None else first_closed
+        marks = ",".join("?" * len(markets))
+        cur = await self.conn.execute(
+            "SELECT t.account, t.market, t.side, t.size, t.value_usd, t.liq_px, t.ts FROM trader_positions t JOIN ("
+            "  SELECT tp.account, tp.market, MAX(tp.ts) AS ts FROM trader_polls p JOIN trader_positions tp"
+            "  ON tp.venue = p.venue AND tp.account = p.account"
+            f"  WHERE p.venue = ? AND p.ts = ? AND p.ok = 1 AND tp.ts <= ? AND tp.market IN ({marks})"
+            "  AND tp.ts >= (SELECT MIN(b.ts) FROM trader_positions b WHERE b.venue = tp.venue AND b.account = tp.account"
+            "  AND b.ts >= ?)"
+            "  GROUP BY tp.account, tp.market"
+            ") m ON t.account = m.account AND t.market = m.market AND t.ts = m.ts "
+            "WHERE t.venue = ? AND t.side IN ('long', 'short') ORDER BY t.account, t.market",
+            (venue, run_ts, run_ts, *markets, delta_start, venue),
+        )
+        cols = ("account", "market", "side", "size", "value_usd", "liq_px", "ts")
+        out["rows"] = [dict(zip(cols, r, strict=True)) for r in await cur.fetchall()]
+        return out
+
     async def set_trader_poll_ok(self, ts: int, venue: str, account: str) -> None:
         """The run's request for ``account`` succeeded and its position rows are written: its marker becomes ok = 1."""
         async with self._write():

@@ -110,6 +110,7 @@ EXPECTED_TOOLS = {
     "positions_close",
     "positions_risk",
     "liquidations_summary",
+    "liquidation_map",
     "rules_add",
     "rules_list",
     "rules_test",

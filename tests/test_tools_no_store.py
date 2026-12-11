@@ -57,6 +57,7 @@ QUERY_GUARDED = {
     "journal_close",
     "journal_list",
     "journal_stats",
+    "liquidation_map",
     "liquidations_summary",
     "margin_borrow_scan",
     "market_regime",
@@ -79,12 +80,13 @@ QUERY_GUARDED = {
     "system_health",
 }
 
-# Guarded tools that do not report `missing: store` on a query error with the test ARGS: four return before their first
-# store query (providers fail first in `assistant_paper_open` and `margin_borrow_scan`, whose store failure with live data
-# is in test_margin_borrow.py; `events_add` has no time, `rules_test` has no expression);
-# `paper_carry_status` catches the error per book and reports it as `paper_carry:<book>`. range_detect's view='setup'
-# (the former range_setup) reads live bars by default: its source='store' path has its own test below.
-NO_QUERY_WITH_ARGS = {"assistant_paper_open", "events_add", "margin_borrow_scan", "rules_test", "paper_carry_status"}
+# Guarded tools that do not report `missing: store` on a query error with the test ARGS: five return before their first
+# store query (providers fail first in `assistant_paper_open`, `liquidation_map` and `margin_borrow_scan`, whose store
+# failures with live data are in test_liq_map_tool.py / test_margin_borrow.py; `events_add` has no time, `rules_test`
+# has no expression); `paper_carry_status` catches the error per book and reports it as `paper_carry:<book>`.
+# range_detect's view='setup' (the former range_setup) reads live bars by default: its source='store' path has its own
+# test below.
+NO_QUERY_WITH_ARGS = {"assistant_paper_open", "events_add", "liquidation_map", "margin_borrow_scan", "rules_test", "paper_carry_status"}
 
 # Guarded tools that still have other data when the store fails, so they report `missing: store` with ok=true.
 PARTIAL_ON_STORE_ERROR = {"system_health"}

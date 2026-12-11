@@ -2,7 +2,7 @@
 
 Unlike the live API (ccxt), the archive keeps delisted symbols, which research needs to avoid survivorship bias.
 Two hosts: files on `data.binance.vision`, directory listings on the S3 bucket endpoint (XML, paged by `marker`).
-Used by research scripts, not by MCP tools. All I/O goes through `core.http.Http`.
+Used by research scripts and by the `liquidation_map` tool (daily metrics). All I/O goes through `core.http.Http`.
 """
 
 from __future__ import annotations

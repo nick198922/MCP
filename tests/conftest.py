@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import copy
 import gc
 import inspect
@@ -25,6 +26,22 @@ from tradedesk.analytics.options import black76_price
 from tradedesk.config import Settings
 from tradedesk.runtime import Runtime
 from tradedesk.server import build_server
+
+OOM_SCORE_ADJ = Path("/proc/self/oom_score_adj")
+
+
+def first_oom_victim(path: Path = OOM_SCORE_ADJ) -> None:
+    """Make this test process the kernel's first choice when the server runs out of memory (Linux, no root needed;
+    elsewhere a no-op). On the server (12 GB, no swap) a `make test` of the agents and one of an interactive session
+    can overlap: on 11.12 the OOM killer then took the live timers (bybit-live, coinglass-live, demo-manage) instead
+    of the test workers. A killed test run is simply run again; a killed live service loses data."""
+    with contextlib.suppress(OSError):
+        path.write_text("1000", encoding="ascii")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Runs in the controller and in every xdist worker (each loads this conftest).
+    first_oom_victim()
 
 
 async def wait_until(pred: Callable[[], bool]) -> None:

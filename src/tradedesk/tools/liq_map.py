@@ -40,7 +40,9 @@ def _sides(v: list[float]) -> dict[str, float | None]:
 
 async def _metrics_day(rt: Runtime, symbol: str, day: str) -> Fetched | ProviderError:
     try:
-        return await rt.binance_vision.um_metrics_daily(symbol, day)
+        # A 404 is a day outside the archive (before ETH / SOL / metrics files start, yesterday not published yet):
+        # still `missing` here, but not a binance_vision failure in system_health (review 2026-12-11, finding 5).
+        return await rt.binance_vision.um_metrics_daily(symbol, day, expect_404=True)
     except ProviderError as e:
         return e
 

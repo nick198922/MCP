@@ -160,5 +160,9 @@ V1 · pass · year: V pass; month: V pass
 
 2026-12-10 result · D 2026-12-12T00:28:07.362247+00:00 · R 248bc1dc1d2b · CPI 2026-11 3.7 % (FRED CPIAUCNS) · 1376034 PM 7004033 / CPI 7004033 · CLV_rel -12.31 USD (n 1) · Brier T−3 модель 0.6982 ринок 0.4011 Δ 0.2971 (подій 1) · absent 0 · T−3 55b09fc7773592769eae57c841d799a251edc8e9949a6a088ca963341aea4b41 · sha256 01b2d33fc481635d25d75db0ea1def6a3899e39e3d166a8b6366cc7967fefb65
 
+V2 · pass · year: V pass; month: V pass
+
+sigma_A · 0.1639 · n 153 · sha256 nowcast 72a43e4418bd6ff6bff3a9f7eab9171f1b1f1cc3ba3f088005bc10d02f1f4b21 · CSV CPIAUCNS_20261212.csv sha256 f6db628852b6dc4cb4a7b5c881ccaba61f2ea12edbf7fb16df564b3017be4876
+
 ## Вердикт
 <!-- заповнює quant після рев'ю критика; посилання на docs/verification/… -->

@@ -1,0 +1,484 @@
+{
+ "CODE_PATHS": [
+  "scripts/pm_cpi_forward.py",
+  "scripts/verify_pm_cpi_step0.py",
+  "src/tradedesk/__init__.py",
+  "src/tradedesk/analytics/__init__.py",
+  "src/tradedesk/analytics/_text.py",
+  "src/tradedesk/analytics/bitcoin.py",
+  "src/tradedesk/analytics/chain_metrics.py",
+  "src/tradedesk/analytics/evm.py",
+  "src/tradedesk/analytics/instruments.py",
+  "src/tradedesk/analytics/liquidation_flush.py",
+  "src/tradedesk/analytics/option_xvenue.py",
+  "src/tradedesk/analytics/options.py",
+  "src/tradedesk/analytics/per_asset.py",
+  "src/tradedesk/analytics/pm_calibration.py",
+  "src/tradedesk/analytics/pm_cpi.py",
+  "src/tradedesk/analytics/pm_gap.py",
+  "src/tradedesk/analytics/pm_gap_paper.py",
+  "src/tradedesk/analytics/pm_modules.py",
+  "src/tradedesk/analytics/pm_threshold.py",
+  "src/tradedesk/analytics/pm_touch.py",
+  "src/tradedesk/analytics/probability.py",
+  "src/tradedesk/analytics/session_stop_hunt.py",
+  "src/tradedesk/analytics/yields.py",
+  "src/tradedesk/collector/__init__.py",
+  "src/tradedesk/collector/bad_rows.py",
+  "src/tradedesk/collector/pm_cpi_snapshot.py",
+  "src/tradedesk/collector/scheduler.py",
+  "src/tradedesk/config.py",
+  "src/tradedesk/core/__init__.py",
+  "src/tradedesk/core/cache.py",
+  "src/tradedesk/core/envelope.py",
+  "src/tradedesk/core/errors.py",
+  "src/tradedesk/core/health.py",
+  "src/tradedesk/core/http.py",
+  "src/tradedesk/core/ratelimit.py",
+  "src/tradedesk/providers/__init__.py",
+  "src/tradedesk/providers/alternative_me.py",
+  "src/tradedesk/providers/binance_futures.py",
+  "src/tradedesk/providers/binance_spot.py",
+  "src/tradedesk/providers/binance_vision.py",
+  "src/tradedesk/providers/bybit.py",
+  "src/tradedesk/providers/clevelandfed.py",
+  "src/tradedesk/providers/coinalyze.py",
+  "src/tradedesk/providers/coinbase.py",
+  "src/tradedesk/providers/coingecko.py",
+  "src/tradedesk/providers/defillama.py",
+  "src/tradedesk/providers/deribit.py",
+  "src/tradedesk/providers/dexscreener.py",
+  "src/tradedesk/providers/etherscan.py",
+  "src/tradedesk/providers/exchanges.py",
+  "src/tradedesk/providers/forexfactory.py",
+  "src/tradedesk/providers/goplus.py",
+  "src/tradedesk/providers/honeypot_is.py",
+  "src/tradedesk/providers/hyperliquid.py",
+  "src/tradedesk/providers/mempool.py",
+  "src/tradedesk/providers/pendle.py",
+  "src/tradedesk/providers/polymarket.py",
+  "src/tradedesk/providers/thegraph.py",
+  "src/tradedesk/providers/wikimedia.py",
+  "src/tradedesk/runtime.py",
+  "src/tradedesk/store/__init__.py",
+  "src/tradedesk/store/db.py",
+  "src/tradedesk/store/schema.py"
+ ],
+ "D": "2026-12-12T00:28:07.362247+00:00",
+ "R": "248bc1dc1d2b0265db0fe5811512e9a5589e3140",
+ "absent": [],
+ "brier_t3": {
+  "delta": 0.29712725185127603,
+  "events": [
+   {
+    "event": 0,
+    "market": 0.401099364491916,
+    "market_raw": 0.40744024999999995,
+    "model": 0.698226616343192,
+    "n_brackets": 12,
+    "why": null
+   }
+  ],
+  "market": 0.401099364491916,
+  "market_raw": 0.40744024999999995,
+  "model": 0.698226616343192,
+  "n_events": 1
+ },
+ "clv_rel": {
+  "n": 1,
+  "usd": -12.310120000000001
+ },
+ "code_dirty": "",
+ "code_sha": "248bc1dc1d2b0265db0fe5811512e9a5589e3140",
+ "cpi": {
+  "csv_sha256": "f6db628852b6dc4cb4a7b5c881ccaba61f2ea12edbf7fb16df564b3017be4876",
+  "last_month": "2026-11",
+  "level": "336.040",
+  "level_12m_before": "324.122",
+  "series": "CPIAUCNS",
+  "source": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCNS",
+  "target": "2026-11",
+  "value": 3.7,
+  "why": null
+ },
+ "cutoff": "2027-01-09T15:00:00+00:00",
+ "db": "/var/lib/tradedesk-mcp/tradedesk.sqlite",
+ "idea": "pm-cpi-brackets-vs-nowcast-forward",
+ "invalid": null,
+ "markets_from": "T-3 record",
+ "missing": [],
+ "modules": [
+  "scripts/pm_cpi_forward.py",
+  "scripts/verify_pm_cpi_step0.py",
+  "src/tradedesk/__init__.py",
+  "src/tradedesk/analytics/__init__.py",
+  "src/tradedesk/analytics/_text.py",
+  "src/tradedesk/analytics/bitcoin.py",
+  "src/tradedesk/analytics/chain_metrics.py",
+  "src/tradedesk/analytics/evm.py",
+  "src/tradedesk/analytics/instruments.py",
+  "src/tradedesk/analytics/liquidation_flush.py",
+  "src/tradedesk/analytics/option_xvenue.py",
+  "src/tradedesk/analytics/options.py",
+  "src/tradedesk/analytics/per_asset.py",
+  "src/tradedesk/analytics/pm_calibration.py",
+  "src/tradedesk/analytics/pm_cpi.py",
+  "src/tradedesk/analytics/pm_gap.py",
+  "src/tradedesk/analytics/pm_gap_paper.py",
+  "src/tradedesk/analytics/pm_modules.py",
+  "src/tradedesk/analytics/pm_threshold.py",
+  "src/tradedesk/analytics/pm_touch.py",
+  "src/tradedesk/analytics/probability.py",
+  "src/tradedesk/analytics/session_stop_hunt.py",
+  "src/tradedesk/analytics/yields.py",
+  "src/tradedesk/collector/__init__.py",
+  "src/tradedesk/collector/bad_rows.py",
+  "src/tradedesk/collector/pm_cpi_snapshot.py",
+  "src/tradedesk/collector/scheduler.py",
+  "src/tradedesk/config.py",
+  "src/tradedesk/core/__init__.py",
+  "src/tradedesk/core/cache.py",
+  "src/tradedesk/core/envelope.py",
+  "src/tradedesk/core/errors.py",
+  "src/tradedesk/core/health.py",
+  "src/tradedesk/core/http.py",
+  "src/tradedesk/core/ratelimit.py",
+  "src/tradedesk/providers/__init__.py",
+  "src/tradedesk/providers/alternative_me.py",
+  "src/tradedesk/providers/binance_futures.py",
+  "src/tradedesk/providers/binance_spot.py",
+  "src/tradedesk/providers/binance_vision.py",
+  "src/tradedesk/providers/bybit.py",
+  "src/tradedesk/providers/clevelandfed.py",
+  "src/tradedesk/providers/coinalyze.py",
+  "src/tradedesk/providers/coinbase.py",
+  "src/tradedesk/providers/coingecko.py",
+  "src/tradedesk/providers/defillama.py",
+  "src/tradedesk/providers/deribit.py",
+  "src/tradedesk/providers/dexscreener.py",
+  "src/tradedesk/providers/etherscan.py",
+  "src/tradedesk/providers/exchanges.py",
+  "src/tradedesk/providers/forexfactory.py",
+  "src/tradedesk/providers/goplus.py",
+  "src/tradedesk/providers/honeypot_is.py",
+  "src/tradedesk/providers/hyperliquid.py",
+  "src/tradedesk/providers/mempool.py",
+  "src/tradedesk/providers/pendle.py",
+  "src/tradedesk/providers/polymarket.py",
+  "src/tradedesk/providers/thegraph.py",
+  "src/tradedesk/providers/wikimedia.py",
+  "src/tradedesk/runtime.py",
+  "src/tradedesk/store/__init__.py",
+  "src/tradedesk/store/db.py",
+  "src/tradedesk/store/schema.py"
+ ],
+ "release": "2026-12-10",
+ "resolution": {
+  "7004029": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "≤3.3%",
+   "token": "42598461525817146792953952193813644928334698325321505460685085428993863996611",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004030": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "3.4%",
+   "token": "14231969509464220198803359490091521798731467999338926639275243675947659969439",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004031": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "3.5%",
+   "token": "55645450420723302355947936893665207844764883055449116615944435263168991838478",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004032": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "3.6%",
+   "token": "108801808843957630892518475080958942738979506116730147226591829131762980620944",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004033": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "3.7%",
+   "token": "114901947566435052802416400848533545441104385415956013176116037678874185030785",
+   "uma_status": "resolved",
+   "yes": 1.0
+  },
+  "7004034": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "3.8%",
+   "token": "103437604128332501506666486915516025286582084769973396125121709280045808283505",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004035": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "3.9%",
+   "token": "8866711921557342574329228817085737025744557930760853954022837752438305086437",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004036": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "4.0%",
+   "token": "28138506079247773099260210190746933266054793575342263672146047656662709474344",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004037": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "4.1%",
+   "token": "32969569388100227448559314428061597526275792163808838613732163001812451584748",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004038": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "4.2%",
+   "token": "98485637877200236235625057048559631025412625371629012108647968030188058342127",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004039": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "4.3%",
+   "token": "22337037959039795143782060947668448955282092829197574630936896781409828928520",
+   "uma_status": "resolved",
+   "yes": 0.0
+  },
+  "7004040": {
+   "closed": true,
+   "description": "This is a market about inflation over the 12-month period ending November 2026, before seasonal adjustment, as reported by the Bureau of Labor Statistics.\n\nThis market will resolve to the percentage change in the Consumer Price Index (CPI) over the 12-month period ending in November 2026 according to the monthly Bureau of Labor Statistics (BLS) report.\n\nThe resolution source for this market will be the BLS Consumer Price Index report released for November 2026 (https://www.bls.gov/bls/news-release/cpi.htm), currently scheduled to be released on December 10, 2026, at 8:30 AM ET. Resolution of this market will take place upon release of the aforementioned data.\n\nNote: the resolution source for this market will be the official monthly BLS CPI news release, which reports inflation over 12-month periods to only one decimal point (e.g., 2.9%). Thus, this is the level of precision that will be used when resolving the market.\n\nIf the BLS does not release the relevant figures on the scheduled date, this market may remain open up until the scheduled release time of the next CPI report (https://www.bls.gov/schedule). If the information is not released by that time, this market will resolve according to the figures of the most recent previous month with available data.",
+   "description_sha256": "e5920730c9981a27a88c91b57b54dc27026748fc74a4890cb5b60d342eea6bf1",
+   "event_id": "1376034",
+   "ok": true,
+   "phrases": {
+    "12-month": true,
+    "before seasonal adjustment": true,
+    "one decimal": true
+   },
+   "rules_changed_since_t3": false,
+   "state": "resolved",
+   "title": "≥4.4%",
+   "token": "42216614686180139158534522895261674263700810353377112459299892120812130247194",
+   "uma_status": "resolved",
+   "yes": 0.0
+  }
+ },
+ "resolution_check": [
+  {
+   "agree": true,
+   "cpi_yes": [
+    "7004033"
+   ],
+   "event_id": "1376034",
+   "pm_yes": [
+    "7004033"
+   ]
+  }
+ ],
+ "schema": 1,
+ "signals": [
+  {
+   "ask_t1": 0.017,
+   "bid_t1": 0.013,
+   "clv": {
+    "mid": 0.015,
+    "per_share": -0.01336516622152737,
+    "usd": -12.310120000000001
+   },
+   "cost_usd": 26.379570827999995,
+   "executable": true,
+   "exit_fee_usd": 0.1181812086,
+   "exit_usd": -14.5239720366,
+   "fee_usd": 0.253550828,
+   "market_id": "7004035",
+   "net_usd": -12.563670828000001,
+   "p_in": 0.02836516622152737,
+   "paper_usd": -26.379570827999995,
+   "payout": 0.0,
+   "shares": 921.0600000000001,
+   "title": "3.9%",
+   "token": "8866711921557342574329228817085737025744557930760853954022837752438305086437",
+   "usd_per_cost": -0.4666535358086154,
+   "why": null
+  }
+ ],
+ "stage": "result",
+ "t1_check": {
+  "quotes": true,
+  "row_digest_db": true
+ },
+ "t1_file": {
+  "also": [
+   {
+    "error": null,
+    "kind": "local",
+    "path": "/home/tradedesk/.cache/tradedesk-agents/pm_cpi/forward/2026-12-10/T-1.json",
+    "sha256": "5547611fcc829034f4196f38188f3096c6baf5175c20e91e45234835d69bcf9a"
+   }
+  ],
+  "error": null,
+  "kind": "docs",
+  "path": "/home/tradedesk/tradedesk-agents/docs/forward/pm-cpi/2026-12-10/T-1.json",
+  "sha256": "5547611fcc829034f4196f38188f3096c6baf5175c20e91e45234835d69bcf9a"
+ },
+ "t1_row_digest": "aa774029df2a7eeae9e41099342a67c6129a0da3f037e67f2032583081d39c02",
+ "t1_source": {
+  "books_ts": 1796830246,
+  "cf_month_ts": 1796830245,
+  "cf_year_ts": 1796830244,
+  "day": "2026-12-09",
+  "late": 0,
+  "nowcast_ts": 1796830245,
+  "status": "complete",
+  "updated_ts": 1796830246,
+  "why": null
+ },
+ "t3_file": {
+  "also": [
+   {
+    "error": null,
+    "kind": "local",
+    "path": "/home/tradedesk/.cache/tradedesk-agents/pm_cpi/forward/2026-12-10/T-3.json",
+    "sha256": "55b09fc7773592769eae57c841d799a251edc8e9949a6a088ca963341aea4b41"
+   }
+  ],
+  "error": null,
+  "kind": "docs",
+  "path": "/home/tradedesk/tradedesk-agents/docs/forward/pm-cpi/2026-12-10/T-3.json",
+  "sha256": "55b09fc7773592769eae57c841d799a251edc8e9949a6a088ca963341aea4b41"
+ },
+ "t3_row_digest": "1a17a0454eac308ab01b3915b462b8d5775adcb5e74e69dd861c781caad60fb6",
+ "t3_skip": null,
+ "window": [
+  "2026-12-10 15:00:00+00:00",
+  null
+ ]
+}

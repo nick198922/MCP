@@ -1,0 +1,2 @@
+- Калібрування карти ліквідацій (модель з OI Binance): (б) ✗, (а) ◯ — картка `IDEA-20261211-free-liq-map` закрита як rejected, п. 3 (рядок у брифі) не відкривається; звіт у `docs/verification/2026-12-12-liq-map-calibration.md`.
+- `analytics/liq_map_calibration.py`, `scripts/verify_liq_map_calibration.py`: очищення рядків ліквідацій (старий парсер Binance, COIN-M), таблиця бірж по днях, перепідбір кошиків плечей; 23 тести.

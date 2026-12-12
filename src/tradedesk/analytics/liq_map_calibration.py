@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from .liq_map_model import BIN_FRAC, LEVERAGE_BUCKETS, MAINT_MARGIN, WINDOW, _check_buckets, bin_map, liq_price
+from .liquidation_rows import BINANCE_COINM_MARK, BINANCE_VENUE, binance_coinm_base, correct_binance_coinm
 
 TOP_FRAC = 0.10
 DAY_S = 86400
@@ -199,6 +200,57 @@ def bucket_grid(levs: Sequence[float] = (3, 5, 10, 25, 50, 100), step: float = 0
         if sum(combo) == units:
             out.append(tuple((float(lv), c / units) for lv, c in zip(levs, combo, strict=True) if c > 0))
     return out
+
+
+def clean_liquidation_rows(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Liquidation rows usable for USD metrics (card registration fix of 2026-12-12, docs/knowledge/data-sources.md).
+
+    Binance rows of the old parser (``qty_src`` NULL: last fill ``l`` only, USD understated and biased by side, not
+    correctable) are left out; Binance COIN-M rows stored before the 2026-12-05 fix go through
+    ``liquidation_rows.correct_binance_coinm`` (USD = contracts x face value). Returns ``rows`` (clean rows, input
+    order), ``old_parser`` / ``old_parser_usd`` (left-out rows and their stored USD), ``coinm_corrected``,
+    ``coinm_dropped``, ``coinm_usd_raw`` (stored USD of those old COIN-M rows, corrected or dropped) and ``coinm_usd_fixed`` (their USD after)."""
+    keep: list[dict[str, Any]] = []
+    old, old_usd = 0, 0.0
+    for r in rows:
+        if r.get("venue") == BINANCE_VENUE and r.get("qty_src") is None:
+            old += 1
+            old_usd += float(r.get("notional_usd") or 0.0)
+            continue
+        keep.append(r)
+    fix = correct_binance_coinm(keep)
+    fixed_usd = sum(float(r["notional_usd"]) for r in fix.rows if r.get("coinm_corrected"))
+    raw_usd = sum(
+        float(r.get("notional_usd") or 0.0)
+        for r in keep
+        if r.get("venue") == BINANCE_VENUE
+        and binance_coinm_base(r.get("symbol")) is not None
+        and not str(r.get("qty_src") or "").endswith(BINANCE_COINM_MARK)
+    )
+    return {
+        "rows": fix.rows,
+        "old_parser": old,
+        "old_parser_usd": old_usd,
+        "coinm_corrected": fix.corrected,
+        "coinm_dropped": fix.dropped,
+        "coinm_usd_raw": raw_usd,
+        "coinm_usd_fixed": fixed_usd,
+    }
+
+
+def bybit_trigger_price(price: float, side: str, mmr: float = MAINT_MARGIN) -> float:
+    """Bybit reports the bankruptcy price; the model's level is the liquidation trigger (``liq_map_model.liq_price``):
+    long bankruptcy p (1 - 1/L) -> trigger p (1 - 1/L) / (1 - mmr), short p (1 + 1/L) -> p (1 + 1/L) / (1 + mmr). So a
+    liquidated long (taker 'sell') is moved to price / (1 - mmr), a short ('buy') to price / (1 + mmr), whatever the
+    leverage. Reference row of the calibration only (Bybit's real maintenance rate varies by tier)."""
+    return price / (1.0 - mmr) if side == "sell" else price / (1.0 + mmr)
+
+
+def max_gap_s(ts_sorted: Sequence[float], t0: float, t1: float) -> float:
+    """Largest pause of a stream within [t0, t1): between consecutive events and from the edges (no event: t1 - t0)."""
+    pts = [t for t in ts_sorted if t0 <= t < t1]
+    edges = [t0, *pts, t1]
+    return max(b - a for a, b in itertools.pairwise(edges))
 
 
 def halves(dates: Sequence[str]) -> tuple[list[str], list[str]]:

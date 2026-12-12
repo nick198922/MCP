@@ -134,3 +134,40 @@ def test_gates():
     assert cal.gate_b(0.15, {"lo": -0.1, "se": 0.05})["status"] == "fail"  # share below 0.20 fails outright
     assert cal.gate_b(0.25, {"lo": -0.01, "se": 0.01})["status"] == "fail"  # MDE 0.028 <= 0.05
     assert cal.gate_b(0.25, {"lo": -0.05, "se": 0.03})["status"] == "no_power"  # MDE 0.084
+
+
+def _row(venue, symbol, qty, price, usd, src, side="sell", ts=0.0):
+    return {"ts": ts, "venue": venue, "symbol": symbol, "side": side, "qty": qty, "price": price, "notional_usd": usd, "qty_src": src}
+
+
+def test_clean_liquidation_rows_drops_old_parser_and_fixes_coinm():
+    rows = [
+        _row("binanceusdm", "BTCUSDT", 0.1, 90000.0, 9000.0, None),  # old parser: out
+        _row("binanceusdm", "BTCUSD_PERP", 10, 90000.0, 900000.0, None),  # old parser COIN-M: out (not correctable)
+        _row("binanceusdm", "BTCUSD_PERP", 10, 90000.0, 900000.0, "z"),  # COIN-M before 05.12: 10 x 100 USD
+        _row("binanceusdm", "ETHUSD_PERP", 3, 3000.0, 9000.0, "z"),  # 3 x 10 USD
+        _row("binanceusdm", "BTCUSD_PERP", 0.01, 90000.0, 1000.0, "z:coinm"),  # fixed parser: as is
+        _row("binanceusdm", "BTCUSDT", 0.2, 90000.0, 18000.0, "z"),
+        _row("bybit", "BTCUSDT", 0.3, 90000.0, 27000.0, None),  # the qty_src rule is Binance-only
+    ]
+    c = cal.clean_liquidation_rows(rows)
+    assert [r["notional_usd"] for r in c["rows"]] == [1000.0, 30.0, 1000.0, 18000.0, 27000.0]
+    assert c["old_parser"] == 2 and c["old_parser_usd"] == pytest.approx(909000.0)
+    assert c["coinm_corrected"] == 2 and c["coinm_dropped"] == 0
+    assert c["coinm_usd_raw"] == pytest.approx(909000.0) and c["coinm_usd_fixed"] == pytest.approx(1030.0)
+    assert c["rows"][0]["qty"] == pytest.approx(1000.0 / 90000.0)
+    assert rows[2]["notional_usd"] == 900000.0  # input rows are not modified
+
+
+def test_bybit_trigger_price_lands_on_the_model_level():
+    p, mm = 100.0, lm.MAINT_MARGIN
+    for lev in (5.0, 25.0, 100.0):
+        assert cal.bybit_trigger_price(p * (1 - 1 / lev), "sell") == pytest.approx(lm.liq_price(p, lev, "long"))
+        assert cal.bybit_trigger_price(p * (1 + 1 / lev), "buy") == pytest.approx(lm.liq_price(p, lev, "short"))
+    assert cal.bybit_trigger_price(p, "sell") == pytest.approx(p / (1 - mm))
+
+
+def test_max_gap_s():
+    assert cal.max_gap_s([], 0.0, 100.0) == 100.0
+    assert cal.max_gap_s([10.0, 30.0, 95.0], 0.0, 100.0) == 65.0
+    assert cal.max_gap_s([-5.0, 50.0, 200.0], 0.0, 100.0) == 50.0

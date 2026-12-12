@@ -140,6 +140,37 @@ async def test_missing_earlier_day_warns_and_store_off_is_named():
     assert any("1 of 2 archive days are missing" in w for w in env["warnings"])
 
 
+async def test_archive_404_days_are_missing_but_not_health_failures():
+    """Item 609 (review 2026-12-11, finding 5): days outside the archive answer 404. They stay in `missing` with the
+    model built from the days there are, but binance_vision is not a failure in system_health: before, a 30-day
+    lookback before ETH / SOL metrics start logged up to 30 failures per call. A 503 still counts as a failure."""
+    seen: list[str] = []
+    rt = _rt(_archive(seen))
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", coin="BTC", date_utc="2025-10-10", lookback_days=5)
+    assert env["ok"] is True and env["data"]["days_loaded"] == 1 and len(seen) == 5  # one request per day: no retry
+    miss = {m["field"]: m for m in env["missing"]}
+    assert miss["metrics"]["provider"] == "binance_vision" and miss["metrics"]["reason"] == "data_unavailable"
+    assert "4 day(s) 2025-10-06..2025-10-09" in miss["metrics"]["detail"]
+    assert any("4 of 5 archive days are missing" in w for w in env["warnings"])
+    h = rt.health.snapshot()["providers"]["binance_vision"]
+    assert (h["calls"], h["failures"], h["consecutive_failures"], h["status"]) == (5, 0, 0, "ok")
+
+    health = await call(srv, "system_health", include_details=True)
+    assert health["data"]["health"]["providers"]["binance_vision"]["status"] == "ok"
+
+    def down(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="maintenance")
+
+    rt2 = _rt(down)
+    srv2, _ = build_server(rt2)
+    env2 = await call(srv2, "liquidation_map", coin="BTC", date_utc="2025-10-10", lookback_days=2)
+    await rt.aclose()
+    await rt2.aclose()
+    assert env2["ok"] is False
+    assert rt2.health.snapshot()["providers"]["binance_vision"]["failures"] == 2
+
+
 async def test_no_hyperliquid_poll_near_the_map_time(migrated_db):
     rt = _rt(_archive([]), str(migrated_db))
     srv, _ = build_server(rt)

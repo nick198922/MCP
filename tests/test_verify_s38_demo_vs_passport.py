@@ -582,6 +582,17 @@ def test_s14_branch_caveat_and_flag_when_the_excess_sits_on_the_1d_branch(tmp_pa
     ) in out
 
 
+def test_s14_branch_nan_r_is_dropped_everywhere_so_n_agree(tmp_path, s14):
+    """Review 10.12, п. 5: a NaN r_demo is dropped by the stat, the bar CI, the gate and the band alike (n of the 1d row = n of A.4)."""
+    rows = [_d1(i, "short", 0.5 + i) for i in range(4)] + [_d1(4, "short", float("nan"))]
+    rows += [{**_d1(i, "short"), "timeframe": "4h", "link_id": f"h{i}", "r_demo": 0.1 * i} for i in range(5)]
+    out = mod.s14_branch_lines(rows, _band_file(tmp_path))
+    assert next(x for x in out if x.startswith("- A.2 1d (лише 1d-угоди)")).split("n ")[1].lstrip().startswith("4,")
+    assert any(x.startswith("- A.4 поріг читання 1d: 1d-угод 4 (") for x in out)
+    assert any(x.startswith("- 1d-шортів 4 з ") for x in out)
+    assert next(x for x in out if x.startswith("- A.1 основний рядок, усі 10: ")).split("n ")[1].lstrip().startswith("9,")
+
+
 def test_open_and_other_are_classified_at_the_cutoff():
     """opened_ts < cutoff <= closed_ts -> open at the cutoff, whatever the status is today; filled after it -> other."""
     c = CUTOFF

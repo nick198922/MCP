@@ -287,8 +287,10 @@ save_work() {
   fi
   SAVE_CHECKS="lint and tests pass"
   python3 "$REPO/scripts/fix_run_links.py" || true
-  make lint >"$LOG_DIR/$STAMP.save-lint.log" 2>&1 || SAVE_CHECKS="LINT FAILS"
-  make test >"$LOG_DIR/$STAMP.save-test.log" 2>&1 || SAVE_CHECKS="$SAVE_CHECKS; TESTS FAIL"
+  # With a timeout: on 12.12 `make lint` here hung for 21 h (until the loop was restarted) after the alarm killed a run
+  # that had left background folds behind, and the whole pipeline stood still. A hang counts as a failed check.
+  timeout -k 30 1200 make lint >"$LOG_DIR/$STAMP.save-lint.log" 2>&1 || SAVE_CHECKS="LINT FAILS"
+  timeout -k 30 3000 make test >"$LOG_DIR/$STAMP.save-test.log" 2>&1 || SAVE_CHECKS="$SAVE_CHECKS; TESTS FAIL"
   git switch -q -C "$br" || { SAVE_FAILED="git switch"; return 1; }
   # scripts/_* are the agents' throwaway helpers (.claude/nightly.md), never project files.
   git add -A -- docs src tests scripts ':!scripts/_*' || { SAVE_FAILED="git add"; return 1; }

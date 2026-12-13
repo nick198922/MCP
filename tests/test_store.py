@@ -327,9 +327,9 @@ def test_write_discipline_checker_on_fixtures():
 # The count is exact, so a new raw write in one of these places still fails the test.
 _SCRIPT_WRITES_ALLOWED: dict[str, tuple[int, str]] = {
     "copy_vaults.py": (
-        8,
+        10,
         "not the Store: its own paper-book SQLite file; load() and step() run inside `with con:` in run(), which "
-        "commits, or rolls back on any error",
+        "commits, or rolls back on any error; skipped() counts skipped runs inside its own `with con:`",
     ),
     "hyperliquid_import.py:mark_airdrop": (
         1,

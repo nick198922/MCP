@@ -109,6 +109,27 @@ def test_report_escapes_and_shows_the_gap():
     assert "&lt;V&gt;" in text and "7 дн." in text and "різниця -3.00 %" in text and "ще немає даних" in text
 
 
+def test_one_upstream_blip_does_not_fail_the_unit_but_a_streak_does(tmp_path, monkeypatch, capsys):
+    db_path = str(tmp_path / "copy.sqlite")
+    outcome = {"fail": True}
+
+    def fake_run(con):
+        if outcome["fail"]:
+            raise RuntimeError("Hyperliquid info clearinghouseState failed: HTTP 502")
+        return []
+
+    monkeypatch.setattr(cv, "run", fake_run)
+    codes = [cv.main(["run", "--db", db_path]) for _ in range(cv.SKIP_ALERT - 1)]
+    assert codes == [0] * (cv.SKIP_ALERT - 1)  # skipped, logged, the next run catches up
+    assert f"{cv.SKIP_ALERT - 1} in a row" in capsys.readouterr().err
+    assert cv.main(["run", "--db", db_path]) == 1  # SKIP_ALERT in a row: a real outage fails the unit
+    assert cv.main(["run", "--db", db_path]) == 1
+    outcome["fail"] = False
+    assert cv.main(["run", "--db", db_path]) == 0  # a good run resets the streak
+    outcome["fail"] = True
+    assert cv.main(["run", "--db", db_path]) == 0
+
+
 def test_run_is_off_without_the_flag(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cv, "FLAG", tmp_path / "copy-vaults.on")
     assert cv.main(["run"]) == 0 and "off" in capsys.readouterr().out

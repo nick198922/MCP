@@ -140,6 +140,10 @@ class Store:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
         self._tx_lock: asyncio.Lock | None = None
+        # trader_positions change-log cutover per venue: (first 'closed' row ts, cutover ts), see _trader_delta_start;
+        # valid only for the connection it was read on (_delta_conn).
+        self._delta_starts: dict[str, tuple[int, int]] = {}
+        self._delta_conn: aiosqlite.Connection | None = None
 
     async def init(self) -> None:
         """Open the connection, enable WAL, apply pending migrations."""
@@ -966,6 +970,9 @@ class Store:
                 "INSERT OR REPLACE INTO trader_position_state (venue, account, digest, ts, positions_json) VALUES (?,?,?,?,?)",
                 (venue, account, digest, ts, json.dumps(list(now.values()), separators=(",", ":"))),
             )
+        hit = self._delta_starts.get(venue)
+        if rows and hit is not None and ts < hit[0]:  # a row before the first 'closed' one may move the cutover
+            self._delta_starts.pop(venue, None)
         return len(rows)
 
     async def start_trader_polls(self, ts: int, venue: str, accounts: list[str]) -> int:
@@ -1016,13 +1023,7 @@ class Store:
         out: dict[str, Any] = {"run_ts": run_ts, "accounts": accounts, "intended": intended, "rows": []}
         if not markets:  # `IN ()` is an SQL syntax error
             return out
-        cur = await self.conn.execute("SELECT MIN(ts) FROM trader_positions WHERE venue = ? AND side = 'closed'", (venue,))
-        first_closed = (await cur.fetchone())[0]
-        delta_start = 0
-        if first_closed is not None:
-            cur = await self.conn.execute("SELECT MAX(ts) FROM trader_positions WHERE venue = ? AND ts < ?", (venue, first_closed))
-            before = (await cur.fetchone())[0]
-            delta_start = before if before is not None else first_closed
+        delta_start = await self._trader_delta_start(venue)
         marks = ",".join("?" * len(markets))
         cur = await self.conn.execute(
             "SELECT t.account, t.market, t.side, t.size, t.value_usd, t.liq_px, t.ts FROM trader_positions t JOIN ("
@@ -1039,6 +1040,42 @@ class Store:
         cols = ("account", "market", "side", "size", "value_usd", "liq_px", "ts")
         out["rows"] = [dict(zip(cols, r, strict=True)) for r in await cur.fetchall()]
         return out
+
+    async def _trader_delta_start(self, venue: str) -> int:
+        """The cutover of ``venue``'s trader_positions to a change log (see ``trader_positions_as_of``); 0 without any
+        'closed' row.
+
+        Finding the first 'closed' row scans the whole table (no index on ``side``; ~1 s on 1M rows, review 2026-12-11
+        item 7), and once a 'closed' row exists the cutover is history: it is read once per connection and kept. A hit
+        is checked by two primary-key lookups (both rows it rests on still exist), so a table emptied or rebuilt under
+        the same connection is scanned again; a new connection (``aclose`` + ``init``, or one attached directly) starts
+        empty, and this instance's own writes before the first 'closed' row drop the venue (``record_trader_positions``).
+        No 'closed' row is not kept: the collector (another process) may write the first one at any time."""
+        conn = self.conn
+        if self._delta_conn is not conn:
+            self._delta_conn, self._delta_starts = conn, {}
+        hit = self._delta_starts.get(venue)
+        if hit is not None:
+            first_closed, delta_start = hit
+            cur = await conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM trader_positions WHERE ts = ? AND venue = ? AND side = 'closed'),"
+                " EXISTS (SELECT 1 FROM trader_positions WHERE ts = ? AND venue = ?)",
+                (first_closed, venue, delta_start, venue),
+            )
+            row = await cur.fetchone()
+            if row is not None and row[0] and row[1]:
+                return delta_start
+            self._delta_starts.pop(venue, None)
+        cur = await conn.execute("SELECT MIN(ts) FROM trader_positions WHERE venue = ? AND side = 'closed'", (venue,))
+        first_closed = (await cur.fetchone())[0]
+        if first_closed is None:
+            return 0
+        cur = await conn.execute("SELECT MAX(ts) FROM trader_positions WHERE venue = ? AND ts < ?", (venue, first_closed))
+        before = (await cur.fetchone())[0]
+        delta_start = before if before is not None else first_closed
+        if self._delta_conn is conn:  # not when the connection was swapped while this read ran
+            self._delta_starts[venue] = (int(first_closed), int(delta_start))
+        return delta_start
 
     async def set_trader_poll_ok(self, ts: int, venue: str, account: str) -> None:
         """The run's request for ``account`` succeeded and its position rows are written: its marker becomes ok = 1."""

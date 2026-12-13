@@ -13,8 +13,10 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import resource
 import sqlite3
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,11 +72,40 @@ def read_json(p: Path) -> Any:
 
 
 _TMP_SEQ = itertools.count()  # next() on it is atomic under the GIL: threads of one process get distinct numbers
+_TMP_IDS = re.compile(r"[0-9]+\.[0-9]+")  # the '<PID>.<counter>' part of a unique_tmp name
+TMP_MAX_AGE_S = 86400.0  # a temp file untouched this long is an orphan of a killed writer (kill -9, OOM)
+
+
+def sweep_stale_tmp(p: Path, suffix: str = ".tmp", now: float | None = None) -> None:
+    """Remove orphaned temp files of ``p``: regular files (not directories, not symlinks) in ``p``'s directory named
+    exactly ``<p.stem>.<digits>.<digits><suffix>`` whose mtime is more than ``TMP_MAX_AGE_S`` before ``now`` (default
+    the current time). ``p`` itself and every other name stay. One directory listing; never raises (a missing
+    directory or another process removing the same file is an ``OSError`` and is ignored)."""
+    now = time.time() if now is None else now
+    head = f"{p.stem}."
+    try:
+        with os.scandir(p.parent) as it:
+            for e in it:
+                name = e.name
+                if name == p.name or not name.startswith(head) or not name.endswith(suffix):
+                    continue
+                if not _TMP_IDS.fullmatch(name[len(head) : len(name) - len(suffix)]):
+                    continue
+                try:
+                    if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < now - TMP_MAX_AGE_S:
+                        os.unlink(e.path)
+                except OSError:
+                    pass  # gone already (another writer swept it) or not ours to remove
+    except OSError:
+        pass
 
 
 def unique_tmp(p: Path, suffix: str = ".tmp") -> Path:
     """A temp file name beside ``p``: ``<stem>.<PID>.<counter><suffix>`` (never matches a ``*.json`` glob). It is
-    unique per process and per call, so two processes (or threads) writing the same ``p`` never share a temp file."""
+    unique per process and per call, so two processes (or threads) writing the same ``p`` never share a temp file.
+    First removes this name pattern's orphans older than a day (``sweep_stale_tmp``): a writer killed by ``kill -9``
+    or OOM leaves its temp file behind, and a unique name is never overwritten by the next run."""
+    sweep_stale_tmp(p, suffix)
     return p.with_name(f"{p.stem}.{os.getpid()}.{next(_TMP_SEQ)}{suffix}")
 
 

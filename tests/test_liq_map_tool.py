@@ -242,6 +242,83 @@ async def test_rows_before_the_change_log_do_not_stay_open(migrated_db):
     assert sorted((x["account"], x["market"], x["side"], x["ts"]) for x in got["rows"]) == [(A, "ETH", "long", t3), (D, "BTC", "short", t3)]
 
 
+async def test_latest_full_run_wins_over_an_older_full_run_with_more_accounts(migrated_db):
+    """Review 2026-12-11 item 8 (live: a newer run 165/165 against an older 166/166): among runs with >= min_share of
+    their markers ok the latest one is taken, not the one with the most ok accounts."""
+    store = Store(migrated_db)
+    await store.init()
+    older, newer = AT_TS - 3600, AT_TS - 600
+    await _polls(store, older, [A, B, C, D], [A, B, C, D])
+    for acc in (A, B, C, D):
+        await store.record_trader_positions(older, "hyperliquid", acc, [{"market": "BTC", "side": "long", "size": 1.0, "liq_px": 1.0}])
+    await _polls(store, newer, [A, B, C], [A, B, C])
+    await _polls(store, AT_TS - 60, [A, B, C, D], [A])  # a newer partial run still loses
+    got = await store.trader_positions_as_of("hyperliquid", ["BTC"], AT_TS, 3 * 3600)
+    await store.aclose()
+    assert (got["run_ts"], got["accounts"], got["intended"]) == (newer, 3, 3)
+    assert {x["account"] for x in got["rows"]} == {A, B, C}
+
+
+async def test_change_log_cutover_is_scanned_once_and_rescanned_when_the_table_changes(migrated_db):
+    """Review 2026-12-11 item 7: the first-'closed'-row scan reads the whole table; it runs once per connection, and
+    again only when the rows it rests on are gone, after a write before the cutover, or on a new connection."""
+    t1, t2, t3 = RUN_TS - 3 * 86400, RUN_TS - 2 * 86400, RUN_TS - 86400
+    store = Store(migrated_db)
+    await store.init()
+    # t1: A holds BTC (pre-v12 snapshot, no 'closed' row will follow it); t2: B's baseline; t3: B closes BTC
+    await store.record_trader_positions(t1, "hyperliquid", A, [{"market": "BTC", "side": "long", "size": 5.0, "liq_px": 1.0}])
+    await store.record_trader_positions(t2, "hyperliquid", B, [{"market": "BTC", "side": "long", "size": 1.0, "liq_px": 2.0}])
+    await store.record_trader_positions(t3, "hyperliquid", B, [])
+    await _polls(store, RUN_TS, [A, B], [A, B])
+    try:
+        await _check_cutover_cache(store, t1, t2, t3)
+    finally:
+        await store.aclose()  # a failed assert must not leave aiosqlite's thread running (pytest would not exit)
+
+
+async def _check_cutover_cache(store: Store, t1: int, t2: int, t3: int) -> None:
+    scans: list[str] = []
+
+    async def watch() -> None:
+        await store.conn.set_trace_callback(lambda sql: scans.append(sql) if "side = 'closed'" in sql and "MIN(ts)" in sql else None)
+
+    async def rows() -> list[tuple[str, int]]:
+        got = await store.trader_positions_as_of("hyperliquid", ["BTC"], AT_TS, 3 * 3600)
+        return [(x["account"], x["ts"]) for x in got["rows"]]
+
+    await watch()
+    for _ in range(3):  # cutover = t2 (last row before the first 'closed'): A's t1 snapshot does not count
+        assert await rows() == []
+    assert len(scans) == 1
+    assert (await store.trader_positions_as_of("hyperliquid", [], AT_TS, 3 * 3600))["rows"] == []  # no markets: no scan
+    assert len(scans) == 1
+
+    # the 'closed' row removed under the same connection: scanned again, no cutover, A's old snapshot stays open
+    await store.conn.execute("DELETE FROM trader_positions WHERE side = 'closed'")
+    await store.conn.commit()
+    assert await rows() == [(A, t1), (B, t2)] and len(scans) == 2
+    assert await rows() == [(A, t1), (B, t2)] and len(scans) == 3  # no 'closed' row is never kept
+
+    # B's 'closed' row back at t3 (cutover t2 again), then this instance writes a row before it: the cutover moves to
+    # that row's time
+    await store.conn.execute(
+        "INSERT INTO trader_positions (ts, venue, account, market, side, size) VALUES (?, 'hyperliquid', ?, 'BTC', 'closed', 0)", (t3, B)
+    )
+    await store.conn.commit()
+    assert await rows() == [] and len(scans) == 4
+    assert await rows() == [] and len(scans) == 4
+    await store.record_trader_positions(t3 - 60, "hyperliquid", C, [{"market": "ETH", "side": "long", "size": 1.0}])
+    assert await rows() == [] and len(scans) == 5
+    assert store._delta_starts["hyperliquid"] == (t3, t3 - 60)
+
+    # a new connection starts without the cached cutover
+    await store.aclose()
+    await store.init()
+    scans.clear()
+    await watch()
+    assert await rows() == [] and await rows() == [] and len(scans) == 1
+
+
 async def test_partial_run_is_warned_in_the_tool(migrated_db):
     store = Store(migrated_db)
     await store.init()

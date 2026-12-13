@@ -592,6 +592,40 @@ def test_vs_backtest_file_written_before_the_refusals_still_shows():
     assert "помилка рівнів): 0 (за 7 днів 0)" in html and XSS not in html
 
 
+def test_vs_backtest_block_shows_the_rejected_entries():
+    """Item 612: the 'rejected' group row and, per setup with a rejected entry, the venue R next to «rejected as −1R»;
+    a file of before 13.12 (no group, no block) still shows the rest."""
+    from tradedesk.analytics import demo_shadow as ds
+
+    now = int(SHADOW_FIX["now_ms"])
+    trades = [
+        {"link_id": "a", "setup": "S12", "status": "closed", "r_multiple": 1.2, "closed_ts": now - 3_600_000},
+        {"link_id": "b", "setup": "S12", "status": "closed", "r_multiple": -1.0, "closed_ts": now - 3_600_000},
+        {"link_id": "c", "setup": "S12", "status": "closed", "r_multiple": 0.4, "closed_ts": now - 3_600_000},
+        {"link_id": "td-S12-s-4h-WIF-1", "symbol": "WIF/USDT:USDT", "side": "short", "setup": "S12", "timeframe": "4h",
+         "signal_ts": now - 86_400_000, "status": "rejected", "note": None, "plan_id": None, "opened_ts": None},
+        {"link_id": "d", "setup": "S3", "status": "closed", "r_multiple": 0.5, "closed_ts": now - 3_600_000},
+    ]  # fmt: skip
+    doc = _vs_bt_doc(NOW)
+    doc["not_executed"] = {**ds.not_executed(trades, [], [], now_ms=now), "error": None}
+    html = db.block_demo_vs_bt([], True, doc, None, NOW / 1000)
+    assert "<td>Відхилено біржею</td><td class='num'>1</td>" in html and "<td class='num'>0 / 0 / 1</td>" in html
+    assert (
+        "<tr><td>S12</td><td class='num'>3</td><td class='num ok'>+0.20 R</td><td class='num'>1</td>"
+        "<td class='num bad'>−0.10 R</td><td class='num bad'>−0.30 R</td></tr>" in html
+    )
+    assert "<td>S3</td>" not in html and "найгірший випадок зсуву" in html
+    doc["not_executed"]["rejected_as_loss"] = {"S12": {"n_rejected": "x", "mean_r": XSS}, XSS: {"n_rejected": 1, "mean_r": XSS}}
+    html = db.block_demo_vs_bt([], True, doc, None, NOW / 1000)
+    assert XSS not in html and "<td class='num '>—</td>" in html  # an odd value: a dash, never raised or echoed raw
+    old = _vs_bt_doc(NOW)
+    old["not_executed"].pop("rejected_as_loss")
+    del old["not_executed"]["groups"]["rejected"]
+    html = db.block_demo_vs_bt([], True, old, None, NOW / 1000)
+    assert "<td>Відхилено біржею</td>" not in html and "Відхилених біржею входів немає" not in html
+    assert "<td>Не відібрано</td><td class='num'>9</td>" in html
+
+
 def test_vs_backtest_block_splits_by_turnover_with_the_rule_per_group(tmp_path):
     import demo_vs_backtest as script
 

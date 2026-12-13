@@ -14,7 +14,9 @@ Inputs are rows of the store (read by the caller over a read-only connection):
   'missed'; an order refused at placement gets no plan (``execution.demo_trader``), so such a row stays 'no_plan',
   counted without R (no R is invented). ``match_rows`` leaves 'rejected' out unless asked (``rejected=True``), so the
   registered ``verify_*_demo_vs_passport`` scripts repeat on their cutoff. ``rejected_as_loss`` sets the venue R of
-  the closed trades per setup next to the same mean with every rejected entry booked as -1R (descriptive).
+  the closed trades per setup next to the same mean with every rejected entry booked as -1R (descriptive). A signal
+  the venue rejected twice (a retry) is one rejected entry: rows are merged by ``link_id``, else by (setup, symbol,
+  ``signal_ts``), and the dropped copies are counted (``groups.rejected.duplicates``, ``n_rejected_dup``).
 - ``exec_audit`` kind 'skipped' (score below the minimum, a daily cap, a stronger signal): its reason is the first of
   ``payload.violations``. Its shadow plan (``trade_plan`` tag ``src:demo-shadow`` + ``demo:skipped``) is written in the
   same cycle with the same clock, so it is found by (decision second, symbol, side, setup, timeframe); side and
@@ -203,7 +205,8 @@ def match_rows(
     plan as of ``now_ms`` (resolved later: 'open'; module docstring); refusals that get no plan by design are left out (``planless_refusals``). ``plans``:
     trade_plan rows (only the demo shadow ones are used); ``audit``: exec_audit rows (only kinds 'skipped' and
     'refused'). With ``rejected`` the venue-rejected entries too (group 'rejected'; off by default, so the registered
-    scripts that call this repeat). Odd rows are skipped, never raised on."""
+    scripts that call this repeat; a repeated rejection of one signal is kept once, ``_signal_key``). Odd rows are
+    skipped, never raised on."""
     return _match(trades, audit, plans, now_ms, fees, rejected)[0]
 
 
@@ -218,6 +221,29 @@ def _decided_ts(t: Mapping[str, Any]) -> object:
     return t.get("opened_ts") if isinstance(t.get("opened_ts"), int) else t.get("signal_ts")
 
 
+def _signal_key(t: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    """The signal behind a demo_trade row: its ``link_id`` (one per signal, ``execution.demo_trader.link_id``), else
+    (setup, symbol, ``signal_ts``); None when neither is usable, so such a row is never merged with another."""
+    lid = t.get("link_id")
+    if isinstance(lid, str) and lid:
+        return ("link", lid)
+    sig = t.get("signal_ts")
+    if isinstance(sig, int) and not isinstance(sig, bool):
+        return ("signal", str(t.get("setup")), str(t.get("symbol")), sig)
+    return None
+
+
+def _repeat(seen: set[tuple[Any, ...]], t: Mapping[str, Any]) -> bool:
+    """True when the signal of the rejected row ``t`` is already in ``seen`` (a retry: drop it), else records it."""
+    key = _signal_key(t)
+    if key is None:
+        return False
+    if key in seen:
+        return True
+    seen.add(key)
+    return False
+
+
 def _match(
     trades: Sequence[Mapping[str, Any]],
     audit: Sequence[Mapping[str, Any]],
@@ -225,7 +251,8 @@ def _match(
     now_ms: int,
     fees: Fees,
     rejected: bool = False,
-) -> tuple[list[ShadowRow], list[int]]:
+) -> tuple[list[ShadowRow], list[int], int]:
+    """(rows, decision times of the planless refusals, count of the dropped repeated rejections)."""
     by_id: dict[int, Mapping[str, Any]] = {}
     by_key: dict[tuple[int, str, str, str, str], Mapping[str, Any]] = {}
     for p in plans:
@@ -237,6 +264,8 @@ def _match(
             key = (int(p["created_ts"]), str(p.get("symbol")), str(p.get("side")), _tag(tags, "setup:") or "", _tag(tags, "tf:") or "")
             by_key.setdefault(key, p)
     out: list[ShadowRow] = []
+    seen: set[tuple[Any, ...]] = set()
+    repeats = 0
     for t in trades:
         status = t.get("status")
         if status == "missed" or (rejected and status == "rejected"):
@@ -247,6 +276,9 @@ def _match(
             continue
         ts = _decided_ts(t)
         if not isinstance(ts, int) or ts > now_ms:
+            continue
+        if group == "rejected" and _repeat(seen, t):
+            repeats += 1
             continue
         base = {
             "link_id": str(t.get("link_id")),
@@ -280,7 +312,7 @@ def _match(
             planless.append(ts)
             continue
         out.append(_row(kind, vs[0] if vs else None, base, plan, fees, now_ms))
-    return out, planless
+    return out, planless, repeats
 
 
 def _stats(rows: Sequence[ShadowRow], now_ms: int, min_n: int) -> dict[str, Any]:
@@ -349,10 +381,12 @@ def not_executed(
 ) -> dict[str, Any]:
     """``summary`` of ``match_rows`` with the venue-rejected entries (every group in ``GROUPS``) plus the rows themselves
     (``rows``, dicts), under ``groups.refused.excluded`` the count of refusals without a plan by design (all and last 7
-    days: ``n``, ``week``) and ``rejected_as_loss`` (per setup, ``rejected_as_loss``)."""
-    rows, planless = _match(trades, audit, plans, now_ms, fees, rejected=True)
+    days: ``n``, ``week``), under ``groups.rejected.duplicates`` the count of repeated rejections of a signal already
+    counted (left out of the rows) and ``rejected_as_loss`` (per setup, ``rejected_as_loss``)."""
+    rows, planless, repeats = _match(trades, audit, plans, now_ms, fees, rejected=True)
     out = summary(rows, now_ms=now_ms, min_n=min_n, only=GROUPS)
     out["groups"]["refused"]["excluded"] = {"n": len(planless), "week": sum(1 for ts in planless if ts >= now_ms - WEEK_MS)}
+    out["groups"]["rejected"]["duplicates"] = repeats
     out["rejected_as_loss"] = rejected_as_loss(trades, now_ms=now_ms)
     out["rows"] = [x.as_dict() for x in rows]
     return out
@@ -363,9 +397,12 @@ def rejected_as_loss(trades: Sequence[Mapping[str, Any]], *, now_ms: int) -> dic
     (``n``, ``mean_r``) and the same mean with every entry the venue rejected (decided by ``now_ms``) booked as
     ``REJECTED_R`` (``n_rejected``, ``n_with``, ``mean_r_with``). Descriptive: the backtest passport enters at the bar
     close, so an entry the venue refused because the price was already past the stop is a -1R trade there and no trade
-    on the demo; a rejection for another reason is booked -1R too, so ``mean_r_with`` is the worst case of the shift."""
+    on the demo; a rejection for another reason is booked -1R too, so ``mean_r_with`` is the worst case of the shift.
+    A repeated rejection of one signal (``_signal_key``) is booked once, the dropped copies are ``n_rejected_dup``."""
     closed: dict[str, list[float]] = {}
     n_rej: dict[str, int] = {}
+    n_dup: dict[str, int] = {}
+    seen: set[tuple[Any, ...]] = set()
     for t in trades:
         setup = str(t.get("setup"))
         if t.get("status") == "closed":
@@ -375,7 +412,8 @@ def rejected_as_loss(trades: Sequence[Mapping[str, Any]], *, now_ms: int) -> dic
         elif t.get("status") == "rejected":
             ts = _decided_ts(t)
             if isinstance(ts, int) and ts <= now_ms:
-                n_rej[setup] = n_rej.get(setup, 0) + 1
+                bucket = n_dup if _repeat(seen, t) else n_rej
+                bucket[setup] = bucket.get(setup, 0) + 1
     out: dict[str, dict[str, Any]] = {}
     for setup in sorted(set(closed) | set(n_rej)):
         rs, k = closed.get(setup, []), n_rej.get(setup, 0)
@@ -384,6 +422,7 @@ def rejected_as_loss(trades: Sequence[Mapping[str, Any]], *, now_ms: int) -> dic
             "n": len(rs),
             "mean_r": statistics.fmean(rs) if rs else None,
             "n_rejected": k,
+            "n_rejected_dup": n_dup.get(setup, 0),
             "n_with": len(with_),
             "mean_r_with": statistics.fmean(with_) if with_ else None,
         }

@@ -615,6 +615,11 @@ def test_vs_backtest_block_shows_the_rejected_entries():
         "<td class='num bad'>−0.10 R</td><td class='num bad'>−0.30 R</td></tr>" in html
     )
     assert "<td>S3</td>" not in html and "найгірший випадок зсуву" in html
+    # item 613: a retry the venue rejected again (same link id) changes neither the group row nor the −1R table
+    retry = {**ds.not_executed([*trades, dict(trades[3])], [], [], now_ms=now), "error": None}
+    assert retry["groups"]["rejected"]["duplicates"] == 1
+    doc["not_executed"] = retry
+    assert db.block_demo_vs_bt([], True, doc, None, NOW / 1000) == html
     doc["not_executed"]["rejected_as_loss"] = {"S12": {"n_rejected": "x", "mean_r": XSS}, XSS: {"n_rejected": 1, "mean_r": XSS}}
     html = db.block_demo_vs_bt([], True, doc, None, NOW / 1000)
     assert XSS not in html and "<td class='num '>—</td>" in html  # an odd value: a dash, never raised or echoed raw

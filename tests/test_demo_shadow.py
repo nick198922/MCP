@@ -212,10 +212,46 @@ def test_rejected_as_loss_books_each_rejected_entry_at_minus_one_r():
     s12 = by["S12"]
     assert (s12["n"], s12["n_rejected"], s12["n_with"]) == (3, 1, 4)
     assert s12["mean_r"] == pytest.approx(0.2) and s12["mean_r_with"] == pytest.approx((1.2 - 1.0 + 0.4 - 1.0) / 4)
-    assert by["S3"] == {"n": 1, "mean_r": pytest.approx(0.5), "n_rejected": 0, "n_with": 1, "mean_r_with": pytest.approx(0.5)}
+    assert by["S3"] == {
+        "n": 1, "mean_r": pytest.approx(0.5), "n_rejected": 0, "n_rejected_dup": 0, "n_with": 1, "mean_r_with": pytest.approx(0.5)
+    }  # fmt: skip
     only_rej = ds.rejected_as_loss([_rejected("r1", None, sig, "S38")], now_ms=NOW)["S38"]
     assert only_rej["mean_r"] is None and only_rej["mean_r_with"] == pytest.approx(-1.0)
     assert ds.not_executed(trades, [], [], now_ms=NOW)["rejected_as_loss"] == by
+
+
+def test_a_signal_rejected_twice_is_one_rejected_entry():
+    """Item 613 (review 13.12, finding 3): a retry of one signal that the venue rejected again is one entry in the group
+    'rejected' and one -1R in rejected_as_loss, merged by link_id, else by (setup, symbol, signal_ts); the dropped copies
+    are counted. Different signals are never merged."""
+    sig = NOW - 3 * 86_400_000
+    trades = [_closed("a", "S12", 1.0, NOW - H), _rejected("td-S12-s-4h-WIF-1", None, sig), _rejected("td-S12-s-4h-WIF-1", None, sig)]
+    s = ds.not_executed(trades, [], [], now_ms=NOW)
+    g = s["groups"]["rejected"]
+    assert g["n"] == 1 and g["no_plan"] == 1 and g["duplicates"] == 1
+    assert [x["link_id"] for x in s["rows"] if x["group"] == "rejected"] == ["td-S12-s-4h-WIF-1"]
+    s12 = s["rejected_as_loss"]["S12"]
+    assert (s12["n_rejected"], s12["n_rejected_dup"], s12["n_with"]) == (1, 1, 2)
+    assert s12["mean_r_with"] == pytest.approx((1.0 - 1.0) / 2)
+    assert [x.group for x in ds.match_rows(trades, [], [], now_ms=NOW, rejected=True)] == ["taken", "rejected"]
+    # no link id: merged by (setup, symbol, signal_ts); another signal second, setup or symbol stays apart
+    bare = {**_rejected("", None, sig), "link_id": None}
+    rows = [bare, dict(bare), {**bare, "signal_ts": sig - H}, {**bare, "setup": "S3"}, {**bare, "symbol": "DOT/USDT:USDT"}]
+    s = ds.not_executed(rows, [], [], now_ms=NOW)
+    assert s["groups"]["rejected"]["n"] == 4 and s["groups"]["rejected"]["duplicates"] == 1
+    by = s["rejected_as_loss"]
+    assert (by["S12"]["n_rejected"], by["S12"]["n_rejected_dup"], by["S3"]["n_rejected"], by["S3"]["n_rejected_dup"]) == (3, 1, 1, 0)
+    # different link ids of one signal second are different signals (another setup / timeframe): not merged
+    two = [_rejected("td-S12-s-4h-WIF-1", None, sig), _rejected("td-S12-s-1h-WIF-1", None, sig)]
+    s = ds.not_executed(two, [], [], now_ms=NOW)
+    assert s["groups"]["rejected"]["n"] == 2 and s["groups"]["rejected"]["duplicates"] == 0
+    assert s["rejected_as_loss"]["S12"]["n_rejected"] == 2
+    # a copy decided after now is not a duplicate, an odd row without a key is never merged
+    late = [_rejected("x", None, sig), _rejected("x", None, NOW + 1), {"status": "rejected", "setup": "S12", "opened_ts": sig}]
+    late.append(dict(late[2]))
+    s = ds.not_executed(late, [], [], now_ms=NOW)
+    assert s["groups"]["rejected"]["n"] == 3 and s["groups"]["rejected"]["duplicates"] == 0
+    assert json.loads(json.dumps(s)) == s
 
 
 def test_render_shows_the_rejected_group_and_the_minus_one_r_line():

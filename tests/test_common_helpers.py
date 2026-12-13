@@ -212,6 +212,81 @@ def test_write_json_tmp_name_carries_the_pid_and_a_counter(tmp_path, monkeypatch
     assert [f.name for f in tmp_path.glob("*.json")] == ["x.json"]  # what the cache readers glob
 
 
+def _aged(p: Path, days: float = 2, text: str = "{") -> Path:
+    p.write_text(text)
+    t = cmn.time.time() - days * 86400
+    cmn.os.utime(p, (t, t))
+    return p
+
+
+def test_unique_tmp_sweeps_only_stale_orphans_of_its_own_name(tmp_path):
+    # item 610: a writer killed by kill -9 / OOM left '<stem>.<PID>.<n><suffix>' behind for good
+    target = _aged(tmp_path / "x.json", text="[1]")  # the target, old as well
+    stale = [_aged(tmp_path / "x.111.0.tmp"), _aged(tmp_path / "x.4242.17.tmp")]
+    stale_part = _aged(tmp_path / "x.111.3.part")
+    fresh = tmp_path / "x.222.0.tmp"
+    fresh.write_text("{")  # a live writer's temp file
+    kept = [  # stale too, but not this target's pattern for '.tmp'
+        _aged(tmp_path / name)
+        for name in (
+            "y.111.0.tmp",  # other stem
+            "xx.111.0.tmp",
+            "x.111.0.json",  # other suffix
+            "x.111.0.tmp.bak",
+            "x.111.tmp",  # not '<digits>.<digits>'
+            "x.a.0.tmp",
+            "x.1.2.3.tmp",
+            "x..0.tmp",
+            "x.tmp",
+            "notes.txt",
+        )
+    ]
+    (tmp_path / "x.333.0.tmp").mkdir()  # a directory with a matching name
+    t = cmn.time.time() - 2 * 86400
+    cmn.os.utime(tmp_path / "x.333.0.tmp", (t, t))
+    link = tmp_path / "x.444.0.tmp"
+    link.symlink_to(stale_part)  # a symlink with a matching name
+    cmn.os.utime(link, (t, t), follow_symlinks=False)
+    (tmp_path / "sub").mkdir()
+    deeper = _aged(tmp_path / "sub" / "x.111.0.tmp")  # another directory
+
+    name = cmn.unique_tmp(target)
+    assert name.parent == tmp_path and name.name.endswith(".tmp") and not name.exists()
+    assert not any(p.exists() for p in stale)
+    assert stale_part.exists()  # '.part' is swept only by a '.part' call
+    assert fresh.exists() and all(p.exists() for p in kept) and deeper.exists()
+    assert (tmp_path / "x.333.0.tmp").is_dir() and link.is_symlink()
+    assert target.read_text() == "[1]"
+
+    cmn.unique_tmp(target, ".part")
+    assert not stale_part.exists() and fresh.exists() and all(p.exists() for p in kept)
+    assert link.is_symlink()  # dangling now, still not removed
+
+
+def test_unique_tmp_sweep_keeps_the_target_and_never_raises(tmp_path, monkeypatch):
+    target = _aged(tmp_path / "x.5.6.tmp", text="keep")  # a target whose own name looks like a temp name
+    orphan = _aged(tmp_path / "x.5.6.7.8.tmp")
+    cmn.sweep_stale_tmp(target)
+    assert target.read_text() == "keep" and not orphan.exists()
+    other = _aged(tmp_path / "x.5.6.9.9.tmp")
+
+    def gone(path, *a, **k):
+        raise FileNotFoundError(path)  # another process swept it first
+
+    monkeypatch.setattr(cmn.os, "unlink", gone)
+    cmn.unique_tmp(target)  # no exception
+    assert other.exists()
+    cmn.unique_tmp(tmp_path / "missing dir" / "x.json")  # a missing directory: nothing to sweep, no exception
+    # a file just under a day old stays, one just over goes (now passed in)
+    monkeypatch.undo()
+    edge = _aged(tmp_path / "e.1.1.tmp", days=0)
+    m = edge.stat().st_mtime
+    cmn.sweep_stale_tmp(tmp_path / "e.json", now=m + cmn.TMP_MAX_AGE_S - 1)
+    assert edge.exists()
+    cmn.sweep_stale_tmp(tmp_path / "e.json", now=m + cmn.TMP_MAX_AGE_S + 1)
+    assert not edge.exists()
+
+
 def test_write_json_two_writers_on_the_same_file_both_finish(tmp_path, monkeypatch):
     # two processes (or threads) write the same cache file: write A, write B, rename A, rename B. With one shared
     # 'x.tmp' the second rename found it gone (FileNotFoundError) and B's writer died

@@ -1473,7 +1473,7 @@ HELP: dict[str, tuple[str, str, str, str]] = {
     ),
     "demo_not_executed": (
         "Не виконані проти тіньових планів",
-        "R тіньових планів сигналів, які демо не виконало (не заповнився, не відібрано, guard), поруч із виконаними.",
+        "R тіньових планів сигналів, які демо не виконало (не заповнився, біржа відхилила, не відібрано, guard), і виконаних.",
         "R в одиницях ризику демо, без беззбитку, ринковий вхід за ціною рішення; до 30 планів з R — «замало для висновку».",
         "Якщо пропущені дають стабільно більше R, ніж виконані, — фільтр балів, мейкер-вхід або запобіжник guard відсікає добрі угоди.",
     ),
@@ -12519,6 +12519,7 @@ DEMO_VS_BT_STALE_S = 36 * 3600  # the job runs daily: older than this means it s
 DEMO_VS_BT_MAX_BYTES = 50_000_000
 DEMO_NE_GROUPS = (  # analytics.demo_shadow.GROUPS
     ("missed", "Вхід не заповнився"),
+    ("rejected", "Відхилено біржею"),  # since 13.12; an older file has no such group (the row is skipped)
     ("skipped", "Не відібрано"),
     ("refused", "Відмова guard"),  # since 24.10; an older schema-2 file has no such group (the block says so)
     ("taken", "Виконані (для порівняння)"),
@@ -13467,6 +13468,33 @@ def _demo_ne_cells(s: dict) -> str:
     )
 
 
+def _demo_rejected_as_loss(by_setup: object) -> str:
+    """analytics.demo_shadow.rejected_as_loss: per setup with a venue-rejected entry, the venue R of the closed trades
+    next to the same mean with the rejected ones as −1R (descriptive); '' for an older file without the block."""
+    if not isinstance(by_setup, dict):
+        return ""
+    rows = []
+    for setup, v in sorted(by_setup.items()):
+        if not isinstance(v, dict) or not int(_num(v.get("n_rejected")) or 0):
+            continue
+        m, mw = _num(v.get("mean_r")), _num(v.get("mean_r_with"))
+        shift = None if m is None or mw is None else mw - m
+        rows.append(
+            f"<tr><td>{_e(_clean(setup, 20))}</td><td class='num'>{int(_num(v.get('n')) or 0)}</td>"
+            f"<td class='num {_signed_cls(m)}'>{_r(m)}</td><td class='num'>{int(_num(v.get('n_rejected')) or 0)}</td>"
+            f"<td class='num {_signed_cls(mw)}'>{_r(mw)}</td><td class='num {_signed_cls(shift)}'>{_r(shift)}</td></tr>"
+        )
+    if not rows:
+        return "<p class='note'>Відхилених біржею входів немає.</p>"
+    return (
+        "<div class='scroll'><table><tr><th>Сетап</th><th>Закритих угод</th><th>Середній R демо</th><th>Відхилено біржею</th>"
+        f"<th>Середній R з відхиленими як −1R</th><th>Зсув</th></tr>{''.join(rows)}</table></div>"
+        "<p class='note'>Описово: у паспорті відхилений вхід — за закриттям свічки й стоп −1R, на демо угоди немає; R демо — з "
+        "біржі, з комісіями. Відхилення з іншої причини теж рахується як −1R, тож це найгірший випадок зсуву. Тіньового плану "
+        "відхилений при відправці вхід не має, тому в таблиці груп він «без плану».</p>"
+    )
+
+
 def _demo_not_executed(ne: object) -> str:
     """The not-executed block of the file (analytics.demo_shadow.not_executed): groups, then reasons."""
     head = f"<h3>Відібрані, але не виконані сигнали проти тіньових планів{_info('demo_not_executed')}</h3>"
@@ -13516,6 +13544,7 @@ def _demo_not_executed(ne: object) -> str:
             f"{int(_num(ex.get('n')) or 0)} (за 7 днів {int(_num(ex.get('week')) or 0)}); рахувати їм R нема з чого, у таблиці "
             "їх немає. Відмова з кількома правилами показана за першим.</p>"
         )
+    out.append(_demo_rejected_as_loss(ne.get("rejected_as_loss")))
     out.append(
         "<p class='note'>R тіньового плану — в одиницях ризику демо, як «R без беззбитку» бектесту: ринковий вхід за ціною "
         "рішення (до 2 год після закриття сигнальної свічки), 1h-свічки Bybit, стоп виграє свічку, що торкнулась обох рівнів, "

@@ -10,8 +10,9 @@ match / no signal / mismatch (or pending / no data / unsupported). The summary i
 trade (or ``--since``): a trade the backtest had not resolved last week is counted once it is, and the 30-trade
 threshold applies to the total. A separate block lists the trades closed in the last ``--days``. A second block
 (``analytics/demo_shadow.py``, no network) sets the signals the demo selected but did not execute (missed maker entries,
-skipped by score or daily caps, refused by the guard) against their shadow plans, which the collector already
-resolved: R by reason, next to the shadow plans of the filled trades. The running total is also split by the coin's
+entries rejected by the venue, skipped by score or daily caps, refused by the guard) against their shadow plans, which
+the collector already resolved: R by reason, next to the shadow plans of the filled trades, and per setup the venue R
+of the closed trades next to the same mean with the rejected entries as -1R. The running total is also split by the coin's
 turnover on the entry day (the Bybit daily candle, UTC: >= $5M, $1-5M, < $1M, unknown; owner 29.10), so the thin coins
 the rare setups scan from 29.10 are not mixed with the ones the backtests covered; each group keeps the 30-trade rule.
 The text (Ukrainian, for the owner) is printed and, with ``--out``, written
@@ -64,7 +65,7 @@ PAGE = 1000  # Bybit caps klines at 1000 a request; the cursor follows the last 
 MAX_PAGES = 12
 # 2: + not_executed, schema, generated_ms, venue, notes (1 had summary, week, rows). Additive since (no bump, readers
 # skip what they do not know): not_executed.groups.refused with .excluded (24.10); by_turnover and rows[].turnover_usd /
-# .turnover_group (29.10)
+# .turnover_group (29.10); not_executed.groups.rejected and not_executed.rejected_as_loss (13.12)
 JSON_SCHEMA = 2
 MAX_ROWS = 100_000
 
@@ -338,6 +339,7 @@ def render(
 
 GROUP_UA = {
     "missed": "вхід не заповнився",
+    "rejected": "відхилено біржею",
     "skipped": "не відібрано",
     "refused": "відмова guard",
     "taken": "виконані (для порівняння)",
@@ -368,13 +370,38 @@ def render_not_executed(ne: dict[str, Any], err: str | None = None) -> str:
                 f"  - без тіньового плану за правилом (стоп далі від входу, ніж дозволяє guard, або помилка рівнів): {ex['n']} "
                 f"(за 7 днів {ex['week']}), у R не входять."
             )
+    lines += render_rejected_as_loss(ne.get("rejected_as_loss"))
     lines += [
         "",
         "R тіньового плану — в одиницях ризику демо (як «R без беззбитку» бектесту): ринковий вхід за ціною рішення (до 2 год "
         "після закриття сигнальної свічки), 1h-свічки Bybit, стоп виграє свічку, що торкнулась обох рівнів, без беззбитку. "
-        "Це простий сетап, а не те, що записало б демо. Відмова guard з кількома правилами рахується за першим.",
+        "Це простий сетап, а не те, що записало б демо. Відмова guard з кількома правилами рахується за першим. Відхилений "
+        "біржею вхід під час відправки тіньового плану не має, тому стоїть у «без плану» і R йому не приписується.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def render_rejected_as_loss(by_setup: object) -> list[str]:
+    """Lines of ``demo_shadow.rejected_as_loss``: per setup with a rejected entry, the venue R of the closed trades and
+    the same mean with the rejected ones as -1R (descriptive); nothing when the block is absent (an older file)."""
+    if not isinstance(by_setup, dict):
+        return []
+    lines = ["", "Відхилені біржею входи як −1R (описово; R демо з біржі, з комісіями):"]
+    hit = [(k, v) for k, v in sorted(by_setup.items()) if isinstance(v, dict) and v.get("n_rejected")]
+    for setup, v in hit:
+        shift = f", зсув {_r(v['mean_r_with'] - v['mean_r'])}" if v.get("mean_r") is not None and v.get("mean_r_with") is not None else ""
+        lines.append(
+            f"- {setup}: виконані n {v['n']}, середній {_r(v.get('mean_r'))}; з відхиленими ({v['n_rejected']}) як −1R "
+            f"n {v['n_with']}, середній {_r(v.get('mean_r_with'))}{shift}."
+        )
+    if not hit:
+        lines.append("- відхилених біржею входів немає.")
+    else:
+        lines.append(
+            "  У паспорті такий вхід — за закриттям свічки й стоп −1R, на демо угоди немає зовсім; відхилення з іншої причини "
+            "теж рахується як −1R, тому це найгірший випадок зсуву."
+        )
+    return lines
 
 
 def write_json(path: str, doc: dict[str, Any]) -> None:

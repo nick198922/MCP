@@ -151,6 +151,88 @@ def test_missed_entries_use_the_linked_plan_and_the_order_note():
     )
 
 
+def _rejected(link: str, plan_id: int | None, signal: int, setup: str = "S12") -> dict[str, Any]:
+    """A demo_trade row the venue refused (live 03.12: 'StopLoss ... should greater base_price'): no fill, no open time."""
+    return {
+        "link_id": link, "symbol": "WIF/USDT:USDT", "side": "short", "setup": setup, "timeframe": "4h", "signal_ts": signal,
+        "status": "rejected", "note": None, "plan_id": plan_id, "opened_ts": None, "closed_ts": None, "r_multiple": None,
+    }  # fmt: skip
+
+
+def _closed(link: str, setup: str, r: float, closed: int) -> dict[str, Any]:
+    return {"link_id": link, "setup": setup, "status": "closed", "r_multiple": r, "opened_ts": closed - H, "closed_ts": closed}
+
+
+def test_rejected_entries_are_a_group_with_the_plan_r_or_counted_without_r():
+    """Item 612: a 'rejected' demo_trade row was dropped by every group before; now it is the group 'rejected' in
+    not_executed, R from its linked shadow plan as 'missed', and without a plan only counted (no R invented)."""
+    sig = NOW - 3 * 86_400_000
+    plan = {
+        "id": 2001, "created_ts": sig // 1000, "symbol": "WIF/USDT:USDT", "side": "short", "entry": 2.0, "stop": 2.1,
+        "target": 1.7, "tags": ["src:demo-shadow", "setup:S12", "tf:4h", "demo:taken"], "status": "resolved",
+        "outcome": "stop", "fill": 2.0, "exit": 2.1, "r_result": -1.03,
+    }  # fmt: skip
+    trades = [
+        _rejected("td-S12-s-4h-WIF-1", 2001, sig),
+        _rejected("td-S12-s-4h-WIF-2", None, sig),
+        _rejected("td-S12-s-4h-WIF-3", None, NOW + 1),  # decided after now: ignored
+    ]
+    s = ds.not_executed(trades, [], [plan], now_ms=NOW)
+    g = s["groups"]["rejected"]
+    assert g["n"] == 2 and g["resolved"] == 1 and g["no_plan"] == 1 and g["n_r"] == 1 and g["outcomes"]["stop"] == 1
+    assert g["mean_r"] == pytest.approx(ds.shadow_r("short", 2.0, 2.1, 2.1, "stop")) and g["sum_r"] == pytest.approx(g["mean_r"])
+    assert g["reasons"][0]["reason"] == ds.NO_REASON and g["reasons"][0]["n"] == 2
+    rows = [x for x in s["rows"] if x["group"] == "rejected"]
+    assert sorted((x["status"], x["r"] is None) for x in rows) == [("no_plan", True), ("resolved", False)]
+    assert all(s["groups"][k]["n"] == 0 for k in ("missed", "skipped", "refused", "taken"))
+    assert list(s["groups"]) == list(ds.GROUPS) and json.loads(json.dumps(s)) == s
+    # match_rows and summary keep their old output by default: the registered verify_*_demo_vs_passport scripts repeat
+    assert ds.match_rows(trades, [], [plan], now_ms=NOW) == []
+    assert "rejected" not in ds.summary(ds.match_rows(FIX["trades"], [], FIX["plans"], now_ms=NOW), now_ms=NOW)["groups"]
+    got = ds.match_rows(trades, [], [plan], now_ms=NOW, rejected=True)
+    assert [x.group for x in got] == ["rejected", "rejected"] and "rejected" in ds.summary(got, now_ms=NOW)["groups"]
+
+
+def test_rejected_as_loss_books_each_rejected_entry_at_minus_one_r():
+    sig = NOW - 3 * 86_400_000
+    trades = [
+        _closed("a", "S12", 1.2, NOW - H),
+        _closed("b", "S12", -1.0, NOW - H),
+        _closed("c", "S12", 0.4, NOW - H),
+        _closed("d", "S12", 5.0, NOW + 1),  # closed after now: left out
+        {**_closed("e", "S12", 0.0, NOW - H), "r_multiple": None},  # no venue R: left out
+        _rejected("r1", None, sig),
+        _rejected("r2", None, NOW + 1),  # after now
+        _closed("f", "S3", 0.5, NOW - H),
+        {"status": "rejected", "setup": "S16", "signal_ts": None},  # odd: no decision time
+        {"status": "open", "setup": "S3", "r_multiple": 9.0, "closed_ts": NOW - H},
+    ]
+    by = ds.rejected_as_loss(trades, now_ms=NOW)
+    assert list(by) == ["S12", "S3"]
+    s12 = by["S12"]
+    assert (s12["n"], s12["n_rejected"], s12["n_with"]) == (3, 1, 4)
+    assert s12["mean_r"] == pytest.approx(0.2) and s12["mean_r_with"] == pytest.approx((1.2 - 1.0 + 0.4 - 1.0) / 4)
+    assert by["S3"] == {"n": 1, "mean_r": pytest.approx(0.5), "n_rejected": 0, "n_with": 1, "mean_r_with": pytest.approx(0.5)}
+    only_rej = ds.rejected_as_loss([_rejected("r1", None, sig, "S38")], now_ms=NOW)["S38"]
+    assert only_rej["mean_r"] is None and only_rej["mean_r_with"] == pytest.approx(-1.0)
+    assert ds.not_executed(trades, [], [], now_ms=NOW)["rejected_as_loss"] == by
+
+
+def test_render_shows_the_rejected_group_and_the_minus_one_r_line():
+    sig = NOW - 3 * 86_400_000
+    trades = [_closed("a", "S12", 1.2, NOW - H), _closed("b", "S12", -1.0, NOW - H), _closed("c", "S12", 0.4, NOW - H)]
+    trades += [_rejected("r1", None, sig), _rejected("r2", None, sig - H), _closed("f", "S3", 0.5, NOW - H)]
+    text = script.render_not_executed(ds.not_executed(trades, [], [], now_ms=NOW))
+    assert "- відхилено біржею: 2 (за 7 днів 2); план закрито 0, ще відкритий 0, без плану 2" in text
+    assert "Відхилені біржею входи як −1R" in text
+    assert "- S12: виконані n 3, середній +0.20; з відхиленими (2) як −1R n 5, середній -0.28, зсув -0.48." in text
+    assert "- S3:" not in text  # no rejected entry: same mean, not shown
+    assert "найгірший випадок зсуву" in text
+    none = script.render_not_executed(ds.not_executed(trades[:3], [], [], now_ms=NOW))
+    assert "- відхилених біржею входів немає." in none and "найгірший випадок" not in none
+    assert script.render_rejected_as_loss(None) == []  # an older file: no block
+
+
 REF = json.loads((Path(__file__).parent / "fixtures" / "demo_shadow_refused_live_2026-10-24.json").read_text())
 REF_NOW = int(REF["now_ms"])
 
@@ -370,6 +452,7 @@ def test_script_json_holds_the_not_executed_block(tmp_path, monkeypatch):
     ne = doc["not_executed"]
     assert ne["error"] is None and ne["groups"]["skipped"]["n"] == 9 and len(ne["rows"]) == 13  # + the bare refusal
     assert ne["groups"]["refused"]["excluded"] == {"n": 0, "week": 0}
+    assert ne["groups"]["rejected"]["n"] == 0 and isinstance(ne["rejected_as_loss"], dict)  # additive keys, schema 2
     assert not (out.parent / "latest.json.tmp").exists()  # replaced atomically
 
 

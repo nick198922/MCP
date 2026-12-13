@@ -9,7 +9,12 @@ resolved after it, by ``trade_plan.resolved_ts``, counts as still open; so a rep
 Inputs are rows of the store (read by the caller over a read-only connection):
 - ``demo_trade``: a 'missed' row (the maker entry was cancelled with nothing filled) links its shadow plan by
   ``plan_id``; its reason is the ``note`` (``execution.orders`` wording). Filled rows ('open', 'closing', 'closed') with
-  a ``plan_id`` give the reference group.
+  a ``plan_id`` give the reference group. A 'rejected' row (the venue refused the order, e.g. the price already past
+  the stop two minutes after the bar close) is the group 'rejected' in ``not_executed``: R from its shadow plan as for
+  'missed'; an order refused at placement gets no plan (``execution.demo_trader``), so such a row stays 'no_plan',
+  counted without R (no R is invented). ``match_rows`` leaves 'rejected' out unless asked (``rejected=True``), so the
+  registered ``verify_*_demo_vs_passport`` scripts repeat on their cutoff. ``rejected_as_loss`` sets the venue R of
+  the closed trades per setup next to the same mean with every rejected entry booked as -1R (descriptive).
 - ``exec_audit`` kind 'skipped' (score below the minimum, a daily cap, a stronger signal): its reason is the first of
   ``payload.violations``. Its shadow plan (``trade_plan`` tag ``src:demo-shadow`` + ``demo:skipped``) is written in the
   same cycle with the same clock, so it is found by (decision second, symbol, side, setup, timeframe); side and
@@ -45,8 +50,9 @@ from .demo_vs_backtest import MIN_TRADES
 from .smart_money import t975
 from .stop_management import Fees
 
-GROUPS = ("missed", "skipped", "refused", "taken")
+GROUPS = ("missed", "rejected", "skipped", "refused", "taken")
 FILLED = ("open", "closing", "closed")
+REJECTED_R = -1.0  # a venue-rejected entry scored as the passport books it: entry at the close, the stop hit (-1R)
 AUDIT_GROUPS = ("skipped", "refused")
 # execution.demo_trader._shadow writes no plan when a guard violation is a level error ('levels: stop and target must be
 # on opposite sides of the entry') or a stop too far ('stop 12.0% from the entry > 10%'): such a refusal has nothing to
@@ -191,12 +197,14 @@ def match_rows(
     *,
     now_ms: int,
     fees: Fees = Fees(),
+    rejected: bool = False,
 ) -> list[ShadowRow]:
     """Every missed demo entry, skipped or refused signal and filled demo trade decided by ``now_ms``, with its shadow
     plan as of ``now_ms`` (resolved later: 'open'; module docstring); refusals that get no plan by design are left out (``planless_refusals``). ``plans``:
     trade_plan rows (only the demo shadow ones are used); ``audit``: exec_audit rows (only kinds 'skipped' and
-    'refused'). Odd rows are skipped, never raised on."""
-    return _match(trades, audit, plans, now_ms, fees)[0]
+    'refused'). With ``rejected`` the venue-rejected entries too (group 'rejected'; off by default, so the registered
+    scripts that call this repeat). Odd rows are skipped, never raised on."""
+    return _match(trades, audit, plans, now_ms, fees, rejected)[0]
 
 
 def planless_refusals(audit: Sequence[Mapping[str, Any]], plans: Sequence[Mapping[str, Any]], *, now_ms: int) -> list[int]:
@@ -205,12 +213,18 @@ def planless_refusals(audit: Sequence[Mapping[str, Any]], plans: Sequence[Mappin
     return _match([], audit, plans, now_ms, Fees())[1]
 
 
+def _decided_ts(t: Mapping[str, Any]) -> object:
+    """Decision time of a demo_trade row: ``opened_ts``, else ``signal_ts`` (an int when usable)."""
+    return t.get("opened_ts") if isinstance(t.get("opened_ts"), int) else t.get("signal_ts")
+
+
 def _match(
     trades: Sequence[Mapping[str, Any]],
     audit: Sequence[Mapping[str, Any]],
     plans: Sequence[Mapping[str, Any]],
     now_ms: int,
     fees: Fees,
+    rejected: bool = False,
 ) -> tuple[list[ShadowRow], list[int]]:
     by_id: dict[int, Mapping[str, Any]] = {}
     by_key: dict[tuple[int, str, str, str, str], Mapping[str, Any]] = {}
@@ -225,9 +239,13 @@ def _match(
     out: list[ShadowRow] = []
     for t in trades:
         status = t.get("status")
-        if status != "missed" and status not in FILLED:
+        if status == "missed" or (rejected and status == "rejected"):
+            group = str(status)
+        elif status in FILLED:
+            group = "taken"
+        else:
             continue
-        ts = t.get("opened_ts") if isinstance(t.get("opened_ts"), int) else t.get("signal_ts")
+        ts = _decided_ts(t)
         if not isinstance(ts, int) or ts > now_ms:
             continue
         base = {
@@ -240,7 +258,7 @@ def _match(
         }
         pid = t.get("plan_id")
         plan = by_id.get(pid) if isinstance(pid, int) else None
-        out.append(_row("missed" if status == "missed" else "taken", t.get("note"), base, plan, fees, now_ms))
+        out.append(_row(group, t.get("note"), base, plan, fees, now_ms))
     planless: list[int] = []
     for a in audit:
         if not _decided(a, now_ms):
@@ -291,13 +309,16 @@ def _stats(rows: Sequence[ShadowRow], now_ms: int, min_n: int) -> dict[str, Any]
     return out
 
 
-def summary(rows: Sequence[ShadowRow], *, now_ms: int, min_n: int = MIN_TRADES) -> dict[str, Any]:
-    """Per group (missed, skipped, refused, taken) and per (group, reason): counts (all, last 7 days, resolved, open, without a
-    plan), outcomes, the shadow R (mean, t 95 % CI from 2 values, share above 0, sum) and the stored plan R over the same
-    plans; 'enough' from ``min_n`` resolved plans with R. Reasons sorted by count. A Ukrainian conclusion per group says
-    'замало для висновку' below ``min_n``."""
+def summary(rows: Sequence[ShadowRow], *, now_ms: int, min_n: int = MIN_TRADES, only: Sequence[str] | None = None) -> dict[str, Any]:
+    """Per group (missed, rejected, skipped, refused, taken) and per (group, reason): counts (all, last 7 days, resolved,
+    open, without a plan), outcomes, the shadow R (mean, t 95 % CI from 2 values, share above 0, sum) and the stored plan
+    R over the same plans; 'enough' from ``min_n`` resolved plans with R. Reasons sorted by count. A Ukrainian conclusion
+    per group says 'замало для висновку' below ``min_n``. ``only``: the groups to report (default: ``GROUPS``, with
+    'rejected' only when a row has it, so the output of the callers of ``match_rows`` without rejected does not change)."""
+    if only is None:
+        only = [g for g in GROUPS if g != "rejected" or any(x.group == g for x in rows)]
     groups: dict[str, Any] = {}
-    for g in GROUPS:
+    for g in only:
         part = [x for x in rows if x.group == g]
         s = _stats(part, now_ms, min_n)
         if s["enough"]:
@@ -326,10 +347,44 @@ def not_executed(
     min_n: int = MIN_TRADES,
     fees: Fees = Fees(),
 ) -> dict[str, Any]:
-    """``summary`` of ``match_rows`` plus the rows themselves (``rows``, dicts) and, under ``groups.refused.excluded``,
-    the count of refusals without a plan by design (all and last 7 days: ``n``, ``week``)."""
-    rows, planless = _match(trades, audit, plans, now_ms, fees)
-    out = summary(rows, now_ms=now_ms, min_n=min_n)
+    """``summary`` of ``match_rows`` with the venue-rejected entries (every group in ``GROUPS``) plus the rows themselves
+    (``rows``, dicts), under ``groups.refused.excluded`` the count of refusals without a plan by design (all and last 7
+    days: ``n``, ``week``) and ``rejected_as_loss`` (per setup, ``rejected_as_loss``)."""
+    rows, planless = _match(trades, audit, plans, now_ms, fees, rejected=True)
+    out = summary(rows, now_ms=now_ms, min_n=min_n, only=GROUPS)
     out["groups"]["refused"]["excluded"] = {"n": len(planless), "week": sum(1 for ts in planless if ts >= now_ms - WEEK_MS)}
+    out["rejected_as_loss"] = rejected_as_loss(trades, now_ms=now_ms)
     out["rows"] = [x.as_dict() for x in rows]
+    return out
+
+
+def rejected_as_loss(trades: Sequence[Mapping[str, Any]], *, now_ms: int) -> dict[str, dict[str, Any]]:
+    """Per setup (sorted): the venue R (``demo_trade.r_multiple``, fees included) of the trades closed by ``now_ms``
+    (``n``, ``mean_r``) and the same mean with every entry the venue rejected (decided by ``now_ms``) booked as
+    ``REJECTED_R`` (``n_rejected``, ``n_with``, ``mean_r_with``). Descriptive: the backtest passport enters at the bar
+    close, so an entry the venue refused because the price was already past the stop is a -1R trade there and no trade
+    on the demo; a rejection for another reason is booked -1R too, so ``mean_r_with`` is the worst case of the shift."""
+    closed: dict[str, list[float]] = {}
+    n_rej: dict[str, int] = {}
+    for t in trades:
+        setup = str(t.get("setup"))
+        if t.get("status") == "closed":
+            r, ts = _f(t.get("r_multiple")), t.get("closed_ts")
+            if r is not None and isinstance(ts, int) and ts <= now_ms:
+                closed.setdefault(setup, []).append(r)
+        elif t.get("status") == "rejected":
+            ts = _decided_ts(t)
+            if isinstance(ts, int) and ts <= now_ms:
+                n_rej[setup] = n_rej.get(setup, 0) + 1
+    out: dict[str, dict[str, Any]] = {}
+    for setup in sorted(set(closed) | set(n_rej)):
+        rs, k = closed.get(setup, []), n_rej.get(setup, 0)
+        with_ = rs + [REJECTED_R] * k
+        out[setup] = {
+            "n": len(rs),
+            "mean_r": statistics.fmean(rs) if rs else None,
+            "n_rejected": k,
+            "n_with": len(with_),
+            "mean_r_with": statistics.fmean(with_) if with_ else None,
+        }
     return out

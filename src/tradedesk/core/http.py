@@ -554,10 +554,14 @@ class Http:
     async def post_json(self, path: str, **kw: Any) -> Fetched:
         return await self.request_json("POST", path, **kw)
 
-    async def get_bytes(self, path: str, *, params: dict[str, Any] | None = None, tool: str | None = None) -> Fetched:
+    async def get_bytes(
+        self, path: str, *, params: dict[str, Any] | None = None, tool: str | None = None, expect_404: bool = False
+    ) -> Fetched:
         """Raw response body (archives, XML listings). Same limiter, retries, error mapping and health as JSON calls;
-        never cached in memory (payloads can be large; callers keep their own file cache)."""
-        data, ms = await self._once("GET", path, params, None, raw=True)
+        never cached in memory (payloads can be large; callers keep their own file cache). `expect_404` as in
+        `request_json` (an archive day before the file series starts or not published yet): still `data_unavailable`
+        for the caller and never retried, but health counts it via `answered`, not as a failure."""
+        data, ms = await self._once("GET", path, params, None, raw=True, expect_404=expect_404)
         if self._health:
             self._health.ok(self.provider, ms)
         return Fetched(data, Evidence(provider=self.provider, tool=tool or path, args=_clean_args(params), latency_ms=int(ms)))

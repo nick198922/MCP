@@ -141,8 +141,9 @@ def test_copy_vaults_run_skips_on_a_failed_call(tmp_path, monkeypatch, capsys):
         return httpx.Response(503)
 
     monkeypatch.setattr(cv, "BYBIT", mock_http(down, base="https://api.bybit.com", retries=0))
+    monkeypatch.setattr(cv, "SKIP_ALERT", 1)  # the first skip already fails the unit (the streak: test_copy_vaults)
     assert cv.main(["run", "--db", str(tmp_path / "c.sqlite")]) == 1  # a --db other than DB runs without FLAG
-    assert "run skipped: ProviderError" in capsys.readouterr().err
+    assert "ProviderError" in capsys.readouterr().err
 
 
 # --- hyperliquid_import.fetch_fills ------------------------------------------------------------------------------

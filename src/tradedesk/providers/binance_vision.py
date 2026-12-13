@@ -310,15 +310,16 @@ class BinanceVision:
         f = await self.http.get_bytes(f"/{UM_KLINES}/daily/bookDepth/{symbol}/{name}", tool="um_book_depth_daily")
         return Fetched(parse_book_depth_zip(f.data), f.evidence)
 
-    async def um_metrics_daily(self, symbol: str, day: str) -> Fetched:
+    async def um_metrics_daily(self, symbol: str, day: str, *, expect_404: bool = False) -> Fetched:
         """One UTC day of USDT-M ``metrics`` (5-min open interest, see ``parse_metrics_zip``); 404 -> ``data_unavailable``.
 
         Rows are observed at ``create_time`` before 2024-03-04 (assumed switch, see ``parse_metrics_zip``) and at
-        ``create_time + 5 min`` after. Most alts start 2021-12."""
+        ``create_time + 5 min`` after. Most alts start 2021-12. ``expect_404``: a missing day is an expected answer
+        (lookbacks reaching before the series starts, yesterday not published yet), not a health failure."""
         _check(symbol, "1d")
         _check_day(day)
         name = f"{symbol}-metrics-{day}.zip"
-        f = await self.http.get_bytes(f"/{UM_KLINES}/daily/metrics/{symbol}/{name}", tool="um_metrics_daily")
+        f = await self.http.get_bytes(f"/{UM_KLINES}/daily/metrics/{symbol}/{name}", tool="um_metrics_daily", expect_404=expect_404)
         return Fetched(parse_metrics_zip(f.data), f.evidence)
 
     async def um_metrics_ratios_daily(self, symbol: str, day: str) -> Fetched:

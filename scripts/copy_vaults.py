@@ -18,7 +18,7 @@ Paper only, no orders and no keys (nothing here can trade): the demo account can
 position per symbol and the copy's BTC / ETH would mix with the course setups' trades there. Margin and liquidation
 are not modelled (the vaults hold 1.7-2.2x gross). Vault data is untrusted: sizes are parsed as numbers, names never
 reach Telegram. All network goes through ``core.http.Http`` (Bybit here, Hyperliquid in vault_profile._post), so the
-venv is needed. A failed API call skips the run (logged), never half-trades a book. Kept in DB (SQLite, own file).
+venv is needed. A failed API call skips the run (logged), never half-trades a book; the unit fails only after SKIP_ALERT skips in a row. Kept in DB (SQLite, own file).
 Scheduled by deploy/user-units/tradedesk-copy-vaults-*; silent without FLAG.
 """
 
@@ -66,7 +66,12 @@ CREATE TABLE IF NOT EXISTS trade (ts INTEGER, vault TEXT, sym TEXT, dqty REAL, p
 CREATE TABLE IF NOT EXISTS funding (ts INTEGER, vault TEXT, sym TEXT, rate REAL, amount REAL);
 CREATE TABLE IF NOT EXISTS mark (ts INTEGER, vault TEXT, equity REAL, vault_av REAL, gross REAL);
 CREATE TABLE IF NOT EXISTS note (ts INTEGER, vault TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS skip (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL);
 """
+# Skipped runs in a row before the unit fails (5 = 10 minutes at the 2-minute timer). One upstream blip (a Hyperliquid
+# 502 that outlasted Http's 4 retries, 12.12) is caught up by the next run and must not wake the doctor; an outage
+# or a broken parser still fails the unit after SKIP_ALERT runs and on every run after that.
+SKIP_ALERT = 5
 
 
 def bybit_symbol(coin: str) -> str:
@@ -271,6 +276,16 @@ def report_text(rows: list[dict], now: datetime) -> str:
     return "\n".join(lines)
 
 
+def skipped(con: sqlite3.Connection, failed: bool) -> int:
+    """Count a skipped run (``failed``) or reset the count after a good one; returns skipped runs in a row."""
+    with con:
+        if not failed:
+            con.execute("DELETE FROM skip")
+            return 0
+        con.execute("INSERT INTO skip VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = n + 1")
+        return con.execute("SELECT n FROM skip").fetchone()[0]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("cmd", choices=("run", "report", "status"))
@@ -285,8 +300,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             lines = run(con)
         except Exception as e:  # noqa: BLE001 - one bad run is skipped; the next one catches up
-            print(f"run skipped: {type(e).__name__}: {e}", file=sys.stderr)
-            return 1
+            n = skipped(con, failed=True)
+            print(f"run skipped ({n} in a row, unit fails from {SKIP_ALERT}): {type(e).__name__}: {e}", file=sys.stderr)
+            return 1 if n >= SKIP_ALERT else 0
+        skipped(con, failed=False)
         print("\n".join(lines) or "no trades")
         if lines:
             import tg_send

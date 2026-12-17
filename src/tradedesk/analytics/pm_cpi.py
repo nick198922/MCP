@@ -1179,3 +1179,66 @@ def clv_release(figures: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     number; ``usd`` None when there is none (such a release does not enter the mean CLV)."""
     v = [float(f["clv"]["usd"]) for f in figures if isinstance(f.get("clv"), Mapping) and _finite(f["clv"].get("usd"))]
     return {"usd": sum(v) if v else None, "n": len(v)}
+
+
+NO_Q = "no q: the T-7 / T-1 records carry no model probability (a model for those days is a separate decision)"
+
+
+def brier_market_at(rows: Iterable[Mapping[str, Any]], row: Mapping[str, Any] | None, payout: Mapping[str, Any]) -> dict[str, Any]:
+    """Descriptive Brier of the market on another day (registration п. 8: «Описово: те саме в T−7 і T−1 і без
+    нормування»; item 7 «Вміст»): the brackets of :func:`brier_release` (the ``rule_signals`` of the T-3 decision with
+    a ``q``, by event), each priced from the job's row of that day ``row`` (:func:`close_quote`: main set, a book; a
+    bracket without one counts 0, as at T-3), then the same per-event normalisation, 'no quotes' / 'no payout' and the
+    mean. ``model`` is None with ``model_why`` :data:`NO_Q`: those records have no q, and none is made up here. Never
+    part of the verdict (п. 8: ΔBrier is the T-3 one); ``why`` 'no row' without the row of that day."""
+    out: dict[str, Any] = {"events": [], "n_events": 0, "market": None, "market_raw": None, "model": None, "model_why": NO_Q,
+                           "why": None}  # fmt: skip
+    if row is None:
+        return {**out, "why": "no row"}
+    by: dict[Any, list[Mapping[str, Any]]] = {}
+    for r in rows:
+        if isinstance(r, Mapping) and _finite(r.get("q")):
+            by.setdefault(r.get("event"), []).append(r)
+    for k in sorted(by, key=str):
+        rs = by[k]
+        qs = [close_quote(row, r.get("token")) for r in rs]
+        p = [market_prob(q["bid"], q["ask"]) for q in qs]
+        y = [payout.get(str(r.get("market_id"))) for r in rs]
+        e: dict[str, Any] = {"event": k, "n_brackets": len(rs), "n_quoted": sum(1 for v in p if v > 0), "market": None,
+                             "market_raw": None, "why": None}  # fmt: skip
+        if not all(_finite(v) for v in y):
+            e["why"] = "no payout"
+        elif sum(p) <= 0:
+            e["why"] = "no quotes"
+        else:
+            s = sum(p)
+            e["market"] = sum((pi / s - float(v)) ** 2 for pi, v in zip(p, y, strict=True))
+            e["market_raw"] = sum((pi - float(v)) ** 2 for pi, v in zip(p, y, strict=True))
+        out["events"].append(e)
+    used = [e for e in out["events"] if e["why"] is None]
+    n = len(used)
+    out.update(n_events=n, market=sum(e["market"] for e in used) / n if n else None,
+               market_raw=sum(e["market_raw"] for e in used) / n if n else None)  # fmt: skip
+    return out
+
+
+TRADE_KEYS = ("id", "opened_ts", "symbol", "side", "size", "entry", "status")
+
+
+def owner_trades(trades: Iterable[Mapping[str, Any]], idea_tag: str, market_ids: Iterable[Any]) -> list[dict[str, Any]]:
+    """The owner's actual trades of a release (registration п. 7 «Вміст»: «фактична угода власника (id журналу або
+    «нема»)»): journal rows tagged ``idea_tag`` whose market is one of the release's ``market_ids``, by the symbol
+    ``PM:<market_id>:…`` or the tag ``pm:<market_id>`` (п. 7, «Куди»). Tags as stored (a JSON text of a list) or a
+    list; a row with unreadable tags is not the owner's trade of this release. Only ``TRADE_KEYS`` are kept (no thesis:
+    free text of the owner), in the order given. Descriptive: the paper result never uses ``journal_add`` (п. 7)."""
+    mids = {str(m) for m in market_ids}
+    out = []
+    for t in trades:
+        if not isinstance(t, Mapping):
+            continue
+        tags = [str(x) for x in json_list(t.get("tags")) or [] if isinstance(x, str)]
+        sym = str(t.get("symbol") or "").split(":")
+        mine = {x[3:] for x in tags if x.startswith("pm:")} | ({sym[1]} if len(sym) >= 2 and sym[0] == "PM" else set())
+        if idea_tag in tags and mine & mids:
+            out.append({k: t.get(k) for k in TRADE_KEYS})
+    return out

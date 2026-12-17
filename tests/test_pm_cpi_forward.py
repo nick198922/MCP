@@ -16,6 +16,7 @@ import re
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -701,6 +702,81 @@ def test_result_reads_only_the_rebuilt_fields_and_the_gamma_part(tmp_path):
     t3 = rec_of(tmp_path, "T-3")
     assert t3["skip"] == "no YoY event" and f.b_why(t3) == "rules"
     assert [b["market_id"] for b in f.yoy_brackets(f.t3_part(t3))] == [f"e1m{i}" for i in range(12)]
+
+
+def add_trades(db, *trades):
+    """Journal rows as journal_add stores them (Store.journal_insert); -> their ids."""
+
+    async def go():
+        s = Store(db)
+        await s.init()
+        try:
+            return [await s.journal_insert(opened_ts=1_765_000_000, side="long", size=100.0, entry=0.1, **t) for t in trades]
+        finally:
+            await s.aclose()
+
+    return asyncio.run(go())
+
+
+IDEA_TAG = "idea:pm-cpi-brackets-vs-nowcast-forward"
+
+
+def test_result_content_has_the_owners_trade_and_the_market_brier_t7_t1_without_a_model(tmp_path, capsys):
+    # item 7 «Вміст», review C of item 491, R7: descriptive, outside pending / absent and the T-3 figures
+    db = make_db(tmp_path / "db.sqlite", synth_row("2026-12-03", asks={"3.8%": 0.3}), synth_row("2026-12-07"),
+                 synth_row("2026-12-09", asks={"3.8%": 0.15, "3.7%": 0.09}))  # fmt: skip
+    ids = add_trades(db, {"symbol": "PM:e1m5:YES", "tags": [IDEA_TAG, "pm:e1m5"], "thesis": "owner's text"},
+                     {"symbol": "PM:x1:YES", "tags": [IDEA_TAG, "pm:x1"]},  # another release
+                     {"symbol": "BTC/USDT:USDT", "tags": ["perp"]})  # fmt: skip
+    assert write("T-3", AT_T3, tmp_path, db, gamma_rt()) == 0 and write("T-1", AT_T1, tmp_path, db) == 0
+    capsys.readouterr()
+    assert write_res(AT_RESULT, tmp_path, db, gamma_rt(resolved()), fred()) == 0
+    out = capsys.readouterr().out.splitlines()
+    rec, t3 = rec_of(tmp_path, "result"), rec_of(tmp_path, "T-3")
+    d = rec["descriptive"]
+    assert d["owner_trade"]["value"] == [ids[0]] and d["owner_trade"]["why"] is None
+    assert d["owner_trade"]["trades"][0]["symbol"] == "PM:e1m5:YES" and "thesis" not in d["owner_trade"]["trades"][0]
+    pay = {f"e1m{i}": 1.0 if t == "3.8%" else 0.0 for i, t in enumerate(TITLES)}
+    rs = t3["decision"]["rule_signals"]
+    for key, day in (("brier_t7", "2026-12-03"), ("brier_t1", "2026-12-09")):
+        want = json.loads(json.dumps(f.brier_market_at(rs, f.read_row(db, day), pay)))
+        assert f.same_record(d[key], want) and d[key]["n_events"] == 1 and d[key]["market"] is not None, key
+        assert d[key]["model"] is None and d[key]["model_why"].startswith("no q"), key
+    assert d["brier_t7"]["market"] != pytest.approx(d["brier_t1"]["market"])  # the days' own quotes
+    assert d["t7_source"]["day"] == "2026-12-03" and d["t7_row_digest"] == row_digest(f.read_row(db, "2026-12-03"))
+    # the T-3 figures are the same as without it
+    assert f.same_record(rec["brier_t3"], json.loads(json.dumps(brier_release(rs, pay)))) and rec["absent"] == []
+    line = out[out.index(f.JOURNAL_NOTE) + 1]
+    assert f"угода власника id {ids[0]} · Brier ринку (описово) T−7 " in line and "модель T−7 / T−1 нема q" in line
+    assert f.journal_sha(CARD_TEXT.format(lines=line + "\n"), R, "result")[0] == hashlib.sha256(
+        (tmp_path / "state" / R / "result.json").read_bytes()).hexdigest()  # fmt: skip
+
+
+def test_result_content_without_a_journal_or_a_t7_row_still_writes_the_file(tmp_path, capsys):
+    # the journal unreadable (no table) and no row of day T-7: written as such, nothing held back, nothing filled in
+    db = _staged(tmp_path)
+    con = sqlite3.connect(db)
+    con.execute("DROP TABLE journal")
+    con.commit()
+    con.close()
+    capsys.readouterr()
+    assert write_res(AT_RESULT, tmp_path, db, gamma_rt(resolved()), fred()) == 0
+    out = capsys.readouterr().out.splitlines()
+    d = rec_of(tmp_path, "result")["descriptive"]
+    assert d["owner_trade"] == {"value": None, "trades": [], "why": "journal unreadable (OperationalError)"}
+    assert d["brier_t7"]["why"] == "no row" and d["brier_t7"]["market"] is None and d["brier_t7"]["model"] is None
+    assert d["t7_source"] == {"day": "2026-12-03", "why": "no row"} and d["t7_row_digest"] is None
+    assert d["brier_t1"]["n_events"] == 1 and rec_of(tmp_path, "result")["absent"] == []
+    line = out[out.index(f.JOURNAL_NOTE) + 1]
+    assert "угода власника не прочитано (journal unreadable (OperationalError))" in line and "T−7 None" in line
+    # a journal with no trade of the idea: «нема»
+    assert f.read_trades(db) == "journal unreadable (OperationalError)"
+    db2 = make_db(tmp_path / "db2.sqlite")
+    add_trades(db2, {"symbol": "PM:e1m5:YES", "tags": ["pm:e1m5"]})
+    pay = f.result_payload(R, AT_RESULT, None, {"kind": None}, None, None, {}, None, {"value": 3.7}, {}, [],
+                           trades=f.read_trades(db2))  # fmt: skip
+    assert len(f.read_trades(db2)) == 0 and pay["descriptive"]["owner_trade"]["value"] == "нема"
+    assert pay["descriptive"]["brier_t7"] is None and pay["descriptive"]["brier_t1"] is None  # no T-3 decision
 
 
 CUTOFF = datetime(2027, 1, 9, 15, 0, tzinfo=UTC)  # 15:00 UTC of 10.12 + 30 days (registration п. 7, result)

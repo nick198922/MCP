@@ -12,6 +12,7 @@ import pytest
 
 from tradedesk.analytics.pm_cpi import (
     EDGE_MIN,
+    NO_Q,
     ROW_DIGEST_COLUMNS,
     SD_ALT_FACTOR,
     SD_KZ,
@@ -19,6 +20,7 @@ from tradedesk.analytics.pm_cpi import (
     archive_errors,
     book_why,
     bracket_prob,
+    brier_market_at,
     brier_release,
     close_quote,
     clv,
@@ -31,6 +33,7 @@ from tradedesk.analytics.pm_cpi import (
     market_prob,
     merge_proof_why,
     model_ok,
+    owner_trades,
     parse_bracket,
     pm_resolution,
     resolution_check,
@@ -625,3 +628,65 @@ def test_signal_figures_and_clv_of_the_release_by_hand():
     assert side == {"clv": None, "usd_per_cost": None, "net_usd": None, "exit_fee_usd": None, "exit_usd": None, "paper_usd": None}
     assert clv_release([got, no, {"clv": {"usd": -3.0}}]) == {"usd": pytest.approx(15.0), "n": 2}
     assert clv_release([no]) == {"usd": None, "n": 0}
+
+
+def _book(token, bid, ask, book=True):
+    return {"token": token, "book": book, "bid": bid, "ask": ask, "read_ts": 1}
+
+
+def test_brier_of_the_market_on_another_day_by_hand_without_a_model():
+    # item 7 «Вміст», п. 8 «Описово: те саме в T−7 і T−1»: the brackets of the T-3 Brier (rows with q), the quotes of
+    # that day's row; the T-3 bid / ask of the rows are not used; no model (the records have no q)
+    rows = [
+        {"event": 0, "market_id": "a", "token": "ta", "q": 0.2, "bid": 0.9, "ask": 0.95},
+        {"event": 0, "market_id": "b", "token": "tb", "q": 0.5, "bid": 0.9, "ask": 0.95},
+        {"event": 0, "market_id": "c", "token": "tc", "q": 0.3, "bid": 0.9, "ask": 0.95},
+        {"event": 1, "market_id": "d", "token": "td", "q": 0.6},  # no book that day for either: 'no quotes'
+        {"event": 1, "market_id": "e", "token": "te", "q": 0.4},
+        {"event": 2, "market_id": "f", "token": "tf", "q": 1.0},  # no payout
+        {"event": 4, "market_id": "i", "token": "ti", "q": None},  # no model at T-3: not a bracket of the score
+    ]
+    # day row: a mid 0.2; b ask only 0.6 -> 0.3; c bid only 0.4 -> 0.7 (sum 1.2, as the T-3 hand example); d without a
+    # book, e not in the main set; f quoted; i quoted but out
+    row = {"books": json.dumps({"brackets": [_book("ta", 0.1, 0.3), _book("tb", None, 0.6), _book("tc", 0.4, None),
+                                             _book("td", 0.5, 0.6, book=False), _book("tf", 0.5, 0.6), _book("ti", 0.1, 0.2)]})}  # fmt: skip
+    pay = {"a": 0.0, "b": 1.0, "c": 0.0, "d": 1.0, "e": 0.0, "i": 1.0}
+    got = brier_market_at(rows, row, pay)
+    ev = {e["event"]: e for e in got["events"]}
+    assert set(ev) == {0, 1, 2} and ev[1]["why"] == "no quotes" and ev[2]["why"] == "no payout" and ev[0]["n_quoted"] == 3
+    assert ev[0]["market"] == pytest.approx(1 / 36 + 9 / 16 + 49 / 144) and ev[0]["market_raw"] == pytest.approx(1.02)
+    assert got["n_events"] == 1 and got["market"] == pytest.approx(134 / 144) and got["market_raw"] == pytest.approx(1.02)
+    assert got["model"] is None and got["model_why"] == NO_Q and "no q" in NO_Q and got["why"] is None
+    # the same market number as the T-3 Brier when the day's quotes are the T-3 ones
+    t3 = [{**r, "bid": q, "ask": a} for r, (q, a) in zip(rows[:3], ((0.1, 0.3), (None, 0.6), (0.4, None)), strict=True)]
+    assert got["market"] == pytest.approx(brier_release(t3, pay)["market"])
+    assert brier_market_at(rows, None, pay) == {"events": [], "n_events": 0, "market": None, "market_raw": None,
+                                                "model": None, "model_why": NO_Q, "why": "no row"}  # fmt: skip
+    assert brier_market_at([], row, pay)["n_events"] == 0 and brier_market_at([], row, pay)["market"] is None
+
+
+def test_owner_trades_of_a_release_by_idea_tag_and_market():
+    tag = "idea:pm-cpi-brackets-vs-nowcast-forward"
+    rows = [
+        {
+            "id": 3,
+            "symbol": "PM:m1:YES",
+            "side": "long",
+            "size": 100.0,
+            "entry": 0.1,
+            "status": "open",
+            "opened_ts": 1,
+            "tags": json.dumps([tag, "pm:m1"]),
+            "thesis": "free text",
+        },
+        {"id": 4, "symbol": "PM:m9:YES", "tags": json.dumps([tag])},  # another release's market
+        {"id": 5, "symbol": "BTC/USDT:USDT", "tags": json.dumps([tag, "pm:m2"])},  # by the pm: tag
+        {"id": 6, "symbol": "PM:m1:YES", "tags": json.dumps(["pm:m1"])},  # no idea tag
+        {"id": 7, "symbol": "PM:m1:YES", "tags": "[not json"},  # unreadable tags
+        {"id": 8, "symbol": "PM:m1:YES", "tags": [tag]},  # a list as is
+        "not a row",
+    ]
+    got = owner_trades(rows, tag, ["m1", "m2"])  # type: ignore[list-item]
+    assert [t["id"] for t in got] == [3, 5, 8] and "thesis" not in got[0] and "tags" not in got[0]
+    assert got[0] == {"id": 3, "opened_ts": 1, "symbol": "PM:m1:YES", "side": "long", "size": 100.0, "entry": 0.1, "status": "open"}
+    assert owner_trades(rows[:1], tag, []) == [] and owner_trades([], tag, ["m1"]) == []

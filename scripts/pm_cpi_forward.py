@@ -71,6 +71,7 @@ import json
 import math
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,7 @@ from tradedesk.analytics.pm_cpi import (
     STAGE_DAYS,
     book_why,
     books_of,
+    brier_market_at,
     brier_release,
     close_quote,
     clv,
@@ -98,6 +100,7 @@ from tradedesk.analytics.pm_cpi import (
     merge_proof_why,
     model_ok,
     nowcast_ts,
+    owner_trades,
     pct,
     pm_resolution,
     resolution_check,
@@ -897,6 +900,8 @@ def result_payload(
     markets: Mapping[str, Any],
     missing: list[Any],
     actual: str | None = None,
+    t7_row: Mapping[str, Any] | None = None,
+    trades: list[Mapping[str, Any]] | str | None = None,
 ) -> dict[str, Any]:
     """The content of ``result.json`` (registration п. 7, 8) at D = ``at`` from the T-3 record (:func:`t3_part`), the
     job's T-1 row, the published CPI (:func:`cpi_part`) and Polymarket's answers per market of :func:`yoy_brackets`
@@ -908,7 +913,10 @@ def result_payload(
     result; the CPI not published: ``invalid``, п. 5); a failed request (or an unreadable FRED answer) is no answer
     and still waits. ``absent`` also lists what will never come (no T-3 record, no decision, no YoY event, no T-1 row):
     written as is, never filled in. ``actual``: the actual release day of a release BLS moved after the entry (the
-    cutoff and the T-1 day count from it, :func:`anchor`); None otherwise."""
+    cutoff and the T-1 day count from it, :func:`anchor`); None otherwise. ``descriptive`` (item 7 «Вміст», review C
+    of item 491, R7; never in ``pending`` / ``absent``, never part of the verdict): the owner's trades of the release
+    (:func:`descriptive_part`) from the journal rows ``trades`` (a text: the journal did not read), and the market's
+    Brier at T-7 (the job's row ``t7_row``) and T-1, without a model (the records have no q)."""
     cutoff = result_cutoff(anchor(RESULT, release, actual))
     late = at >= cutoff
     brs = yoy_brackets(t3, t3_row)
@@ -959,7 +967,37 @@ def result_payload(
         "t1_source": row_payload("T-1", anchor("T-1", release, actual), t1_row)["source"], "t1_row_digest": row_digest(t1_row) if t1_row else None,
         "cpi": dict(cpi), "resolution": res, "resolution_check": resolution_check(rows, cpi.get("value")),
         "signals": signals, "clv_rel": clv_release(signals), "brier_t3": brier, "missing": list(missing), "absent": absent,
+        "descriptive": descriptive_part(release, decision, payout, t7_row, t1_row, trades, [r["market_id"] for r in rows]),
         "pending": pending,
+    }  # fmt: skip
+
+
+def descriptive_part(
+    release: str,
+    decision: Mapping[str, Any] | None,
+    payout: Mapping[str, Any],
+    t7_row: Mapping[str, Any] | None,
+    t1_row: Mapping[str, Any] | None,
+    trades: list[Mapping[str, Any]] | str | None,
+    market_ids: list[str],
+) -> dict[str, Any]:
+    """What item 7 «Вміст» asks of a release beyond the T-3 figures (review C of item 491, R7), descriptive only.
+    ``owner_trade``: the owner's journal trades of the release (:func:`owner_trades`, tag ``idea:<IDEA>``), ``value``
+    their ids or 'нема'; the journal not read: ``value`` None with ``why``. ``brier_t7`` / ``brier_t1``: the market's
+    Brier on the brackets of the T-3 Brier priced from the job's rows of days T-7 / T-1 (:func:`brier_market_at`),
+    ``model`` None, 'no q' (no model is made up for those days); None without a T-3 decision, as ``brier_t3``."""
+    if isinstance(trades, list):
+        mine = owner_trades(trades, f"idea:{IDEA}", market_ids)
+        owner = {"value": [t["id"] for t in mine] or "нема", "trades": mine, "why": None}
+    else:
+        owner = {"value": None, "trades": [], "why": trades or "journal not read"}
+    rs = (decision or {}).get("rule_signals") or []
+    return {
+        "note": "descriptive (registration п. 7 «Вміст», п. 8): no verdict, CLV$, Brier T-3 or kill reads it",
+        "owner_trade": owner, "t7_source": row_payload("T-7", release, t7_row)["source"],
+        "t7_row_digest": row_digest(t7_row) if t7_row else None,
+        "brier_t7": brier_market_at(rs, t7_row, payout) if decision else None,
+        "brier_t1": brier_market_at(rs, t1_row, payout) if decision else None,
     }  # fmt: skip
 
 
@@ -1115,6 +1153,23 @@ def read_row(db: Path, day: str) -> dict[str, Any] | None:
     return read_rows(db, day)[0]
 
 
+def read_trades(db: Path) -> list[dict[str, Any]] | str:
+    """The journal rows that may be the owner's trades of the idea (tag text holds ``IDEA``), read-only (``mode=ro``),
+    ordered by id; :func:`owner_trades` decides. Descriptive (item 7 «Вміст»): any failure is a text, never raised, and
+    never holds the result back."""
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            con.row_factory = sqlite3.Row
+            rows = con.execute("SELECT id, opened_ts, symbol, side, size, entry, status, tags FROM journal "
+                               "WHERE instr(tags, ?) > 0 ORDER BY id", (IDEA,)).fetchall()  # fmt: skip
+        finally:
+            con.close()
+        return [dict(r) for r in rows]
+    except Exception as e:  # noqa: BLE001 - descriptive: the file is written without it
+        return f"journal unreadable ({type(e).__name__})"
+
+
 def default_runtime(retries: int) -> Any:
     from tradedesk.config import Settings
     from tradedesk.runtime import Runtime
@@ -1246,7 +1301,9 @@ def result_record(release: str, at: datetime, *, db: Path, root: Path, docs: Pat
     csv, markets, missing = asyncio.run(fetch_result(mids, rt_factory, fred_factory))
     t1_ok = t1_compare(t1_rec, t1_src, t1_row)
     cpi = cpi_part(csv, release)
-    return result_payload(release, at, t3, t3_src, t3_row, t1_row, t1_src, t1_ok, cpi, markets, missing, actual)
+    t7_row = read_row(db, stage_day("T-7", release))  # descriptive Brier T-7 (item 7 «Вміст»); T-7 stays at the plan, 04.12
+    return result_payload(release, at, t3, t3_src, t3_row, t1_row, t1_src, t1_ok, cpi, markets, missing, actual,
+                          t7_row=t7_row, trades=read_trades(db))  # fmt: skip
 
 
 def out_paths(stage: str, release: str, root: Path, docs: Path) -> tuple[Path, Path]:
@@ -1383,6 +1440,16 @@ def _r(x: Any, nd: int = 4) -> Any:
     return round(x, nd) if isinstance(x, float) else x
 
 
+def descriptive_text(d: Any) -> str:
+    """The journal segment of ``descriptive`` (item 7 «Вміст»): the owner's trade and the market's Brier T-7 / T-1."""
+    d = d if isinstance(d, Mapping) else {}
+    own = d.get("owner_trade") or {}
+    v = own.get("value")
+    trade = "нема" if v == "нема" else f"id {','.join(str(i) for i in v)}" if isinstance(v, list) else f"не прочитано ({own.get('why')})"
+    b7, b1 = d.get("brier_t7") or {}, d.get("brier_t1") or {}
+    return f"угода власника {trade} · Brier ринку (описово) T−7 {_r(b7.get('market'))} T−1 {_r(b1.get('market'))}, модель T−7 / T−1 нема q"
+
+
 def report_result(rec: Mapping[str, Any], sha: str) -> None:
     """The owner's lines of a result record and its line for the card's «Форвард-журнал»."""
     cpi, br, cr = rec.get("cpi") or {}, rec.get("brier_t3") or {}, rec.get("clv_rel") or {}
@@ -1398,7 +1465,7 @@ def report_result(rec: Mapping[str, Any], sha: str) -> None:
     journal_line(f"{rec['release']} result · D {rec['D']} · R {str(rec.get('R'))[:12]} · {inv}CPI {cpi.get('target')} {cpi.get('value')} % "
                  f"(FRED {cpi.get('series')}) · {pm or 'no YoY event'} · CLV_rel {_r(cr.get('usd'), 2)} USD (n {cr.get('n')}) · "
                  f"Brier T−3 модель {_r(br.get('model'))} ринок {_r(br.get('market'))} Δ {_r(br.get('delta'))} "
-                 f"(подій {br.get('n_events')}) · absent {len(rec.get('absent') or [])} · "
+                 f"(подій {br.get('n_events')}) · {descriptive_text(rec.get('descriptive'))} · absent {len(rec.get('absent') or [])} · "
                  f"T−3 {(rec.get('t3_file') or {}).get('sha256') or 'немає'} · sha256 {sha}")  # fmt: skip
 
 

@@ -13,7 +13,7 @@ MODE="${1:-hourly}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ENV="$HOME/.config/tradedesk/restic.env"
 RESTIC="$HOME/.local/bin/restic"
-DATA=/var/lib/tradedesk-mcp
+DATA="${TRADEDESK_DATA_DIR:-/var/lib/tradedesk-mcp}"
 STAGE="$HOME/.cache/tradedesk-backup"
 [[ -s "$ENV" && -x "$RESTIC" ]] || { echo "backup not configured (run scripts/backup_setup.sh)"; exit 0; }
 set -a
@@ -41,9 +41,9 @@ recovered() {
 }
 
 snapshot() {
-  mkdir -p "$STAGE"
   # A consistent copy of the live database (WAL-safe), kept uncompressed so restic stores only the changed chunks.
-  sqlite3 "$DATA/tradedesk.sqlite" ".backup '$STAGE/tradedesk.sqlite'" || fail "sqlite backup"
+  # One backup step, not `sqlite3 .backup` (that restarts on every write of the collector, see the script).
+  python3 "$REPO/scripts/sqlite_snapshot.py" "$DATA/tradedesk.sqlite" "$STAGE/tradedesk.sqlite" || fail "sqlite backup"
   local paths=("$STAGE/tradedesk.sqlite" "$HOME/.local/state/tradedesk-agents")
   local p
   for p in "$HOME"/.claude/projects/*/memory "$DATA/journal" "$DATA/assistant" "$DATA/macro" "$DATA/alert_rules.json" \
@@ -68,6 +68,21 @@ why() {
     echo "restic backup"
   fi
 }
+# One snapshot at a time: hourly and daily share $STAGE/tradedesk.sqlite, and a daily run started during a long
+# hourly one failed with "database is locked" (15-17.12). Hourly skips while another run holds the lock (daily
+# makes a snapshot too); daily waits for a running hourly.
+lock() {
+  mkdir -p "$STAGE"
+  exec 9>"$STAGE/.lock"
+  if [[ "$MODE" == hourly ]]; then
+    flock -n 9 || { echo "backup hourly skipped: another backup is running"; exit 0; }
+  else
+    flock -w 5400 9 || fail "another backup ran for over 90 min"
+  fi
+}
+case "$MODE" in
+  hourly | daily) lock ;;
+esac
 case "$MODE" in
   hourly)
     snapshot

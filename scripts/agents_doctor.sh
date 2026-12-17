@@ -62,6 +62,10 @@ The agents' clone (read it, do not change it): $WT. This server user: $(whoami),
 
 ALLOWED=(
   Read Write Edit Glob Grep
+  # Claude Code guards .claude/ even when Edit is allowed (17.12: dontAsk refused Edit on .claude/nightly.md, so did
+  # 09.12); doctor.md lets the doctor change .claude/*.md and the owner reviews its branch. Instruction files only,
+  # never settings*.json.
+  "Edit(.claude/*.md)" "Edit(.claude/agents/*.md)" "Write(.claude/*.md)" "Write(.claude/agents/*.md)"
   "Bash(uv run:*)" "Bash(uv sync:*)" "Bash(make:*)"
   "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git branch:*)"
   "Bash(git fetch:*)" "Bash(git rev-parse:*)" "Bash(git ls-tree:*)" "Bash(git add:*)"

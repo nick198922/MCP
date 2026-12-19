@@ -1,0 +1,11 @@
+[Unit]
+Description=tradedesk: speech recognition of stream archive videos without subtitles (scripts/yt_stream_asr.sh)
+OnFailure=tradedesk-failed@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+ExecStart=/bin/bash scripts/yt_stream_asr.sh
+TimeoutStartSec=72h
+MemoryMax=4G
+NoNewPrivileges=true

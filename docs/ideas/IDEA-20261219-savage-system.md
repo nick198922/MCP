@@ -56,8 +56,14 @@
 | id | дата стріму | угод наживо | сетапів без входу | нові правила / примітка |
 |---|---|---|---|---|
 | _tK55UnHQhs | 11.12.2026 (№407) | 1 (лонг BTC 45 918 → 1.6R) | 1 (дзеркальний шорт) | розібрано раніше: [LIB-407](../library/LIB-20261211-savage-trader-live407.md) |
+| 6HwmOTbDdRQ | 18.12.2026 (№411) | 1 (лонг BTC ≈44 005, стоп 43 754.9, ≈14:10 UTC; відкрито за 23 хв до стріму, вже в беззбитку; T1 44 500 ≈84 %, T2 Daily Open 44 824; ≈2.2R за нашою оцінкою, «забрал 1,5% 1,6») | 2 (шорт після пампу — «жадность», денну ціль виконано; продажі від Midnight — лише очікування) | денна ціль 0.5–1 % депозиту → стоп торгівлі; «немає фіксованого R»; 80–90 % на найближчих цілях; CVD і OI не використовує; початкова ціль = NY Midnight Open (05:00 UTC); графік — ціни Binance UM. [Нотатка](../library/savage-streams/2026-12-18-6HwmOTbDdRQ.md) |
 
 ## Інструменти автора
 | інструмент | що дивиться і з якими налаштуваннями | ціна / безкоштовно | у нас | стріми (id, мітка) |
 |---|---|---|---|---|
 | CoinGlass Legend | сумарний стакан спота й перпа, великі лімітки, тейкери, ліквідації | безкоштовно частково; Hobbyist — у нас до 08.01 | колектор CoinGlass (з 11.12), `book_wall_event` | _tK55UnHQhs 33:20 |
+| CoinGlass «Історія дельти ліквідності ордербука» (`coinglass.com/ru/pro/depth-delta`) | дельта біди−аски ±1 %, USD, 15m: агрегований спот BTC і окремо Binance BTC/USDT perp, 3 дні; «60 на 40 в пользу лонга» → причина лонгу | не видно (розділ `/pro/` сайту) | колектор CoinGlass depth ±0.5/1/2 %, `book_depth_minute` | 6HwmOTbDdRQ 02:12, 03:08, 19:24 |
+| CoinGlass «Крупные заявки» (`coinglass.com/ru/large-orderbook-statistics/BTC`) | стіни ≥ $1M на 4 з 14 бірж, 15m: дисбаланс бідів і асків, найближчі стіни, статус «виконана / знята», тривалість | не видно | `book_wall_event` | 6HwmOTbDdRQ 02:52 |
+| imchart.app («BTC — order books and market data») | хітмап стакана + агрегований стакан, funding/basis/Coinbase premium/OI/DVOL у шапці, ліквідації 1h–48h, рівні карти ліквідацій, кити Hyperliquid, опціони Deribit | не видно | частково: стрім ліквідацій, `book_depth_minute`, Deribit-інструменти | 6HwmOTbDdRQ 02:44 |
+| Korgi Screener — Margin Loans (`cryptokorgy.com/#/margin`) | позики Binance cross margin за 24 год: позичено / повернено / нетто по активах; у вотчлісті TradingView окрема секція «MARGIN DATA» (FIL, WLD, AAVE) — словами не коментує | не видно | `margin_borrow_scan` + колектор `margin_borrow` | 6HwmOTbDdRQ 02:20 |
+| TradingView | BTCUSDT.P (ціни Binance UM) 1m/5m, інструмент позиції (R:R), профіль обсягу фіксованого діапазону, мітки Target 1/2, Daily Open і NY Midnight Open, вертикаль NYSE, торгівля з панелі брокера (10x) | платний план (не видно який) | — | 6HwmOTbDdRQ увесь стрім |

@@ -100,6 +100,46 @@ def test_hourly_stages_the_database_and_runs_restic(fake_home):
     assert (home / "restic.calls").read_text().startswith("backup --quiet --tag hourly")
 
 
+def _restic_exits(home: Path, code: int, stderr: str) -> None:
+    (home / ".local/bin/restic").write_text(f"#!/bin/bash\nprintf '%s' '{stderr}' >&2\nexit {code}\n")
+
+
+def test_hourly_accepts_files_deleted_during_the_run(fake_home):
+    # 19.12: a yt-inbox video was removed while restic ran; restic saved the snapshot and exited 3.
+    home, env = fake_home
+    _restic_exits(
+        home,
+        3,
+        "error: lstat /home/x/private/yt-inbox/a.mp4: no such file or directory\nWarning: at least one source file could not be read\n",
+    )
+    r = _run(env)
+    assert r.returncode == 0, r.stderr
+    assert "snapshot is saved" in r.stderr
+    assert not (Path(env["XDG_STATE_HOME"]) / "tradedesk-backup.failed").exists()
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr"),
+    [
+        (3, "error: open /home/x/private/a: permission denied\nWarning: at least one source file could not be read\n"),
+        (
+            3,
+            "error: lstat /home/x/a.mp4: no such file or directory\n"
+            "error: read /home/x/b: input/output error\n"
+            "Warning: at least one source file could not be read\n",
+        ),
+        (3, "Warning: at least one source file could not be read\n"),
+        (1, "error: lstat /home/x/a.mp4: no such file or directory\n"),
+    ],
+)
+def test_hourly_still_fails_on_other_errors(fake_home, code, stderr):
+    home, env = fake_home
+    _restic_exits(home, code, stderr)
+    r = _run(env)
+    assert r.returncode == 1
+    assert "backup hourly failed: restic backup" in r.stderr
+
+
 def test_hourly_skips_while_another_backup_holds_the_lock(fake_home):
     home, env = fake_home
     stage = home / ".cache/tradedesk-backup"

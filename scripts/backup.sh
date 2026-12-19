@@ -56,8 +56,22 @@ snapshot() {
   "$RESTIC" backup --quiet --tag "$MODE" --exclude-caches \
     "${paths[@]}" 2>"$STAGE/restic.err" || rc=$?
   cat "$STAGE/restic.err" >&2
+  if ((rc == 3)) && only_vanished; then
+    echo "backup $MODE: files deleted during the run were skipped, the snapshot is saved" >&2
+    rc=0
+  fi
   ((rc == 0)) || fail "$(why)"
   recovered
+}
+
+# restic exits 3 when the snapshot is saved but some files could not be read. A file deleted between restic's scan
+# and its read (a yt-inbox video removed while the hourly run took 4 min, 19.12) is no failure; any other unreadable
+# file (permissions, I/O) still is. Counts, not a pipe: `grep | grep -q` can end in SIGPIPE under pipefail.
+only_vanished() {
+  local all gone
+  all="$(grep -c '^error: ' "$STAGE/restic.err" || true)"
+  gone="$(grep -c '^error: .*: no such file or directory$' "$STAGE/restic.err" || true)"
+  ((all > 0 && all == gone))
 }
 
 # The reason of a failed restic run in a few words (the storage cap is the one seen in practice).

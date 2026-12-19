@@ -1,0 +1,570 @@
+"""Savage Traderrr's factors for one NYSE session of BTC, written to a table, plus a short post (IDEA-20261219-savage-system,
+item 6). Read-only: no orders, no keys; descriptive, not a signal (the mechanical NYSE-open rules were negative on history).
+
+    uv run python scripts/savage_detector.py                          # every phase of today (New York date) already past
+    uv run python scripts/savage_detector.py --phase pre_open         # 09:25 ET = 15:25 UTC+1 in winter
+    uv run python scripts/savage_detector.py --date 2026-12-18 --out /tmp/post.txt   # backfill a past session
+
+Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents every factor):
+  pre_open  asof 09:25 ET: liquidity delta at +-0.5 / 1 % over 1 and 3 days (CoinGlass spot / futures depth, our
+            ``book_depth_minute`` of Binance spot and USD-M), the block 08:30-09:25 ET with its POC (aggTrades from
+            data.binance.vision; the archive is published the next day, so live the POC falls back to 1m bars and says
+            so), walls from ``book_wall_event`` (last 24 h) and open now, CoinGlass taker flow and liquidations.
+  session   asof 11:00 ET: the dump beyond the block in 09:30-10:00 ET and one row per minute of absorption state.
+  evening   asof the NYSE close (16:00 ET): the snapshot factors again and the move since the 09:30 open.
+A phase whose asof is still in the future is skipped. Every factor that cannot be computed is an empty cell with a reason
+in the ``missing`` column (never an exception). Network only through the runtime providers (``build_server()``).
+
+Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, written by
+``scripts/coinglass_live.py`` until the Hobbyist plan ends on 2027-01-08), Binance spot 1m klines and aggTrades.
+Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date and phase) and ``minutes.csv`` (one row per
+minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run); a rerun of the
+same date replaces its rows, and an unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
+The minute ``cg_taker_*_delta_usd`` lags its bar by the poll offset (about 45 s, see ``minute_taker_delta``). The
+post goes to stdout and to ``--out`` before the tables are written; a table failure exits with code 1.
+
+Daily schedule (hint only, not installed): three user timers with a New York calendar, e.g.
+  OnCalendar=Mon..Fri *-*-* 09:26:00 America/New_York   ->  --phase pre_open
+  OnCalendar=Mon..Fri *-*-* 11:02:00 America/New_York   ->  --phase session
+  OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York   ->  --phase evening
+and a next-morning backfill (``--date <yesterday>``) to replace the live 1m-bar POC with the aggTrades one.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import io
+import json
+import secrets
+import sqlite3
+import sys
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import common_helpers as cmn  # noqa: E402
+
+from tradedesk.analytics import savage_detector as sd  # noqa: E402
+from tradedesk.analytics.tradfi_offhours import ET  # noqa: E402
+from tradedesk.core.errors import ProviderError  # noqa: E402
+
+DEFAULT_DB = Path("/var/lib/tradedesk-mcp/tradedesk.sqlite")
+DEFAULT_CG = Path.home() / "private" / "data" / "coinglass" / "live"
+DEFAULT_TABLE = Path.home() / ".cache" / "tradedesk-agents" / "savage_detector"
+SYMBOL = "BTCUSDT"
+PHASES = ("pre_open", "session", "evening")
+CG_DEPTH = {"cg_spot_r05": "depth_spot_all_BTC_r0.5", "cg_spot_r1": "depth_spot_all_BTC_r1", "cg_fut_r1": "depth_futures_all_BTC_r1"}
+CG_TAKER = {"cg_taker_spot": "taker_spot_BTC", "cg_taker_fut": "taker_futures_BTC"}
+TAKER_FIELDS = ("aggregated_buy_volume_usd", "aggregated_sell_volume_usd")
+CG_LIQ = "liquidations_BTC"
+LIQ_FIELDS = ("aggregated_long_liquidation_usd", "aggregated_short_liquidation_usd")
+WINDOWS = {"1d": sd.DAY_MS, "3d": 3 * sd.DAY_MS}
+MIN_POINTS = {"1d": 360, "3d": 1080}  # a quarter of the minutes in the window (CoinGlass polls and book rows are per minute)
+BOOK_VENUES = ("binance", "binanceusdm")
+BOOK_BANDS = {"05": 0.005, "1": 0.01}
+MINUTE_COLS = ("t", "close", "ext", "new_ext", "against", "with_", "delta", "cvd", "back_in_block", "since_ext", "state")
+
+
+class Phase:
+    """Factors of one phase: ``factors`` (None = missing) and ``missing`` (group -> reason)."""
+
+    def __init__(self, asof: int) -> None:
+        self.asof = asof
+        self.factors: dict[str, Any] = {}
+        self.missing: dict[str, str] = {}
+
+    def fail(self, group: str, fields: Iterable[str], reason: str) -> None:
+        for f in fields:
+            self.factors[f] = None
+        self.missing[group] = reason
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"asof": self.asof, "factors": self.factors, "missing": self.missing}
+
+
+def reason_of(e: BaseException) -> str:
+    if isinstance(e, ProviderError):
+        return f"{e.reason}: {e.detail}"[:160] if e.detail else e.reason
+    return f"{type(e).__name__}: {e}"[:160]
+
+
+# ---------------------------------------------------------------- inputs
+
+
+class CoinGlass:
+    """CoinGlass live records by UTC day of the poll, read once per day file; untrusted data, parsed as JSON only."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._days: dict[str, list[dict[str, Any]] | None] = {}
+
+    def _day(self, day: str) -> list[dict[str, Any]] | None:
+        if day not in self._days:
+            p = self.root / f"{day}.jsonl"
+            recs: list[dict[str, Any]] | None = None
+            try:
+                # Bad bytes become U+FFFD, so a damaged line fails json.loads and is skipped instead of the whole file.
+                with p.open(encoding="utf-8", errors="replace") as fh:
+                    recs = []
+                    for line in fh:
+                        try:
+                            r = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue
+                        if isinstance(r, dict):
+                            recs.append(r)
+            except OSError:
+                recs = None
+            self._days[day] = recs
+        return self._days[day]
+
+    def records(self, start_ms: int, end_ms: int) -> tuple[list[dict[str, Any]], str | None]:
+        """Records polled in ``[start_ms, end_ms)`` and None, or ([], reason) when no day file of the span exists."""
+        d, last = datetime.fromtimestamp(start_ms / 1000, UTC).date(), datetime.fromtimestamp((end_ms - 1) / 1000, UTC).date()
+        out: list[dict[str, Any]] = []
+        found = False
+        while d <= last:
+            recs = self._day(d.isoformat())
+            if recs is not None:
+                found = True
+                out.extend(r for r in recs if isinstance(r.get("t"), int) and start_ms <= r["t"] < end_ms)
+            d += timedelta(days=1)
+        if not found:
+            return [], f"no CoinGlass live file in {self.root} for the window"
+        return out, None
+
+
+class Store:
+    """Read-only store queries; a missing or unreadable store gives a reason, not an exception."""
+
+    def __init__(self, path: Path) -> None:
+        self.con, self.reason = cmn.open_ro(path)
+        if self.con is not None:
+            self.con.execute("PRAGMA busy_timeout = 30000")
+
+    def depth_rows(self, venue: str, start_ms: int, end_ms: int) -> list[tuple[Any, ...]]:
+        assert self.con is not None
+        q = (
+            "SELECT ts, bid_05, bid_1, ask_05, ask_1, bid_view, ask_view, walls_bid, walls_ask FROM book_depth_minute"
+            " WHERE venue = ? AND symbol = ? AND ts >= ? AND ts < ? ORDER BY ts"
+        )
+        return self.con.execute(q, (venue, SYMBOL, start_ms // 1000, -(-end_ms // 1000))).fetchall()
+
+    def wall_rows(self, start_ms: int, end_ms: int) -> list[tuple[Any, ...]]:
+        assert self.con is not None
+        marks = ", ".join("?" * len(sd.WALL_VENUES))
+        q = (
+            "SELECT venue, side, price, size_max, reason, close_ms FROM book_wall_event"
+            f" WHERE venue IN ({marks}) AND symbol = ? AND close_ms >= ? AND close_ms < ?"
+        )
+        return self.con.execute(q, (*sd.WALL_VENUES, SYMBOL, start_ms, end_ms)).fetchall()
+
+    def close(self) -> None:
+        if self.con is not None:
+            self.con.close()
+
+
+# ---------------------------------------------------------------- factor groups
+
+
+def depth_factors(ph: Phase, cg: CoinGlass, store: Store) -> None:
+    asof = ph.asof
+    recs, why = cg.records(asof - 3 * sd.DAY_MS, asof)
+    for name, key in CG_DEPTH.items():
+        fields = [f"{name}_{m}_{w}" for w in WINDOWS for m in ("imb", "delta_usd")]
+        if why:
+            ph.fail(name, fields, why)
+            continue
+        t, b, a = sd.cg_depth_series(recs, key)
+        for w, ms in WINDOWS.items():
+            r = sd.depth_delta(t, b, a, asof=asof, window_ms=ms, min_points=MIN_POINTS[w])
+            ph.factors[f"{name}_imb_{w}"], ph.factors[f"{name}_delta_usd_{w}"] = r["imb"], r["delta"]
+            if r["imb"] is None:
+                ph.missing[f"{name}_{w}"] = f"{r['n']} CoinGlass polls, need {MIN_POINTS[w]}"
+    for venue in BOOK_VENUES:
+        group = f"book_{venue}"
+        fields = [f"{group}_{band}_{m}_{w}" for band in BOOK_BANDS for w in WINDOWS for m in ("imb", "delta_btc")]
+        fields += [f"walls_{venue}_open_bid", f"walls_{venue}_open_ask"]
+        if store.con is None:
+            ph.fail(group, fields, f"store {store.reason}")
+            continue
+        try:
+            rows = store.depth_rows(venue, asof - 3 * sd.DAY_MS, asof)
+        except sqlite3.Error as e:
+            ph.fail(group, fields, reason_of(e))
+            continue
+        cols = list(zip(*rows, strict=True)) if rows else [()] * 9
+        for band, frac in BOOK_BANDS.items():
+            i_b, i_a = (1, 3) if band == "05" else (2, 4)
+            bid = [x if x is not None else float("nan") for x in cols[i_b]]
+            ask = [x if x is not None else float("nan") for x in cols[i_a]]
+            bv = [x if x is not None else 0.0 for x in cols[5]]
+            av = [x if x is not None else 0.0 for x in cols[6]]
+            t, b, a = sd.book_band(list(cols[0]), bid, ask, bv, av, frac)
+            for w, ms in WINDOWS.items():
+                r = sd.depth_delta(t, b, a, asof=asof, window_ms=ms, min_points=MIN_POINTS[w])
+                ph.factors[f"{group}_{band}_imb_{w}"], ph.factors[f"{group}_{band}_delta_btc_{w}"] = r["imb"], r["delta"]
+                if r["imb"] is None:
+                    ph.missing[f"{group}_{band}_{w}"] = f"book reaches +-{frac:.1%} in {r['n']} minutes, need {MIN_POINTS[w]}"
+        last = [r for r in rows if asof - 2 * sd.MIN_MS <= int(r[0]) * 1000 < asof]
+        if last and last[-1][7] is not None and last[-1][8] is not None:
+            ph.factors[f"walls_{venue}_open_bid"], ph.factors[f"walls_{venue}_open_ask"] = int(last[-1][7]), int(last[-1][8])
+        else:
+            ph.fail(f"walls_{venue}_open", [f"walls_{venue}_open_bid", f"walls_{venue}_open_ask"], "no book row in the last 2 minutes")
+
+
+def wall_factors(ph: Phase, store: Store) -> None:
+    keys = [f"walls_{k}" for k in sd.walls_summary([], asof=ph.asof)]
+    if store.con is None:
+        ph.fail("walls_24h", keys, f"store {store.reason}")
+        return
+    try:
+        rows = store.wall_rows(ph.asof - sd.DAY_MS, ph.asof)
+    except sqlite3.Error as e:
+        ph.fail("walls_24h", keys, reason_of(e))
+        return
+    for k, v in sd.walls_summary(rows, asof=ph.asof).items():
+        ph.factors[f"walls_{k}"] = v
+
+
+def flow_factors(ph: Phase, cg: CoinGlass, block: tuple[int, int] | None) -> None:
+    asof = ph.asof
+    recs, why = cg.records(asof - sd.DAY_MS - sd.BAR4H_MS, asof)
+    spans = {"60m": (asof - sd.HOUR_MS, asof)}
+    if block:
+        spans["block"] = block
+    for name, key in CG_TAKER.items():
+        obs = sd.cg_running_obs(recs, key, TAKER_FIELDS) if not why else {}
+        for span, (a, z) in spans.items():
+            fields = [f"{name}_delta_usd_{span}", f"{name}_buy_share_{span}"]
+            w = sd.window_flow(obs, a, z, 2)
+            if why or not w["complete"] or w["values"] is None:
+                ph.fail(f"{name}_{span}", fields, why or "CoinGlass polls missing or stale at a window edge")
+                continue
+            buy, sell = w["values"]
+            ph.factors[fields[0]] = buy - sell
+            ph.factors[fields[1]] = buy / (buy + sell) if buy + sell > 0 else None
+    obs = sd.cg_running_obs(recs, CG_LIQ, LIQ_FIELDS) if not why else {}
+    for span, (a, z) in {"60m": (asof - sd.HOUR_MS, asof), "24h": (asof - sd.DAY_MS, asof)}.items():
+        fields = [f"cg_liq_long_usd_{span}", f"cg_liq_short_usd_{span}"]
+        w = sd.window_flow(obs, a, z, 2)
+        if why or not w["complete"] or w["values"] is None:
+            ph.fail(f"cg_liq_{span}", fields, why or "CoinGlass polls missing or stale at a window edge")
+            continue
+        ph.factors[fields[0]], ph.factors[fields[1]] = w["values"]
+
+
+BLOCK_FIELDS = ("block_high", "block_low", "block_poc", "block_vwap", "block_volume_btc", "block_delta_btc", "block_source")
+
+
+def block_factors(
+    ph: Phase, trades: Mapping[str, Any] | None, trades_why: str | None, k: Mapping[str, Any] | None, start: int, end: int
+) -> None:
+    b = sd.trade_block(trades, start, end) if trades is not None else None
+    source = "aggtrades_spot"
+    if b is None:
+        if trades_why is None:
+            trades_why = "no aggTrades in the block"
+        b = sd.kline_block(k, start, end) if k is not None else None
+        source = "klines_1m"
+        if b is not None:
+            ph.missing["block_poc_aggtrades"] = f"{trades_why}; POC approximated from 1m bars"
+    if b is None:
+        ph.fail("block", BLOCK_FIELDS, f"aggTrades: {trades_why}; 1m bars: none in the block")
+        return
+    ph.factors.update(
+        {
+            "block_high": b["high"],
+            "block_low": b["low"],
+            "block_poc": b["poc"],
+            "block_vwap": b["vwap"],
+            "block_volume_btc": b["volume"],
+            "block_delta_btc": b["delta"],
+            "block_source": source,
+        }
+    )
+
+
+def minute_taker_delta(obs: Mapping[int, Any], t: int) -> float | None:
+    """Taker buy - sell USD of the minute row opening at ``t``: the change of the running total between the last poll
+    at or before ``t`` and the last poll at or before ``t + 1m``, each at most 1 minute old (one missed poll gives None
+    instead of gluing several minutes into one row). Lookahead-free, so it lags the bar by the poll offset:
+    ``coinglass_live.py`` polls at about :15 of each minute, so the row covers about ``[t - 45 s, t + 15 s)``, mostly
+    the previous minute. Across a 4h reset the tail of the old bar after its last poll is lost (about 45 s)."""
+    w = sd.window_flow(obs, t, t + sd.MIN_MS, 2, max_stale_ms=sd.MIN_MS)
+    return w["values"][0] - w["values"][1] if w["complete"] and w["values"] else None
+
+
+def session_factors(ph: Phase, ck: sd.SessionClock, k: Mapping[str, Any] | None, k_why: str | None, cg: CoinGlass) -> list[dict[str, Any]]:
+    fields = (
+        "block_full_high",
+        "block_full_low",
+        "price_open",
+        "dump_side",
+        "dump_ms",
+        "dump_ext",
+        "dump_depth_pct",
+        "final_state",
+        "first_absorbed_ms",
+        "price",
+    )
+    if k is None:
+        ph.fail("dump", fields, f"1m bars: {k_why}")
+        return []
+    kb = sd.kline_block(k, ck.block_start, ck.open_at)
+    n_open = int(((k["t"] >= ck.open_at) & (k["t"] < ck.sweep_end)).sum())
+    if kb is None or n_open == 0:
+        ph.fail("dump", fields, "no 1m bars in the block or in 09:30-10:00 ET")
+        return []
+    if kb["minutes"] < 60 or n_open < 30:
+        ph.missing["klines_gaps"] = f"1m bars: {kb['minutes']}/60 in the block, {n_open}/30 in 09:30-10:00 ET"
+    i_open = k["t"] == ck.open_at
+    ph.factors.update(
+        {"block_full_high": kb["high"], "block_full_low": kb["low"], "price_open": float(k["o"][i_open][0]) if i_open.any() else None}
+    )
+    side, idx = sd.find_dump(k, ck, kb["high"], kb["low"])
+    ph.factors["dump_side"] = side
+    ph.factors["price"] = sd.price_at(k, ph.asof)
+    if side not in ("down", "up") or idx is None:
+        for f in ("dump_ms", "dump_ext", "dump_depth_pct", "final_state", "first_absorbed_ms"):
+            ph.factors[f] = None
+        return []
+    rows = sd.absorption_minutes(k, idx, ck.session_end, side, kb["high"], kb["low"], ck.open_at)
+    s = sd.session_summary(rows, side, kb["high"], kb["low"])
+    ph.factors.update(
+        {
+            "dump_ms": int(k["t"][idx]),
+            "dump_ext": s["ext"],
+            "dump_depth_pct": s["depth_pct"],
+            "final_state": s["final_state"],
+            "first_absorbed_ms": s["first_absorbed_ms"],
+        }
+    )
+    recs, why = cg.records(ck.open_at - sd.BAR4H_MS, ck.session_end)
+    obs = {name: sd.cg_running_obs(recs, key, TAKER_FIELDS) for name, key in CG_TAKER.items()} if not why else {}
+    for r in rows:
+        for name in CG_TAKER:
+            r[f"{name}_delta_usd"] = minute_taker_delta(obs.get(name, {}), r["t"])
+    if why:
+        ph.missing["minutes_cg_taker"] = why
+    return rows
+
+
+# ---------------------------------------------------------------- network inputs
+
+
+async def fetch_klines(rt: Any, start: int, end: int, now: int) -> tuple[dict[str, Any] | None, str | None]:
+    if rt is None:
+        return None, "network off (--no-net)"
+    try:
+        f = await rt.binance_spot.klines_range(SYMBOL, "1m", start, end, max_pages=2)
+    except Exception as e:  # ProviderError or anything else: the row is still written, with the reason
+        return None, reason_of(e)
+    k = sd.closed_klines(sd.parse_klines(f.data.get("rows", [])), now)
+    if not k["t"].size:
+        return None, "no closed 1m bars"
+    return k, None
+
+
+async def fetch_trades(rt: Any, start: int, end: int) -> tuple[dict[str, Any] | None, str | None]:
+    if rt is None:
+        return None, "network off (--no-net)"
+    try:
+        f = await rt.binance_aggtrades.windows("spot", SYMBOL, [(start, end)])
+    except Exception as e:  # as in fetch_klines
+        return None, reason_of(e)
+    return f.data[0], None
+
+
+# ---------------------------------------------------------------- run
+
+
+def phase_asof(ck: sd.SessionClock, phase: str) -> int:
+    return {"pre_open": ck.pre_open, "session": ck.session_end, "evening": ck.evening}[phase]
+
+
+async def collect(
+    day: date, phases: Sequence[str], now: int, rt: Any, db: Path, cg_dir: Path
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Phase records ``{phase: {"asof", "factors", "missing"}}`` and the minute rows of the session. Never raises on a
+    missing input: each factor group records its reason."""
+    ck = sd.session_clock(day)
+    cg, store = CoinGlass(cg_dir), Store(db)
+    out: dict[str, dict[str, Any]] = {}
+    minutes: list[dict[str, Any]] = []
+    try:
+        end = min(max(phase_asof(ck, p) for p in phases), now)
+        k, k_why = await fetch_klines(rt, ck.block_start, end, now)
+        for p in phases:
+            ph = Phase(phase_asof(ck, p))
+            if p == "pre_open":
+                trades, t_why = await fetch_trades(rt, ck.block_start, ck.pre_open)
+                ph.factors["price"] = sd.price_at(k, ph.asof) if k is not None else None
+                if k is None:
+                    ph.missing["price"] = f"1m bars: {k_why}"
+                block_factors(ph, trades, t_why, k, ck.block_start, ck.pre_open)
+                depth_factors(ph, cg, store)
+                wall_factors(ph, store)
+                flow_factors(ph, cg, (ck.block_start, ck.pre_open))
+            elif p == "session":
+                minutes = session_factors(ph, ck, k, k_why, cg)
+            else:
+                price = sd.price_at(k, ph.asof) if k is not None else None
+                i_open = k["t"] == ck.open_at if k is not None else None
+                p_open = float(k["o"][i_open][0]) if k is not None and i_open is not None and i_open.any() else None
+                ph.factors["price"] = price
+                ph.factors["change_from_open"] = price / p_open - 1 if price is not None and p_open else None
+                if price is None or p_open is None:
+                    ph.missing["price"] = f"1m bars: {k_why or 'no bar at 09:30 ET or at the close'}"
+                depth_factors(ph, cg, store)
+                wall_factors(ph, store)
+                flow_factors(ph, cg, None)
+            out[p] = ph.as_dict()
+    finally:
+        store.close()
+    return out, minutes
+
+
+def cell(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, float):
+        return repr(round(v, 6))
+    return str(v)
+
+
+def iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H:%M")
+
+
+def merge_csv(path: Path, rows: Sequence[Mapping[str, Any]], key: Sequence[str], *, tag: str, drop_date: str | None = None) -> None:
+    """Write ``rows`` into the CSV at ``path`` in one atomic write (``common_helpers.replace_text``), replacing the
+    existing rows with the same ``key`` values and, with ``drop_date``, every existing row of that ``date``; columns
+    are the old header plus any new column (empty in old rows). Nothing is written when there is neither a file nor a
+    row. An old file that does not parse (not UTF-8, a field over the csv limit, a row with extra fields, a header
+    without the key columns, e.g. saved from a spreadsheet with semicolons) is renamed to ``<name>.corrupt-<tag>``,
+    never deleted, and the table starts empty, with a warning on stderr."""
+    old: list[dict[str, str]] = []
+    header: list[str] = []
+    if path.exists():
+        try:
+            with path.open(encoding="utf-8", newline="") as fh:
+                rd = csv.DictReader(fh)
+                header = list(rd.fieldnames or [])
+                old = list(rd)
+            if (header and not set(key) <= set(header)) or any(None in r for r in old):
+                raise ValueError("header without the key columns or a row with extra fields")
+        except (csv.Error, ValueError) as e:  # UnicodeDecodeError is a ValueError
+            moved = path.with_name(f"{path.name}.corrupt-{tag}")
+            path.replace(moved)
+            print(f"warning: {path} unreadable ({reason_of(e)}); moved to {moved.name}, starting a new table", file=sys.stderr)
+            header, old = [], []
+    if not header and not rows:
+        return
+    new = [{c: cell(v) for c, v in r.items()} for r in rows]
+    keys = {tuple(r.get(c, "") for c in key) for r in new}
+    kept = [r for r in old if tuple(r.get(c, "") for c in key) not in keys and (drop_date is None or r.get("date") != drop_date)]
+    for r in new:
+        header += [c for c in r if c not in header]
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=header, restval="", extrasaction="ignore", lineterminator="\n")
+    w.writeheader()
+    w.writerows(kept + new)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmn.replace_text(path, buf.getvalue())
+
+
+def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, Any]], minutes: Sequence[Mapping[str, Any]]) -> None:
+    """``minutes.csv`` first, then ``factors.csv``: the phase row is the commit marker. Every row carries ``run_utc``
+    (the wall clock of this write, with seconds; not ``--now``, which a backfill repeats) and ``run_id`` (random per
+    call, so two runs in the same second still differ). A crash between the two writes leaves minute rows whose
+    ``run_id`` differs from the session row's, so the mismatch is visible."""
+    run = datetime.fromtimestamp(time.time(), UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    run_id = secrets.token_hex(4)
+    tag = f"{run.replace(':', '')}-{run_id}"
+    if "session" in phases:
+        mrows = [
+            {
+                "date": day.isoformat(),
+                "t_utc": iso(r["t"]),
+                "run_utc": run,
+                "run_id": run_id,
+                **{c: r[c] for c in MINUTE_COLS if c != "t"},
+                **{c: v for c, v in r.items() if c.startswith("cg_")},
+            }
+            for r in minutes
+        ]
+        # A rerun replaces the whole day: its dump may now start at another minute, or not at all.
+        merge_csv(table_dir / "minutes.csv", mrows, ("date", "t_utc"), tag=tag, drop_date=day.isoformat())
+    rows = []
+    for p, rec in phases.items():
+        miss = "; ".join(f"{k}: {v}" for k, v in sorted(rec["missing"].items()))
+        head = {"date": day.isoformat(), "phase": p, "asof_utc": iso(rec["asof"]), "run_utc": run, "run_id": run_id}
+        rows.append({**head, **rec["factors"], "missing": miss})
+    merge_csv(table_dir / "factors.csv", rows, ("date", "phase"), tag=tag)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--date", type=date.fromisoformat, help="NYSE session date (New York); default: today in New York")
+    p.add_argument("--phase", choices=(*PHASES, "all"), default="all")
+    p.add_argument("--out", type=Path, help="also write the post text here")
+    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--coinglass-dir", type=Path, default=DEFAULT_CG)
+    p.add_argument("--table-dir", type=Path, default=DEFAULT_TABLE)
+    p.add_argument("--no-net", action="store_true", help="no provider calls (1m bars and aggTrades become missing)")
+    p.add_argument("--now", help="ISO time with offset used as 'now' (tests and backfills)")
+    a = p.parse_args(argv)
+    now = int(datetime.fromisoformat(a.now).timestamp() * 1000) if a.now else int(time.time() * 1000)
+    day = a.date or datetime.fromtimestamp(now / 1000, ET).date()
+    if not sd.calendar_covers(day):
+        print(f"{day}: the NYSE calendar does not cover {day.year} (add its holidays to analytics/savage_detector.py), nothing to do")
+        return 0
+    if not sd.is_nyse_day(day):
+        print(f"{day}: not an NYSE trading day, nothing to do")
+        return 0
+    ck = sd.session_clock(day)
+    wanted = PHASES if a.phase == "all" else (a.phase,)
+    phases = [x for x in wanted if phase_asof(ck, x) <= now]
+    if not phases:
+        print(f"{day}: {', '.join(wanted)} not reached yet")
+        return 0
+    recs, minutes = asyncio.run(_run(day, phases, now, a))
+    # The post first: a table that cannot be written must not cost the post.
+    text = sd.post_text(day.isoformat(), recs)
+    print(text)
+    if a.out:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        cmn.replace_text(a.out, text + "\n")
+    try:
+        write_tables(a.table_dir, day, recs, minutes)
+    except Exception as e:  # OSError or anything else: report it and fail the run, the post is already out
+        print(f"tables not written to {a.table_dir}: {reason_of(e)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+async def _run(day: date, phases: Sequence[str], now: int, a: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    rt = None
+    if not a.no_net:
+        from tradedesk.server import build_server
+
+        _, rt = build_server()
+    try:
+        return await collect(day, phases, now, rt, a.db, a.coinglass_dir)
+    finally:
+        if rt is not None:
+            await rt.aclose()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

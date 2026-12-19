@@ -1,0 +1,1 @@
+- Розпізнавання мови для стрімів без субтитрів: `scripts/mac/yt_audio.sh` (Mac власника шле звук по одному) і таймер `tradedesk-stream-asr` (`scripts/yt_stream_asr.sh`: faster-whisper large-v3-turbo, 3 потоки, низький пріоритет, звук видаляється). 30 з 112 стрімів Savage не мають субтитрів.

@@ -6,6 +6,7 @@
 # or two videos at a time. One run at a time (lock), at low priority. Run every 10 min by tradedesk-stream-frames.timer.
 #   bash scripts/yt_stream_frames.sh [LIST] [DEST]
 set -euo pipefail
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"  # systemd user units do not have ~/.local/bin (uv)
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${2:-$HOME/.cache/tradedesk-agents/savage/streams}"
 LIST="${1:-$DEST/ids.txt}"

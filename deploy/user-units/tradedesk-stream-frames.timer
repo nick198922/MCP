@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: stream archive frames, every 10 minutes (one run at a time)
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

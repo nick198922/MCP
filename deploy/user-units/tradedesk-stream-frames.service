@@ -1,0 +1,11 @@
+[Unit]
+Description=tradedesk: frames and contact sheets of the stream archive videos the owner's Mac sends (scripts/yt_stream_frames.sh)
+OnFailure=tradedesk-failed@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+ExecStart=/bin/bash scripts/yt_stream_frames.sh
+TimeoutStartSec=12h
+MemoryMax=3G
+NoNewPrivileges=true

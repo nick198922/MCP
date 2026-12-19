@@ -121,6 +121,7 @@ class Runtime:
         self._tr = tr
         self._bybit_history: Any = None
         self._cryptohftdata: Any = None
+        self._binance_aggtrades: Any = None
         self.alternative_me = AlternativeMe(http("alternative_me", altme_mod.BASE_URL, rate=2, burst=4))
         self.forexfactory = ForexFactory(http("forexfactory", ff_mod.BASE_URL, rate=0.5, burst=2))
         # Cleveland Fed inflation nowcast files (collector job pm_cpi_snapshot, no tool): two ~7.7 MB files a few times a
@@ -321,6 +322,32 @@ class Runtime:
             )
         return self._cryptohftdata
 
+    @property
+    def binance_aggtrades(self) -> Any:
+        """Binance aggTrades windows from data.binance.vision with a 2-hour block cache outside git (research scripts,
+        not tools; card IDEA-20261219-savage-system, item 2). Lazy with a local import, like ``cryptohftdata``: its own
+        slow bucket and long timeout (a day file is tens to hundreds of MB)."""
+        if self._binance_aggtrades is None:
+            from .providers import binance_aggtrades as mod
+
+            s = self.settings
+            self._binance_aggtrades = mod.BinanceAggTrades(
+                Http(
+                    "binance_aggtrades",
+                    mod.BASE_URL,
+                    rate=mod.RATE_PER_SECOND,
+                    burst=mod.BURST,
+                    timeout=max(s.http_timeout, mod.TIMEOUT_S),
+                    retries=s.http_retries,
+                    backoff_base=s.http_retry_backoff,
+                    cache=self.cache,
+                    cache_scale=s.cache_scale,
+                    health=self.health,
+                    transport=self._tr.get("binance_aggtrades"),
+                )
+            )
+        return self._binance_aggtrades
+
     async def aclose(self) -> None:
         await self.deribit.http.aclose()
         await self.deribit_history.http.aclose()
@@ -334,6 +361,8 @@ class Runtime:
             await self._bybit_history.aclose()
         if self._cryptohftdata is not None:
             await self._cryptohftdata.aclose()
+        if self._binance_aggtrades is not None:
+            await self._binance_aggtrades.aclose()
         await self.alternative_me.http.aclose()
         await self.forexfactory.http.aclose()
         await self.clevelandfed.http.aclose()

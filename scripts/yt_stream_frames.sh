@@ -1,7 +1,7 @@
 #!/bin/bash
 # Frames of a batch of long videos (the Savage stream archive), as the owner's Mac sends them one by one
 # (scripts/mac/yt_videos.sh). For every listed id whose <id>.mp4 has arrived in ~/private/yt-inbox: the transcript from
-# its subtitles if missing, a frame every 8 s with repeats dropped, contact sheets and an index next to the transcript
+# its subtitles if missing, a frame every 5 s with near-repeats dropped (threshold 3: small changes of numbers on CoinGlass count; the video is deleted after, so it cannot be sampled again), contact sheets and an index next to the transcript
 # (scripts/yt_frames.py), all into DEST/<id>/; then the video is deleted and the id marked done, so the disk holds one
 # or two videos at a time. One run at a time (lock), at low priority. Run every 10 min by tradedesk-stream-frames.timer.
 #   bash scripts/yt_stream_frames.sh [LIST] [DEST]
@@ -30,7 +30,7 @@ while read -r id; do
     [[ -n "$vtt" ]] && uv run --no-project python -I scripts/yt_transcript.py "$url" --vtt "$vtt" --out "$out/transcript.md" </dev/null || true
   fi
   rm -rf "$out/frames"
-  args=(--cache "$IN" --every 8 --max 900 --out "$out/frames")
+  args=(--cache "$IN" --every 5 --max 1500 --threshold 3 --out "$out/frames")
   [[ -s "$out/transcript.md" ]] && args+=(--transcript "$out/transcript.md")
   echo "$(date '+%F %T') frames $id"
   if nice -n 15 ionice -c 3 uv run --no-project --with 'yt-dlp[default]' --with imageio-ffmpeg --with pillow \

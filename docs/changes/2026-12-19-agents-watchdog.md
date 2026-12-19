@@ -1,0 +1,1 @@
+- Сторож пам'яті агентів `tradedesk-agents-watchdog` (кожні 5 хв, `scripts/agents_watchdog.sh`, без Claude). Якщо сервіс агентів стоїть біля MemoryHigh і чекає на пам'ять (cgroup `memory.pressure` full ≥ 10 

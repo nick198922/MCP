@@ -1,0 +1,10 @@
+[Unit]
+Description=tradedesk: watchdog of the agents' service memory; stops leftovers that hold it over MemoryHigh (scripts/agents_watchdog.sh)
+OnFailure=tradedesk-failed@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tradedesk/tradedesk-mcp
+Environment=TRADEDESK_AGENTS_USER=tdagent
+ExecStart=/bin/bash scripts/agents_watchdog.sh
+TimeoutStartSec=2min

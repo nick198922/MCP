@@ -18,9 +18,10 @@ in the ``missing`` column (never an exception). Network only through the runtime
 Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, written by
 ``scripts/coinglass_live.py`` until the Hobbyist plan ends on 2027-01-08), Binance spot 1m klines and aggTrades.
 Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date and phase) and ``minutes.csv`` (one row per
-minute after the dump, written first; ``run_utc`` ties both to one run); a rerun of the same date replaces its rows.
+minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run); a rerun of the
+same date replaces its rows, and an unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
 The minute ``cg_taker_*_delta_usd`` lags its bar by the poll offset (about 45 s, see ``minute_taker_delta``). The
-post goes to stdout and to ``--out``.
+post goes to stdout and to ``--out`` before the tables are written; a table failure exits with code 1.
 
 Daily schedule (hint only, not installed): three user timers with a New York calendar, e.g.
   OnCalendar=Mon..Fri *-*-* 09:26:00 America/New_York   ->  --phase pre_open
@@ -36,6 +37,7 @@ import asyncio
 import csv
 import io
 import json
+import secrets
 import sqlite3
 import sys
 import time
@@ -444,19 +446,29 @@ def iso(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H:%M")
 
 
-def merge_csv(path: Path, rows: Sequence[Mapping[str, Any]], key: Sequence[str], *, drop_date: str | None = None) -> None:
+def merge_csv(path: Path, rows: Sequence[Mapping[str, Any]], key: Sequence[str], *, tag: str, drop_date: str | None = None) -> None:
     """Write ``rows`` into the CSV at ``path`` in one atomic write (``common_helpers.replace_text``), replacing the
     existing rows with the same ``key`` values and, with ``drop_date``, every existing row of that ``date``; columns
     are the old header plus any new column (empty in old rows). Nothing is written when there is neither a file nor a
-    row."""
+    row. An old file that does not parse (not UTF-8, a field over the csv limit, a row with extra fields, a header
+    without the key columns, e.g. saved from a spreadsheet with semicolons) is renamed to ``<name>.corrupt-<tag>``,
+    never deleted, and the table starts empty, with a warning on stderr."""
     old: list[dict[str, str]] = []
     header: list[str] = []
     if path.exists():
-        with path.open(newline="") as fh:
-            rd = csv.DictReader(fh)
-            header = list(rd.fieldnames or [])
-            old = list(rd)
-    elif not rows:
+        try:
+            with path.open(encoding="utf-8", newline="") as fh:
+                rd = csv.DictReader(fh)
+                header = list(rd.fieldnames or [])
+                old = list(rd)
+            if (header and not set(key) <= set(header)) or any(None in r for r in old):
+                raise ValueError("header without the key columns or a row with extra fields")
+        except (csv.Error, ValueError) as e:  # UnicodeDecodeError is a ValueError
+            moved = path.with_name(f"{path.name}.corrupt-{tag}")
+            path.replace(moved)
+            print(f"warning: {path} unreadable ({reason_of(e)}); moved to {moved.name}, starting a new table", file=sys.stderr)
+            header, old = [], []
+    if not header and not rows:
         return
     new = [{c: cell(v) for c, v in r.items()} for r in rows]
     keys = {tuple(r.get(c, "") for c in key) for r in new}
@@ -464,37 +476,41 @@ def merge_csv(path: Path, rows: Sequence[Mapping[str, Any]], key: Sequence[str],
     for r in new:
         header += [c for c in r if c not in header]
     buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=header, restval="", lineterminator="\n")
+    w = csv.DictWriter(buf, fieldnames=header, restval="", extrasaction="ignore", lineterminator="\n")
     w.writeheader()
     w.writerows(kept + new)
     path.parent.mkdir(parents=True, exist_ok=True)
     cmn.replace_text(path, buf.getvalue())
 
 
-def write_tables(
-    table_dir: Path, day: date, phases: Mapping[str, Mapping[str, Any]], minutes: Sequence[Mapping[str, Any]], run_ms: int
-) -> None:
-    """``minutes.csv`` first, then ``factors.csv``: the phase row is the commit marker. A crash between the two writes
-    leaves minute rows whose ``run_utc`` differs from the session row's, so the mismatch is visible."""
-    run = iso(run_ms)
+def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, Any]], minutes: Sequence[Mapping[str, Any]]) -> None:
+    """``minutes.csv`` first, then ``factors.csv``: the phase row is the commit marker. Every row carries ``run_utc``
+    (the wall clock of this write, with seconds; not ``--now``, which a backfill repeats) and ``run_id`` (random per
+    call, so two runs in the same second still differ). A crash between the two writes leaves minute rows whose
+    ``run_id`` differs from the session row's, so the mismatch is visible."""
+    run = datetime.fromtimestamp(time.time(), UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    run_id = secrets.token_hex(4)
+    tag = f"{run.replace(':', '')}-{run_id}"
     if "session" in phases:
         mrows = [
             {
                 "date": day.isoformat(),
                 "t_utc": iso(r["t"]),
                 "run_utc": run,
+                "run_id": run_id,
                 **{c: r[c] for c in MINUTE_COLS if c != "t"},
                 **{c: v for c, v in r.items() if c.startswith("cg_")},
             }
             for r in minutes
         ]
         # A rerun replaces the whole day: its dump may now start at another minute, or not at all.
-        merge_csv(table_dir / "minutes.csv", mrows, ("date", "t_utc"), drop_date=day.isoformat())
+        merge_csv(table_dir / "minutes.csv", mrows, ("date", "t_utc"), tag=tag, drop_date=day.isoformat())
     rows = []
     for p, rec in phases.items():
         miss = "; ".join(f"{k}: {v}" for k, v in sorted(rec["missing"].items()))
-        rows.append({"date": day.isoformat(), "phase": p, "asof_utc": iso(rec["asof"]), "run_utc": run, **rec["factors"], "missing": miss})
-    merge_csv(table_dir / "factors.csv", rows, ("date", "phase"))
+        head = {"date": day.isoformat(), "phase": p, "asof_utc": iso(rec["asof"]), "run_utc": run, "run_id": run_id}
+        rows.append({**head, **rec["factors"], "missing": miss})
+    merge_csv(table_dir / "factors.csv", rows, ("date", "phase"), tag=tag)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -523,12 +539,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{day}: {', '.join(wanted)} not reached yet")
         return 0
     recs, minutes = asyncio.run(_run(day, phases, now, a))
-    write_tables(a.table_dir, day, recs, minutes, now)
+    # The post first: a table that cannot be written must not cost the post.
     text = sd.post_text(day.isoformat(), recs)
     print(text)
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         cmn.replace_text(a.out, text + "\n")
+    try:
+        write_tables(a.table_dir, day, recs, minutes)
+    except Exception as e:  # OSError or anything else: report it and fail the run, the post is already out
+        print(f"tables not written to {a.table_dir}: {reason_of(e)}", file=sys.stderr)
+        return 1
     return 0
 
 

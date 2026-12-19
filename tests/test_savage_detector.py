@@ -319,7 +319,7 @@ def test_provider_failure_and_missing_inputs_give_nulls_with_reasons(tmp_path: P
     assert "rate_limited" in pre["price"] and "data_unavailable" in pre["block"]
     assert "no CoinGlass live file" in pre["cg_spot_r1"] and "store missing" in pre["book_binance"] and "store missing" in pre["walls_24h"]
     assert "rate_limited" in phases["session"]["missing"]["dump"]
-    det.write_tables(tmp_path / "t", DAY, phases, minutes, now)
+    det.write_tables(tmp_path / "t", DAY, phases, minutes)
     with (tmp_path / "t" / "factors.csv").open() as fh:
         rows = list(csv.DictReader(fh))
     assert [r["phase"] for r in rows] == list(det.PHASES)
@@ -393,13 +393,13 @@ def test_collect_happy_path_and_rerun_replaces_rows(tmp_path: Path) -> None:
     assert len(minutes) == 90 and minutes[0]["cg_taker_spot_delta_usd"] == pytest.approx(1.0)
     assert eve["price"] == 99.8 and eve["change_from_open"] == pytest.approx(99.8 / 100 - 1)
     for _ in range(2):  # a rerun of the same date replaces its rows
-        det.write_tables(tmp_path / "t", DAY, phases, minutes, now)
+        det.write_tables(tmp_path / "t", DAY, phases, minutes)
     with (tmp_path / "t" / "factors.csv").open() as fh:
         assert len(list(csv.DictReader(fh))) == 3
     with (tmp_path / "t" / "minutes.csv").open() as fh:
         mrows = list(csv.DictReader(fh))
     assert len(mrows) == 90 and mrows[4]["state"] == "absorbed" and mrows[0]["new_ext"] == "1"
-    det.write_tables(tmp_path / "t", DAY, {"session": {**phases["session"]}}, [], now)  # rerun without a dump
+    det.write_tables(tmp_path / "t", DAY, {"session": {**phases["session"]}}, [])  # rerun without a dump
     with (tmp_path / "t" / "minutes.csv").open() as fh:
         assert list(csv.DictReader(fh)) == []
 
@@ -421,13 +421,18 @@ def test_write_tables_writes_minutes_before_factors_and_tags_the_run(tmp_path: P
     now = CK.evening + sd.HOUR_MS
     phases, minutes = asyncio.run(det.collect(DAY, ["session"], now, rt, tmp_path / "s.sqlite", tmp_path / "cg"))
     table = tmp_path / "t"
-    det.write_tables(table, DAY, phases, minutes, now)
+    # Both runs in the same wall-clock second and with the same --now (the critic's probe: one run_utc for both).
+    wall = utc_ms(2026, 12, 19, 10, 2, 5) / 1000 + 0.25
+    monkeypatch.setattr(det.time, "time", lambda: wall)
+    det.write_tables(table, DAY, phases, minutes)
 
     def read(name: str) -> list[dict]:
         with (table / name).open() as fh:
             return list(csv.DictReader(fh))
 
-    assert {r["run_utc"] for r in read("minutes.csv")} == {read("factors.csv")[0]["run_utc"]} == {det.iso(now)}
+    first = read("factors.csv")[0]
+    assert first["run_utc"] == "2026-12-19T10:02:05"  # the wall clock with seconds, not --now (2026-12-18 22:00)
+    assert {(r["run_utc"], r["run_id"]) for r in read("minutes.csv")} == {(first["run_utc"], first["run_id"])}
     written: list[str] = []
     real = det.cmn.replace_text
 
@@ -438,13 +443,66 @@ def test_write_tables_writes_minutes_before_factors_and_tags_the_run(tmp_path: P
         real(path, text)
 
     monkeypatch.setattr(det.cmn, "replace_text", crash_on_second)
-    later = now + sd.HOUR_MS
     with pytest.raises(OSError):
-        det.write_tables(table, DAY, phases, minutes, later)
+        det.write_tables(table, DAY, phases, minutes)
     assert written == ["minutes.csv", "factors.csv"]
-    # The crash left new minutes and the old phase row: the mismatch shows in run_utc.
-    assert {r["run_utc"] for r in read("minutes.csv")} == {det.iso(later)} and read("factors.csv")[0]["run_utc"] == det.iso(now)
+    # The crash left new minutes and the old phase row: run_utc is the same second, run_id shows the mismatch.
+    m_ids = {r["run_id"] for r in read("minutes.csv")}
+    assert len(m_ids) == 1 and m_ids != {first["run_id"]} and read("factors.csv")[0]["run_id"] == first["run_id"]
     assert len(read("minutes.csv")) == 90  # one write replaced the day: no duplicates, no empty interval
+
+
+# A table the owner saved from Excel / LibreOffice, or a disk error: the run must still post and keep the old file.
+CORRUPT = {
+    "non_utf8": lambda hdr: hdr + b"2026-12-17,x\xff\n",
+    "extra_field": lambda hdr: hdr + b"2026-12-17,x,extra\n",
+    "huge_field": lambda hdr: hdr + b"2026-12-17," + b"x" * 200_000 + b"\n",
+    "semicolons": lambda hdr: hdr.replace(b",", b";") + b"2026-12-17;x\n",
+}
+
+
+def offline_args(tmp_path: Path) -> list[str]:
+    return [
+        "--date",
+        "2026-12-18",
+        "--no-net",
+        "--now",
+        "2026-12-18T22:00:00+00:00",
+        "--db",
+        str(tmp_path / "none.sqlite"),
+        "--coinglass-dir",
+        str(tmp_path / "cg"),
+        "--table-dir",
+        str(tmp_path / "t"),
+        "--out",
+        str(tmp_path / "post.txt"),
+    ]
+
+
+@pytest.mark.parametrize("name", ["factors.csv", "minutes.csv"])
+@pytest.mark.parametrize("variant", sorted(CORRUPT))
+def test_main_moves_a_corrupted_table_aside_and_still_posts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, variant: str
+) -> None:
+    table = tmp_path / "t"
+    table.mkdir()
+    bad = CORRUPT[variant](b"date,phase\n" if name == "factors.csv" else b"date,t_utc\n")
+    (table / name).write_bytes(bad)
+    assert det.main(offline_args(tmp_path)) == 0
+    assert "Без даних" in (tmp_path / "post.txt").read_text()
+    moved = list(table.glob(f"{name}.corrupt-*"))
+    assert len(moved) == 1 and moved[0].read_bytes() == bad  # renamed, never deleted
+    assert "unreadable" in capsys.readouterr().err
+    with (table / "factors.csv").open() as fh:
+        assert [r["phase"] for r in csv.DictReader(fh)] == list(det.PHASES)
+
+
+def test_main_posts_first_and_returns_1_when_the_tables_cannot_be_written(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "t").write_text("a file where the table directory should be")
+    assert det.main(offline_args(tmp_path)) == 1
+    assert "Без даних" in (tmp_path / "post.txt").read_text()
+    out = capsys.readouterr()
+    assert "Без даних" in out.out and "tables not written" in out.err
 
 
 def test_calendar_2027_and_years_it_does_not_cover(capsys: pytest.CaptureFixture[str]) -> None:

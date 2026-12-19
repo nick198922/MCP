@@ -4,6 +4,8 @@ item 6). Read-only: no orders, no keys; descriptive, not a signal (the mechanica
     uv run python scripts/savage_detector.py                          # every phase of today (New York date) already past
     uv run python scripts/savage_detector.py --phase pre_open         # 09:25 ET = 15:25 UTC+1 in winter
     uv run python scripts/savage_detector.py --date 2026-12-18 --out /tmp/post.txt   # backfill a past session
+    uv run python scripts/savage_detector.py --phase session --live --telegram       # what the timers run
+    uv run python scripts/savage_detector.py --previous                              # next-morning backfill
 
 Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents every factor):
   pre_open  asof 09:25 ET: liquidity delta at +-0.5 / 1 % over 1 and 3 days (CoinGlass spot / futures depth, our
@@ -15,19 +17,24 @@ Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents 
 A phase whose asof is still in the future is skipped. Every factor that cannot be computed is an empty cell with a reason
 in the ``missing`` column (never an exception). Network only through the runtime providers (``build_server()``).
 
-Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, written by
-``scripts/coinglass_live.py`` until the Hobbyist plan ends on 2027-01-08), Binance spot 1m klines and aggTrades.
-Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date and phase) and ``minutes.csv`` (one row per
-minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run); a rerun of the
-same date replaces its rows, and an unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
+Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, default $TRADEDESK_COINGLASS_LIVE_DIR,
+else the collector's directory under /home/tradedesk; written by ``scripts/coinglass_live.py`` until the Hobbyist plan
+ends on 2027-01-08), Binance spot 1m klines and aggTrades.
+Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date, phase and ``run_kind``) and ``minutes.csv``
+(one row per minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run).
+``run_kind`` is ``live`` when the run comes within ``LIVE_LAG_MS`` of the phase's asof, else ``backfill``: the next-morning
+backfill (aggTrades POC) does not overwrite the live snapshot the post showed. A rerun of the same date and kind replaces
+its rows; ``minutes.csv`` keeps the latest session run of the day that has minute rows (a backfill without any, e.g.
+after a failed 1m-bar fetch, leaves them; match their ``run_id`` to the session row). An
+unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
 The minute ``cg_taker_*_delta_usd`` lags its bar by the poll offset (about 45 s, see ``minute_taker_delta``). The
-post goes to stdout and to ``--out`` before the tables are written; a table failure exits with code 1.
+post goes to stdout, to ``--out`` and with ``--telegram`` to the group's ``agents`` topic (``scripts/tg_send.py``)
+before the tables are written; a table failure exits with code 1, a failed Telegram send with code 3.
 
-Daily schedule (hint only, not installed): three user timers with a New York calendar, e.g.
-  OnCalendar=Mon..Fri *-*-* 09:26:00 America/New_York   ->  --phase pre_open
-  OnCalendar=Mon..Fri *-*-* 11:02:00 America/New_York   ->  --phase session
-  OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York   ->  --phase evening
-and a next-morning backfill (``--date <yesterday>``) to replace the live 1m-bar POC with the aggTrades one.
+Daily schedule: user timers in deploy/user-units/tradedesk-savage-detector-*.timer (New York calendar): 09:26 pre_open,
+11:02 session, 13:05 and 16:05 evening (on a normal day the close is not reached at 13:05; on an early-close day
+``--live`` skips the 16:05 run, 3 h after the close), and ``--previous`` at 08:00 New York to replace the live 1m-bar
+POC with the aggTrades one.
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ import asyncio
 import csv
 import io
 import json
+import os
 import secrets
 import sqlite3
 import sys
@@ -56,7 +64,11 @@ from tradedesk.analytics.tradfi_offhours import ET  # noqa: E402
 from tradedesk.core.errors import ProviderError  # noqa: E402
 
 DEFAULT_DB = Path("/var/lib/tradedesk-mcp/tradedesk.sqlite")
-DEFAULT_CG = Path.home() / "private" / "data" / "coinglass" / "live"
+CG_ENV = "TRADEDESK_COINGLASS_LIVE_DIR"
+# The collector (tradedesk-coinglass-live, user tradedesk) writes here; a fixed path, so another user's run does not
+# look in its own home.
+DEFAULT_CG = Path("/home/tradedesk/private/data/coinglass/live")
+LIVE_LAG_MS = 30 * 60_000  # a run this close to a phase's asof is the live snapshot; later it is a backfill
 DEFAULT_TABLE = Path.home() / ".cache" / "tradedesk-agents" / "savage_detector"
 SYMBOL = "BTCUSDT"
 PHASES = ("pre_open", "session", "evening")
@@ -378,9 +390,9 @@ async def fetch_trades(rt: Any, start: int, end: int) -> tuple[dict[str, Any] | 
         return None, "network off (--no-net)"
     try:
         f = await rt.binance_aggtrades.windows("spot", SYMBOL, [(start, end)])
+        return f.data[0], None  # one dict per window by contract; an empty list is a reason, not a crash
     except Exception as e:  # as in fetch_klines
         return None, reason_of(e)
-    return f.data[0], None
 
 
 # ---------------------------------------------------------------- run
@@ -388,6 +400,21 @@ async def fetch_trades(rt: Any, start: int, end: int) -> tuple[dict[str, Any] | 
 
 def phase_asof(ck: sd.SessionClock, phase: str) -> int:
     return {"pre_open": ck.pre_open, "session": ck.session_end, "evening": ck.evening}[phase]
+
+
+def run_kind(asof: int, now: int) -> str:
+    """'live' for a run within ``LIVE_LAG_MS`` after the phase's asof (the snapshot a post showed), else 'backfill'."""
+    return "live" if now - asof <= LIVE_LAG_MS else "backfill"
+
+
+def previous_session(today: date) -> date | None:
+    """The last NYSE day strictly before ``today`` (New York date), None when the calendar ends first."""
+    d = today - timedelta(days=1)
+    for _ in range(10):  # the longest closure (weekend plus holidays) is far shorter
+        if sd.is_nyse_day(d):
+            return d
+        d -= timedelta(days=1)
+    return None
 
 
 async def collect(
@@ -426,7 +453,7 @@ async def collect(
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, None)
-            out[p] = ph.as_dict()
+            out[p] = {**ph.as_dict(), "run_kind": run_kind(ph.asof, now)}
     finally:
         store.close()
     return out, minutes
@@ -446,22 +473,31 @@ def iso(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H:%M")
 
 
-def merge_csv(path: Path, rows: Sequence[Mapping[str, Any]], key: Sequence[str], *, tag: str, drop_date: str | None = None) -> None:
-    """Write ``rows`` into the CSV at ``path`` in one atomic write (``common_helpers.replace_text``), replacing the
-    existing rows with the same ``key`` values and, with ``drop_date``, every existing row of that ``date``; columns
-    are the old header plus any new column (empty in old rows). Nothing is written when there is neither a file nor a
-    row. An old file that does not parse (not UTF-8, a field over the csv limit, a row with extra fields, a header
-    without the key columns, e.g. saved from a spreadsheet with semicolons) is renamed to ``<name>.corrupt-<tag>``,
-    never deleted, and the table starts empty, with a warning on stderr."""
+def merge_csv(
+    path: Path,
+    rows: Sequence[Mapping[str, Any]],
+    key: Sequence[str],
+    *,
+    tag: str,
+    drop_date: str | None = None,
+    added_key: Sequence[str] = (),
+) -> None:
+    """Write ``rows`` into the CSV at ``path`` in one atomic UTF-8 write (``common_helpers.replace_text``), replacing
+    the existing rows with the same ``key`` values and, with ``drop_date``, every existing row of that ``date``; columns
+    are the old header plus any new column (empty in old rows). ``added_key``: key columns a table from an older version
+    may lack (its rows then have them empty and are kept). Nothing is written when there is neither a file nor a row. A
+    UTF-8 BOM (Excel "CSV UTF-8") is accepted. An old file that does not parse (not UTF-8, a field over the csv limit, a
+    row with extra fields, a header without the key columns, e.g. saved from a spreadsheet with semicolons) is renamed to
+    ``<name>.corrupt-<tag>``, never deleted, and the table starts empty, with a warning on stderr."""
     old: list[dict[str, str]] = []
     header: list[str] = []
     if path.exists():
         try:
-            with path.open(encoding="utf-8", newline="") as fh:
+            with path.open(encoding="utf-8-sig", newline="") as fh:
                 rd = csv.DictReader(fh)
                 header = list(rd.fieldnames or [])
                 old = list(rd)
-            if (header and not set(key) <= set(header)) or any(None in r for r in old):
+            if (header and not set(key) - set(added_key) <= set(header)) or any(None in r for r in old):
                 raise ValueError("header without the key columns or a row with extra fields")
         except (csv.Error, ValueError) as e:  # UnicodeDecodeError is a ValueError
             moved = path.with_name(f"{path.name}.corrupt-{tag}")
@@ -480,7 +516,7 @@ def merge_csv(path: Path, rows: Sequence[Mapping[str, Any]], key: Sequence[str],
     w.writeheader()
     w.writerows(kept + new)
     path.parent.mkdir(parents=True, exist_ok=True)
-    cmn.replace_text(path, buf.getvalue())
+    cmn.replace_text(path, buf.getvalue(), encoding="utf-8")
 
 
 def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, Any]], minutes: Sequence[Mapping[str, Any]]) -> None:
@@ -503,31 +539,43 @@ def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, A
             }
             for r in minutes
         ]
-        # A rerun replaces the whole day: its dump may now start at another minute, or not at all.
-        merge_csv(table_dir / "minutes.csv", mrows, ("date", "t_utc"), tag=tag, drop_date=day.isoformat())
+        # A rerun replaces the whole day: its dump may now start at another minute, or not at all. A backfill without
+        # minute rows (failed 1m-bar fetch, or no dump found) keeps the day's rows: the live ones cannot be rebuilt
+        # (review 2026-12-20, item 1).
+        keep = phases["session"].get("run_kind") == "backfill" and not mrows
+        merge_csv(table_dir / "minutes.csv", mrows, ("date", "t_utc"), tag=tag, drop_date=None if keep else day.isoformat())
     rows = []
     for p, rec in phases.items():
         miss = "; ".join(f"{k}: {v}" for k, v in sorted(rec["missing"].items()))
-        head = {"date": day.isoformat(), "phase": p, "asof_utc": iso(rec["asof"]), "run_utc": run, "run_id": run_id}
-        rows.append({**head, **rec["factors"], "missing": miss})
-    merge_csv(table_dir / "factors.csv", rows, ("date", "phase"), tag=tag)
+        head = {"date": day.isoformat(), "phase": p, "run_kind": rec["run_kind"], "asof_utc": iso(rec["asof"])}
+        rows.append({**head, "run_utc": run, "run_id": run_id, **rec["factors"], "missing": miss})
+    # The live snapshot and the backfill are separate rows (review item 10); slice-1 tables have no run_kind column.
+    merge_csv(table_dir / "factors.csv", rows, ("date", "phase", "run_kind"), tag=tag, added_key=("run_kind",))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--date", type=date.fromisoformat, help="NYSE session date (New York); default: today in New York")
+    when = p.add_mutually_exclusive_group()
+    when.add_argument("--date", type=date.fromisoformat, help="NYSE session date (New York); default: today in New York")
+    when.add_argument("--previous", action="store_true", help="the last NYSE session before today in New York (backfill)")
     p.add_argument("--phase", choices=(*PHASES, "all"), default="all")
+    p.add_argument("--live", action="store_true", help=f"skip phases whose asof is over {LIVE_LAG_MS // 60_000} min ago (timers)")
     p.add_argument("--out", type=Path, help="also write the post text here")
+    p.add_argument("--telegram", action="store_true", help="also send the post to the Telegram group (topic agents)")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
-    p.add_argument("--coinglass-dir", type=Path, default=DEFAULT_CG)
+    p.add_argument(
+        "--coinglass-dir", type=Path, default=Path(os.environ.get(CG_ENV) or DEFAULT_CG), help=f"default ${CG_ENV} or {DEFAULT_CG}"
+    )
     p.add_argument("--table-dir", type=Path, default=DEFAULT_TABLE)
     p.add_argument("--no-net", action="store_true", help="no provider calls (1m bars and aggTrades become missing)")
     p.add_argument("--now", help="ISO time with offset used as 'now' (tests and backfills)")
     a = p.parse_args(argv)
     now = int(datetime.fromisoformat(a.now).timestamp() * 1000) if a.now else int(time.time() * 1000)
-    day = a.date or datetime.fromtimestamp(now / 1000, ET).date()
-    if not sd.calendar_covers(day):
-        print(f"{day}: the NYSE calendar does not cover {day.year} (add its holidays to analytics/savage_detector.py), nothing to do")
+    today = datetime.fromtimestamp(now / 1000, ET).date()
+    day = a.date or (previous_session(today) if a.previous else today)
+    if day is None or not sd.calendar_covers(day):
+        year = day.year if day is not None else today.year
+        print(f"{day or today}: календар NYSE не покриває {year} (додати свята в analytics/savage_detector.py), нічого не роблю")
         return 0
     if not sd.is_nyse_day(day):
         print(f"{day}: not an NYSE trading day, nothing to do")
@@ -535,8 +583,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ck = sd.session_clock(day)
     wanted = PHASES if a.phase == "all" else (a.phase,)
     phases = [x for x in wanted if phase_asof(ck, x) <= now]
+    if a.live:
+        late = [x for x in phases if run_kind(phase_asof(ck, x), now) != "live"]
+        if late:
+            print(f"{day}: {', '.join(late)} past by more than {LIVE_LAG_MS // 60_000} min, skipped (--live; the backfill covers it)")
+        phases = [x for x in phases if x not in late]
     if not phases:
-        print(f"{day}: {', '.join(wanted)} not reached yet")
+        print(f"{day}: {', '.join(wanted)} not reached yet or skipped")
         return 0
     recs, minutes = asyncio.run(_run(day, phases, now, a))
     # The post first: a table that cannot be written must not cost the post.
@@ -545,12 +598,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         cmn.replace_text(a.out, text + "\n")
+    sent = True
+    if a.telegram:
+        from tg_send import md_to_html, send  # noqa: PLC0415 - only the timer runs need it
+
+        try:
+            sent = send(md_to_html(text), topic="agents", silent=True)
+        except Exception as e:  # e.g. an OSError rewriting the settings file: the tables still get written
+            print(f"telegram send failed: {reason_of(e)}", file=sys.stderr)
+            sent = False
     try:
         write_tables(a.table_dir, day, recs, minutes)
     except Exception as e:  # OSError or anything else: report it and fail the run, the post is already out
         print(f"tables not written to {a.table_dir}: {reason_of(e)}", file=sys.stderr)
         return 1
-    return 0
+    return 0 if sent else 3
 
 
 async def _run(day: date, phases: Sequence[str], now: int, a: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:

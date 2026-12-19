@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: Savage detector pre-open snapshot (asof 09:25 New York), NYSE weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:26:00 America/New_York
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -498,7 +498,7 @@ def post_text(day: str, phases: Mapping[str, Mapping[str, Any]]) -> str:
             absorbed = f.get("first_absorbed_ms")
             lines.append(
                 f"Сесія: винос {word} о {clock_label(f['dump_ms'])} до {_px(f.get('dump_ext'))} ({_pct(f.get('dump_depth_pct'))} за край блоку);"
-                f" стан на {clock_label(ses['asof'])}: {f.get('final_state')}"
+                f" стан на {clock_label(ses['asof'])}: {_num(f.get('final_state'))}"
                 + (f", поглинання з {clock_label(absorbed)}" if absorbed else "")
                 + f"; ціна {_px(f.get('price'))}."
             )
@@ -517,6 +517,7 @@ def post_text(day: str, phases: Mapping[str, Mapping[str, Any]]) -> str:
 
 
 def _num(x: Any) -> str:
+    """The shared null formatter of the post: a dash, never 'None'."""
     return "—" if x is None else str(x)
 
 

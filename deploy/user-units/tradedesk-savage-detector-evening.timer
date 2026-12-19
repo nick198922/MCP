@@ -1,0 +1,12 @@
+[Unit]
+Description=tradedesk: Savage detector evening snapshot at the NYSE close (13:00 on early-close days, else 16:00 New York)
+
+[Timer]
+# Both fire every weekday: at 13:05 a normal day's close is not reached yet (no post); on an early-close day the
+# 16:05 run is past --live's 30 minutes (no post). So each day posts once.
+OnCalendar=Mon..Fri *-*-* 13:05:00 America/New_York
+OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

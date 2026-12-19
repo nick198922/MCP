@@ -11,7 +11,7 @@ import json
 import math
 import sqlite3
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -175,7 +175,8 @@ def test_kline_and_trade_block() -> None:
     b = sd.kline_block(k, t0, t0 + 2 * MIN, tick=1.0)
     assert (b["high"], b["low"], b["minutes"]) == (105.0, 95.0, 2)
     assert b["delta"] == pytest.approx((14 - 10) + (20 - 30))
-    assert 101 <= b["poc"] <= 104  # the 30-unit bar spreads over 101..104
+    # Levels 101..104 hold 10/11 + 30/4 each, the rest 10/11: the first of the tied top levels, mid 101.5.
+    assert b["poc"] == 101.5
     assert sd.kline_block(k, t0 + 5 * MIN, t0 + 6 * MIN) is None
     trades = {
         "ts_ms": np.array([t0 + 1, t0 + 2, t0 + 3, t0 + 4, CK.pre_open]),
@@ -399,7 +400,8 @@ def test_collect_happy_path_and_rerun_replaces_rows(tmp_path: Path) -> None:
     with (tmp_path / "t" / "minutes.csv").open() as fh:
         mrows = list(csv.DictReader(fh))
     assert len(mrows) == 90 and mrows[4]["state"] == "absorbed" and mrows[0]["new_ext"] == "1"
-    det.write_tables(tmp_path / "t", DAY, {"session": {**phases["session"]}}, [])  # rerun without a dump
+    # A live rerun without a dump clears the day (a backfill without one keeps it: see the test below on review item 1).
+    det.write_tables(tmp_path / "t", DAY, {"session": {**phases["session"], "run_kind": "live"}}, [])
     with (tmp_path / "t" / "minutes.csv").open() as fh:
         assert list(csv.DictReader(fh)) == []
 
@@ -436,11 +438,11 @@ def test_write_tables_writes_minutes_before_factors_and_tags_the_run(tmp_path: P
     written: list[str] = []
     real = det.cmn.replace_text
 
-    def crash_on_second(path: Path, text: str) -> None:
+    def crash_on_second(path: Path, text: str, **kw: str) -> None:
         written.append(path.name)
         if len(written) == 2:
             raise OSError("disk gone")
-        real(path, text)
+        real(path, text, **kw)
 
     monkeypatch.setattr(det.cmn, "replace_text", crash_on_second)
     with pytest.raises(OSError):
@@ -513,7 +515,64 @@ def test_calendar_2027_and_years_it_does_not_cover(capsys: pytest.CaptureFixture
     assert sd.session_clock(date(2027, 12, 23)).evening == utc_ms(2027, 12, 23, 21, 0)  # no early close in 2027
     assert not sd.calendar_covers(date(2028, 1, 3)) and not sd.is_nyse_day(date(2028, 1, 3))
     assert det.main(["--date", "2028-01-03", "--no-net"]) == 0
-    assert "does not cover 2028" in capsys.readouterr().out
+    assert "календар NYSE не покриває 2028" in capsys.readouterr().out
+
+
+def nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """n-th ``weekday`` (Mon=0) of the month; n=-1 is the last."""
+    if n > 0:
+        d = date(year, month, 1)
+        return d + timedelta(days=(weekday - d.weekday()) % 7 + 7 * (n - 1))
+    d = date(year, month + 1, 1) - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def easter(year: int) -> date:
+    """Gregorian Easter Sunday (anonymous Gregorian algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l_ = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l_) // 451
+    month = (h + l_ - 7 * m + 114) // 31
+    return date(year, month, (h + l_ - 7 * m + 114) % 31 + 1)
+
+
+def nyse_rules(year: int) -> tuple[set[date], set[date]]:
+    """(holidays, early closes) of a year by the NYSE rules: a fixed-date holiday on a Saturday moves to Friday and on a
+    Sunday to Monday, except New Year's Day on a Saturday (not moved: NYSE rule 7.2); early closes 13:00 ET on the day
+    after Thanksgiving and on 3 July / 24 December when they are weekdays and not holidays."""
+
+    def observed(d: date) -> date:
+        return d - timedelta(days=1) if d.weekday() == 5 else d + timedelta(days=1) if d.weekday() == 6 else d
+
+    hol = {
+        nth_weekday(year, 1, 0, 3),  # Martin Luther King Jr. Day
+        nth_weekday(year, 2, 0, 3),  # Washington's Birthday
+        easter(year) - timedelta(days=2),  # Good Friday
+        nth_weekday(year, 5, 0, -1),  # Memorial Day
+        observed(date(year, 6, 19)),
+        observed(date(year, 7, 4)),
+        nth_weekday(year, 9, 0, 1),  # Labor Day
+        nth_weekday(year, 11, 3, 4),  # Thanksgiving
+        observed(date(year, 12, 25)),
+    }
+    if date(year, 1, 1).weekday() != 5:
+        hol.add(observed(date(year, 1, 1)))
+    early = {nth_weekday(year, 11, 3, 4) + timedelta(days=1)}
+    early |= {d for d in (date(year, 7, 3), date(year, 12, 24)) if d.weekday() < 5 and d not in hol}
+    return hol, early
+
+
+@pytest.mark.parametrize("year", sd.CALENDAR_YEARS)
+def test_calendar_matches_the_nyse_rules(year: int) -> None:
+    assert easter(2026) == date(2026, 4, 5) and easter(2027) == date(2027, 3, 28)  # the algorithm itself
+    hol, early = nyse_rules(year)
+    assert {d for d in sd.HOLIDAYS if d.year == year} == hol
+    assert {d for d in sd.EARLY_CLOSES if d.year == year} == early
+    assert all(d.weekday() < 5 for d in hol | early)
 
 
 def test_post_text_shows_a_dash_for_null_walls() -> None:
@@ -559,3 +618,162 @@ def test_main_skips_weekends_and_future_and_runs_offline(tmp_path: Path, capsys:
     assert "network off" in (tmp_path / "post.txt").read_text()
     with (tmp_path / "t" / "factors.csv").open() as fh:
         assert [r["phase"] for r in csv.DictReader(fh)] == ["pre_open"]
+
+
+# ---------------------------------------------------------------- slice 2
+
+
+def lookahead_rows() -> list[list]:
+    """BTC-like 1m bars 08:30-16:00 ET. Before 09:25: 20 bars over 44000-44040 (volume 1, delta 0), then 35 bars over
+    44101-44109 (volume 3, delta +1), the 09:24 bar closing at 44107. From 09:25 on: another market (50000+, volume
+    1000), which a pre_open value must never see."""
+    rows = []
+    for t in range(CK.block_start, CK.evening, MIN):
+        m = (t - CK.block_start) // MIN
+        if t >= CK.pre_open:
+            rows.append(kl(t, 50005, 50009, 50001, 50005, 1000, 900))
+        elif m < 20:
+            rows.append(kl(t, 44010, 44040, 44000, 44020, 1, 0.5))
+        else:
+            rows.append(kl(t, 44105, 44109, 44101, 44107 if t == CK.pre_open - MIN else 44105, 3, 2))
+    return rows
+
+
+class LeakySpot(FakeSpot):
+    """A provider that ignores the requested end and also returns bars that have not closed yet."""
+
+    async def klines_range(self, symbol: str, interval: str, start: int, end: int, *, max_pages: int = 2) -> SimpleNamespace:
+        return SimpleNamespace(data={"rows": self.rows, "complete": True})
+
+
+@pytest.mark.parametrize(
+    ("spot", "phases", "now"),
+    [
+        (FakeSpot, list(det.PHASES), CK.evening + sd.HOUR_MS),  # a backfill: the fetch reaches the close
+        (LeakySpot, ["pre_open"], CK.pre_open + 30_000),  # live, the provider hands out the open bar and the future
+    ],
+)
+def test_pre_open_never_sees_bars_after_its_asof(tmp_path: Path, spot: type[FakeSpot], phases: list[str], now: int) -> None:
+    rows = lookahead_rows()
+    full = sd.parse_klines(rows)
+    assert sd.kline_block(full, CK.block_start, CK.pre_open + MIN)["poc"] == 50005.0  # the 09:25 bar would take the POC
+    rt = SimpleNamespace(binance_spot=spot(rows), binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable")))
+    recs, _ = asyncio.run(det.collect(DAY, phases, now, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    f = recs["pre_open"]["factors"]
+    assert f["block_source"] == "klines_1m" and f["price"] == 44107.0
+    assert (f["block_high"], f["block_low"]) == (44109.0, 44000.0)
+    assert f["block_poc"] == 44105.0  # 35 x 3 in the 44100 level against 20 x 0.2 per level of 44000-44040
+    assert f["block_volume_btc"] == pytest.approx(125.0) and f["block_delta_btc"] == pytest.approx(35.0)
+
+
+def test_closed_klines_and_price_at_ignore_the_open_bar() -> None:
+    k = sd.parse_klines(
+        [kl(CK.pre_open - 2 * MIN, 1, 2, 1, 1.5, 1, 0), kl(CK.pre_open - MIN, 1, 2, 1, 1.7, 1, 0), kl(CK.pre_open, 9, 9, 9, 9, 1, 0)]
+    )
+    assert sd.closed_klines(k, CK.pre_open + 59_999)["t"].tolist() == [CK.pre_open - 2 * MIN, CK.pre_open - MIN]
+    assert sd.price_at(k, CK.pre_open) == 1.7 and sd.price_at(k, CK.pre_open + 59_999) == 1.7
+    assert sd.price_at(k, CK.pre_open + MIN) == 9.0
+
+
+def test_fetch_trades_with_empty_data_gives_a_reason() -> None:
+    class Empty:
+        async def windows(self, market: str, symbol: str, windows: list) -> SimpleNamespace:
+            return SimpleNamespace(data=[])
+
+    trades, why = asyncio.run(det.fetch_trades(SimpleNamespace(binance_aggtrades=Empty()), CK.block_start, CK.pre_open))
+    assert trades is None and why is not None and "IndexError" in why
+
+
+def read_csv(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def test_coinglass_dir_comes_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert det.DEFAULT_CG == Path("/home/tradedesk/private/data/coinglass/live")  # the collector's, not Path.home()
+    monkeypatch.setenv(det.CG_ENV, str(tmp_path / "cg_env"))
+    args = [a for a in offline_args(tmp_path) if a not in ("--coinglass-dir", str(tmp_path / "cg"))]
+    assert det.main(args) == 0
+    assert f"no CoinGlass live file in {tmp_path / 'cg_env'}" in read_csv(tmp_path / "t" / "factors.csv")[0]["missing"]
+
+
+def test_backfill_keeps_the_live_row_and_old_tables_are_kept(tmp_path: Path) -> None:
+    table = tmp_path / "t"
+    table.mkdir()
+    # A slice-1 table (no run_kind column) saved from Excel as "CSV UTF-8", i.e. with a BOM.
+    (table / "factors.csv").write_bytes("﻿date,phase,asof_utc,price\n2026-12-17,pre_open,2026-12-17T14:25,43000.0\n".encode())
+    rows = session_rows()
+    live = SimpleNamespace(
+        binance_spot=FakeSpot(rows), binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable"))
+    )
+    recs, m = asyncio.run(det.collect(DAY, ["pre_open"], CK.pre_open + MIN, live, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["pre_open"]["run_kind"] == "live"
+    det.write_tables(table, DAY, recs, m)
+    back = SimpleNamespace(binance_spot=FakeSpot(rows), binance_aggtrades=FakeAgg())
+    for _ in range(2):  # a repeated backfill replaces its own row only
+        recs, m = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, back, tmp_path / "none.sqlite", tmp_path / "cg"))
+        assert recs["pre_open"]["run_kind"] == "backfill"
+        det.write_tables(table, DAY, recs, m)
+    assert not list(table.glob("*.corrupt-*"))
+    got = {(r["date"], r["run_kind"]): r for r in read_csv(table / "factors.csv")}
+    assert set(got) == {("2026-12-17", ""), ("2026-12-18", "live"), ("2026-12-18", "backfill")}
+    assert got[("2026-12-17", "")]["price"] == "43000.0"
+    assert got[("2026-12-18", "live")]["block_source"] == "klines_1m"
+    assert got[("2026-12-18", "backfill")]["block_source"] == "aggtrades_spot"
+    assert not (table / "factors.csv").read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+@pytest.mark.parametrize("backfill_rows", [None, session_rows(dump=False)], ids=["candles_failed", "no_dump"])
+def test_backfill_without_minute_rows_keeps_the_live_minutes(tmp_path: Path, backfill_rows: list[list] | None) -> None:
+    """Review 2026-12-20 item 1: the morning backfill must not erase the live session's minute rows when it has none."""
+    table = tmp_path / "t"
+    no_trades = FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable"))
+    live = SimpleNamespace(binance_spot=FakeSpot(session_rows()), binance_aggtrades=no_trades)
+    recs, m = asyncio.run(det.collect(DAY, ["session"], CK.session_end + MIN, live, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["session"]["run_kind"] == "live" and len(m) > 3
+    det.write_tables(table, DAY, recs, m[:3])
+    assert len(read_csv(table / "minutes.csv")) == 3
+    spot = FakeSpot(err=ProviderError("binance_spot", "rate_limited", "429")) if backfill_rows is None else FakeSpot(backfill_rows)
+    back = SimpleNamespace(binance_spot=spot, binance_aggtrades=no_trades)
+    recs, m = asyncio.run(det.collect(DAY, ["session"], CK.evening + 12 * sd.HOUR_MS, back, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["session"]["run_kind"] == "backfill" and m == []
+    det.write_tables(table, DAY, recs, m)
+    assert len(read_csv(table / "minutes.csv")) == 3
+    assert {r["run_kind"] for r in read_csv(table / "factors.csv")} == {"live", "backfill"}
+
+
+def test_live_flag_skips_a_late_phase_and_previous_finds_the_last_session(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def args(*extra: str) -> list[str]:
+        base = [a for a in offline_args(tmp_path) if a not in ("--date", "2026-12-18", "--now", "2026-12-18T22:00:00+00:00")]
+        return [*base, *extra]
+
+    # 24.12.2026 closes at 13:00 ET: the 16:05 evening timer is 3 h late and writes nothing, the 13:05 one runs live.
+    assert det.main(args("--date", "2026-12-24", "--phase", "evening", "--live", "--now", "2026-12-24T21:05:00+00:00")) == 0
+    assert "skipped (--live" in capsys.readouterr().out and not (tmp_path / "t").exists()
+    assert det.main(args("--date", "2026-12-24", "--phase", "evening", "--live", "--now", "2026-12-24T18:05:00+00:00")) == 0
+    assert [(r["phase"], r["run_kind"]) for r in read_csv(tmp_path / "t" / "factors.csv")] == [("evening", "live")]
+    assert det.previous_session(date(2026, 12, 28)) == date(2026, 12, 24)  # 25.12 holiday, then the weekend
+    assert det.previous_session(date(2026, 12, 21)) == DAY
+    assert det.previous_session(date(2026, 1, 2)) is None  # 2025 is outside the calendar
+    # Monday 21.12 08:00 ET: the backfill takes Friday 18.12, every phase, as backfill rows.
+    assert det.main(args("--previous", "--now", "2026-12-21T13:00:00+00:00")) == 0
+    rows = [r for r in read_csv(tmp_path / "t" / "factors.csv") if r["date"] == "2026-12-18"]
+    assert [(r["phase"], r["run_kind"]) for r in rows] == [(p, "backfill") for p in det.PHASES]
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_telegram_sends_the_post_to_the_agents_topic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ok: bool) -> None:
+    import tg_send
+
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(tg_send, "send", lambda text, **kw: sent.append((text, kw)) or ok)
+    assert det.main([*offline_args(tmp_path), "--telegram"]) == (0 if ok else 3)
+    assert len(sent) == 1 and sent[0][1] == {"topic": "agents", "silent": True}
+    assert "Детектор Savage" in sent[0][0] and "Без даних" in sent[0][0]
+    assert len(read_csv(tmp_path / "t" / "factors.csv")) == 3  # a failed send still writes the tables
+
+
+def test_post_text_session_without_a_state_shows_a_dash() -> None:
+    f = {"dump_side": "down", "dump_ms": CK.open_at, "dump_ext": None, "dump_depth_pct": None, "final_state": None, "price": None}
+    text = sd.post_text(DAY.isoformat(), {"session": {"asof": CK.session_end, "factors": f, "missing": {}}})
+    assert "None" not in text and f"стан на {sd.clock_label(CK.session_end)}: —;" in text

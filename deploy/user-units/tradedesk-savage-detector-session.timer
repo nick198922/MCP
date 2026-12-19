@@ -1,0 +1,9 @@
+[Unit]
+Description=tradedesk: Savage detector session (dump and absorption, asof 11:00 New York), NYSE weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 11:02:00 America/New_York
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

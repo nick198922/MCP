@@ -65,6 +65,23 @@ def _book_zip() -> bytes:
     return buf.getvalue()
 
 
+def _agg_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("BTCUSDT-aggTrades-2026-10-10.csv", "1,82000.1,0.5,1,1,1791590400100,true\n")
+    return buf.getvalue()
+
+
+_AGG_RUNS = [0]
+
+
+def _agg_call(rt: Runtime) -> Awaitable[Fetched]:
+    # The provider keeps 2-hour blocks on disk: a fresh cache directory per call, so every session reaches the transport.
+    _AGG_RUNS[0] += 1
+    rt.binance_aggtrades.cache_dir = _DEST[0].parent / f"aggtrades-{_AGG_RUNS[0]}"
+    return rt.binance_aggtrades.window("um", "BTCUSDT", 1791590400000, 1791590460000)
+
+
 S3_LISTING = (
     b'<?xml version="1.0" encoding="UTF-8"?>'
     b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>'
@@ -86,6 +103,7 @@ BODIES: dict[str, Any] = {
     "binance_vision:s3": S3_LISTING,
     "bybit_history": _book_zip(),
     "cryptohftdata": b"PAR1" + bytes(4) + b"PAR1",  # the shape check only reads the magic at both ends
+    "binance_aggtrades": _agg_zip(),
     "alternative_me": {"data": []},
     "forexfactory": [],
     "clevelandfed": [{"chart": {"subcaption": "2013-7"}, "categories": [{"category": []}], "dataset": []}],
@@ -129,6 +147,7 @@ CALLS: dict[str, list[Call]] = {
     ],
     "bybit_history": [lambda rt: rt.bybit_history.orderbook_day("linear", "BTCUSDT", "2026-10-10", every_ms=3_600_000, levels=5)],
     "cryptohftdata": [lambda rt: rt.cryptohftdata.orderbook_hour("binance_spot", "BTCUSDT", "2026-10-10", 0, _DEST[0])],
+    "binance_aggtrades": [_agg_call],
     "alternative_me": [lambda rt: rt.alternative_me.fear_greed(1)],
     "forexfactory": [lambda rt: rt.forexfactory.this_week()],
     "clevelandfed": [lambda rt: rt.clevelandfed.nowcast("year")],
@@ -225,6 +244,7 @@ async def test_every_provider_survives_runtime_aclose(tmp_path):
         rt = Runtime(settings, transports=_Routes(hits), exchange_factory=lambda ex_id: ClosableEx(ex_id, made))
         _ = rt.bybit_history  # built lazily (see Runtime.bybit_history); inside the patch so it gets the fast bucket
         _ = rt.cryptohftdata  # built lazily too
+        _ = rt.binance_aggtrades  # built lazily too
     rt.now = lambda: NOW
     provs = providers(rt)
     assert set(provs) == set(CALLS), "every provider in Runtime needs a lifecycle call in CALLS (and nothing else)"

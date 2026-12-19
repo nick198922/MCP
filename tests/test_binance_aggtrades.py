@@ -1,0 +1,423 @@
+"""providers/binance_aggtrades.py: Binance aggTrades windows from data.binance.vision (item 2 of
+docs/ideas/IDEA-20261219-savage-system.md).
+
+Fixtures: the first 400 CSV lines, byte for byte, of the real BTCUSDT day files for 2026-12-17, downloaded 2026-12-19
+from this server through the project's Http and re-zipped (the originals: USD-M
+https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-12-17.zip, 32.8 MB,
+2 706 143 rows; spot .../data/spot/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-12-17.zip, 21.7 MB, 1 509 514 rows).
+USD-M: header row, ms times, ``true``/``false``; spot: no header, microsecond times, ``True``/``False``, 8 columns.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import io
+import os
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+
+from tradedesk.config import Settings
+from tradedesk.core.errors import ProviderError
+from tradedesk.core.health import HealthRegistry
+from tradedesk.core.http import Http
+from tradedesk.providers import binance_aggtrades as agg
+from tradedesk.providers.binance_aggtrades import BinanceAggTrades
+from tradedesk.runtime import Runtime
+
+FIX = Path(__file__).parent / "fixtures"
+UM = FIX / "binance_vision_BTCUSDT-aggTrades-2026-12-17_um_head400_2026-12-19.zip"
+SPOT = FIX / "binance_vision_BTCUSDT-aggTrades-2026-12-17_spot_head400_2026-12-19.zip"
+DAY0 = 1_797_465_600_000  # 2026-12-17 00:00 UTC
+UM_PATH = "/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-12-17.zip"
+SPOT_PATH = "/data/spot/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-12-17.zip"
+
+
+def _zip(name: str, text: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(name, text)
+    return buf.getvalue()
+
+
+def _provider(handler, tmp_path: Path, retries: int = 2) -> BinanceAggTrades:
+    http = Http("binance_aggtrades", agg.BASE_URL, retries=retries, backoff_base=0.0, transport=httpx.MockTransport(handler))
+    return BinanceAggTrades(http, cache_dir=tmp_path / "cache")
+
+
+def test_day_path_and_bad_arguments():
+    assert agg.day_path("um", "BTCUSDT", "2026-12-17") == UM_PATH
+    assert agg.day_path("spot", "BTCUSDT", "2026-12-17") == SPOT_PATH
+    for args in (("cm", "BTCUSDT", "2026-12-17"), ("um", "../x", "2026-12-17"), ("um", "btcusdt", "2026-12-17"),
+                 ("um", "BTCUSDT", "2026-02-30"), ("um", "BTCUSDT", "2026/12/17"), ("um", "BTCUSDT", None)):  # fmt: skip
+        with pytest.raises(ProviderError) as e:
+            agg.day_path(*args)
+        assert e.value.reason == "config"
+
+
+def test_default_cache_dir_outside_git(monkeypatch, tmp_path):
+    monkeypatch.delenv("TRADEDESK_AGENTS_CACHE_DIR", raising=False)
+    assert agg.default_cache_dir() == Path.home() / ".cache" / "tradedesk-agents" / "aggtrades"
+    monkeypatch.setenv("TRADEDESK_AGENTS_CACHE_DIR", str(tmp_path))
+    assert agg.default_cache_dir() == tmp_path / "aggtrades"
+
+
+def test_parse_real_um_sample():
+    t = agg.parse_agg_trades(UM.read_bytes())
+    assert len(t["ts_ms"]) == 399  # 400 lines minus the header
+    assert t["ts_ms"].dtype == np.int64 and t["is_buyer_maker"].dtype == bool
+    # first row: 3633148471,44020.3,0.004,8536272298,8536272298,1797465600003,true
+    assert (int(t["ts_ms"][0]), t["price"][0], t["qty"][0], bool(t["is_buyer_maker"][0])) == (1_797_465_600_003, 44020.3, 0.004, True)
+    assert int(t["ts_ms"][1]) == 1_797_465_600_104 and not t["is_buyer_maker"][1]
+    assert int(t["ts_ms"][-1]) == 1_797_465_611_457 and (np.diff(t["ts_ms"]) >= 0).all()
+    assert int(t["is_buyer_maker"].sum()) == 252 and t["qty"].sum() == pytest.approx(51.579)
+
+
+def test_parse_real_spot_sample_microseconds():
+    t = agg.parse_agg_trades(SPOT.read_bytes())
+    assert len(t["ts_ms"]) == 400  # no header in spot files
+    # first row: 4171068438,44038.32000000,0.00013000,7041966109,7041966109,1797465601040411,False,True
+    assert (int(t["ts_ms"][0]), t["price"][0], t["qty"][0], bool(t["is_buyer_maker"][0])) == (1_797_465_601_040, 44038.32, 0.00013, False)
+    assert int(t["ts_ms"][-1]) == 1_797_465_617_045 and int(t["is_buyer_maker"].sum()) == 162
+
+
+def test_chunked_parse_equals_whole_and_window_filter():
+    blob = UM.read_bytes()
+    whole = agg.parse_agg_trades(blob)
+    for size in (100, 997, 4096):  # chunk edges fall inside rows (the header is 89 bytes); rows are stitched back
+        parts = agg.concat_trades(agg.iter_agg_chunks(blob, chunk_bytes=size))
+        for c in agg.COLUMNS:
+            assert np.array_equal(parts[c], whole[c])
+    w = agg.parse_agg_trades(blob, DAY0 + 1000, DAY0 + 2000)
+    m = (whole["ts_ms"] >= DAY0 + 1000) & (whole["ts_ms"] < DAY0 + 2000)
+    assert len(w["ts_ms"]) == int(m.sum()) > 0 and np.array_equal(w["price"], whole["price"][m])
+    assert len(agg.parse_agg_trades(blob, None, DAY0)["ts_ms"]) == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html>not a zip</html>",
+        _zip("x.txt", b"1,2,3"),  # no csv inside
+        _zip("a.csv", b"1,abc,0.1,1,1,1797465600003,true\n"),  # price not a number
+        _zip("a.csv", b"1,100,0.1,1,1,1797465600003,maybe\n"),  # side not a boolean
+        _zip("a.csv", b"1,100,0.1\n"),  # too few columns
+        _zip("a.csv", b"1,nan,0.1,1,1,1797465600003,true\n"),  # NaN price would reach volume_profile's floor()
+        _zip("a.csv", b"1,100,inf,1,1,1797465600003,true\n"),
+        _zip("a.csv", b"1,100,-5,1,1,1797465600003,true\n"),  # negative quantity
+        _zip("a.csv", b"1,0,0.1,1,1,1797465600003,true\n"),  # zero price
+        _zip("a.csv", b"1,100,0.1,1,1,nan,true\n"),  # garbage times: int64 cast would give -2**63
+        _zip("a.csv", b"1,100,0.1,1,1,1e30,true\n"),
+        _zip("a.csv", b"1,100,0.1,1,1,-5,true\n"),
+    ],
+    ids=[f"broken-{i}" for i in range(12)],  # stable ids: zip bytes carry a timestamp, xdist needs identical ids
+)
+def test_parse_rejects_broken_files(body):
+    with pytest.raises(ProviderError) as e:
+        agg.parse_agg_trades(body)
+    assert e.value.reason == "backend_error"
+
+
+def test_parse_rejects_line_without_newline():
+    with pytest.raises(ProviderError) as e:
+        list(agg.iter_agg_chunks(_zip("a.csv", b"1" * 5000), chunk_bytes=1000))
+    assert e.value.reason == "backend_error" and "longer" in e.value.detail
+
+
+def test_blocks_for():
+    assert agg.blocks_for(DAY0 + 1, DAY0 + 2) == [DAY0]
+    assert agg.blocks_for(DAY0 + 3_600_000, DAY0 + 5 * 3_600_000) == [DAY0, DAY0 + agg.BLOCK_MS, DAY0 + 2 * agg.BLOCK_MS]
+    assert agg.blocks_for(DAY0, DAY0 + agg.BLOCK_MS) == [DAY0]  # half-open
+    assert agg.block_name("BTCUSDT", DAY0 + agg.BLOCK_MS) == "BTCUSDT-2026-12-17-02.npz"
+
+
+async def test_windows_download_once_then_cache(tmp_path):
+    blob = UM.read_bytes()
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=blob) if req.url.path == UM_PATH else httpx.Response(404, text="Not Found")
+
+    p = _provider(handler, tmp_path)
+    whole = agg.parse_agg_trades(blob)
+    wins = [(DAY0 + 1000, DAY0 + 3000), (DAY0 + 5000, DAY0 + 2 * 3_600_000 + 60_000)]  # second one reaches block 02-04
+    f = await p.windows("um", "BTCUSDT", wins)
+    assert seen == [UM_PATH]  # one download for both windows of the day
+    assert f.evidence.provider == "binance_aggtrades" and not f.evidence.cached
+    assert f.evidence.args == {"market": "um", "symbol": "BTCUSDT", "windows": 2}
+    for (a, z), w in zip(wins, f.data, strict=True):
+        m = (whole["ts_ms"] >= a) & (whole["ts_ms"] < z)
+        assert (w["start_ms"], w["end_ms"]) == (a, z) and len(w["ts_ms"]) == int(m.sum()) > 0
+        assert np.array_equal(w["qty"], whole["qty"][m]) and np.array_equal(w["is_buyer_maker"], whole["is_buyer_maker"][m])
+        assert (w["blocks_downloaded"], w["blocks_cached"]) == (2, 0)
+    files = sorted(x.name for x in (tmp_path / "cache" / "v1" / "um" / "BTCUSDT").iterdir())
+    assert files == ["BTCUSDT-2026-12-17-00.npz", "BTCUSDT-2026-12-17-02.npz"]  # only the touched blocks, no zip / .part
+    # again: all from the cache, no request
+    f2 = await p.window("um", "BTCUSDT", DAY0, DAY0 + 20_000)
+    assert seen == [UM_PATH] and f2.evidence.cached
+    assert len(f2.data["ts_ms"]) == 399 and (f2.data["blocks_downloaded"], f2.data["blocks_cached"]) == (0, 1)
+    await p.aclose()
+
+
+async def test_window_across_days_and_missing_day(tmp_path):
+    blob = UM.read_bytes()
+    seen: list[str] = []
+    next_path = UM_PATH.replace("2026-12-17", "2026-12-18")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=blob) if req.url.path == UM_PATH else httpx.Response(404, text="Not Found")
+
+    p = _provider(handler, tmp_path)
+    with pytest.raises(ProviderError) as e:  # 2026-12-17 23:00 .. 2026-12-18 01:00: the second day is not there
+        await p.window("um", "BTCUSDT", DAY0 + 23 * 3_600_000, DAY0 + 25 * 3_600_000)
+    assert e.value.reason == "data_unavailable"
+    assert seen == [UM_PATH, next_path]
+    # the first day's block was kept (empty: the sample has no trades at 22-24 h)
+    t = agg._load_block(tmp_path / "cache" / "v1" / "um" / "BTCUSDT" / "BTCUSDT-2026-12-17-22.npz")
+    assert t is not None and len(t["ts_ms"]) == 0
+    await p.aclose()
+
+
+async def test_spot_window(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=SPOT.read_bytes()) if req.url.path == SPOT_PATH else httpx.Response(404)
+
+    p = _provider(handler, tmp_path)
+    f = await p.window("spot", "BTCUSDT", DAY0, DAY0 + 10_000)
+    assert len(f.data["ts_ms"]) > 0 and f.data["ts_ms"].max() < DAY0 + 10_000 and f.data["ts_ms"].min() >= DAY0
+    await p.aclose()
+
+
+async def test_provider_failure_is_provider_error_and_caches_nothing(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    p = _provider(handler, tmp_path, retries=0)
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "backend_error"
+    assert not list((tmp_path / "cache").rglob("*.npz"))
+    await p.aclose()
+
+
+async def test_bad_body_is_backend_error(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>rate limited</html>")
+
+    p = _provider(handler, tmp_path)
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "backend_error"
+    assert not list((tmp_path / "cache").rglob("*.npz"))
+    await p.aclose()
+
+
+async def test_bad_windows_never_reach_network(tmp_path):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(404)
+
+    p = _provider(handler, tmp_path)
+    for market, symbol, wins in (
+        ("cm", "BTCUSDT", [(DAY0, DAY0 + 1)]),
+        ("um", "BTC/USDT", [(DAY0, DAY0 + 1)]),
+        ("um", "BTCUSDT", []),
+        ("um", "BTCUSDT", [(DAY0 + 1, DAY0)]),
+        ("um", "BTCUSDT", [(0, 5)]),
+        ("um", "BTCUSDT", [(DAY0, DAY0 + agg.MAX_WINDOW_MS + 1)]),  # longer than a day: not an archive sweep
+        ("um", "BTCUSDT", [(DAY0,)]),
+        ("um", "BTCUSDT", [("x", DAY0)]),
+        # memory caps: 25 distinct blocks (tiny windows), and 3 overlapping one-day windows (72 h > 48 h, 12 blocks)
+        ("um", "BTCUSDT", [(DAY0 + i * agg.BLOCK_MS, DAY0 + i * agg.BLOCK_MS + 1) for i in range(agg.MAX_BLOCKS_PER_CALL + 1)]),
+        ("um", "BTCUSDT", [(DAY0, DAY0 + agg.DAY_MS)] * 3),
+    ):
+        with pytest.raises(ProviderError) as e:
+            await p.windows(market, symbol, wins)
+        assert e.value.reason == "config"
+    assert "split into calls" in e.value.detail
+    assert seen == [] and not (tmp_path / "cache").exists()
+    await p.aclose()
+
+
+async def test_memory_caps_are_inclusive(tmp_path, monkeypatch):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=UM.read_bytes())
+
+    monkeypatch.setattr(agg, "MAX_BLOCKS_PER_CALL", 2)
+    monkeypatch.setattr(agg, "MAX_SPAN_MS_PER_CALL", 3_600_000)
+    p = _provider(handler, tmp_path)
+    ok = [(DAY0, DAY0 + 1_800_000), (DAY0 + agg.BLOCK_MS, DAY0 + agg.BLOCK_MS + 1_800_000)]  # 2 blocks, 1 h in total
+    f = await p.windows("um", "BTCUSDT", ok)
+    assert len(f.data) == 2 and f.data[0]["blocks_downloaded"] == 2
+    for wins in ([*ok, (DAY0 + 2 * agg.BLOCK_MS, DAY0 + 2 * agg.BLOCK_MS + 1)], [(DAY0, DAY0 + 3_600_001)]):
+        with pytest.raises(ProviderError) as e:
+            await p.windows("um", "BTCUSDT", wins)
+        assert e.value.reason == "config" and "split into calls" in e.value.detail
+    await p.aclose()
+
+
+async def test_second_process_is_refused_while_one_downloads(tmp_path):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    p = _provider(handler, tmp_path)
+    (tmp_path / "cache").mkdir()
+    fd = os.open(tmp_path / "cache" / ".lock", os.O_CREAT | os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # another process holds the download lock (flock is per open file description)
+    try:
+        with pytest.raises(ProviderError) as e:
+            await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+        assert e.value.reason == "rate_limited" and "one at a time" in e.value.detail
+        assert seen == []
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)  # released: works
+    assert len(f.data["ts_ms"]) == 399
+    await p.aclose()
+
+
+def _npz(**cols) -> bytes:
+    buf = io.BytesIO()
+    np.savez(buf, **cols)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",  # zero length: what a crash can leave without fsync; np.load raises EOFError
+        b"not an npz",
+        b"PK\x03\x04garbage",
+        _npz(ts_ms=np.array([DAY0, DAY0 + 1]), price=np.array([1.0]), qty=np.array([1.0, 2.0]), is_buyer_maker=np.array([True, False])),
+        _npz(ts_ms=np.array([DAY0]), price=np.array([1.0])),  # columns missing
+    ],
+    ids=["empty", "not-npz", "pk-garbage", "unequal-columns", "missing-columns"],
+)
+async def test_broken_cache_file_is_fetched_again(tmp_path, content):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    p = _provider(handler, tmp_path)
+    path = tmp_path / "cache" / "v1" / "um" / "BTCUSDT" / "BTCUSDT-2026-12-17-00.npz"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    assert agg._load_block(path) is None
+    f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert seen == [UM_PATH] and len(f.data["ts_ms"]) == 399
+    t = agg._load_block(path)
+    assert t is not None and np.array_equal(t["ts_ms"], f.data["ts_ms"])
+    f2 = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)  # repaired: served from the cache now
+    assert seen == [UM_PATH] and len(f2.data["ts_ms"]) == 399
+    assert sorted(x.name for x in path.parent.iterdir()) == [path.name]  # no temp file left
+    await p.aclose()
+
+
+def test_save_block_uses_unique_fsynced_temp_file(tmp_path, monkeypatch):
+    synced: list[int] = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(agg.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    path = tmp_path / "x" / "B.npz"
+    part = path.parent / "B.npz.part"  # the old fixed temp name: another writer's file must not be touched
+    path.parent.mkdir()
+    part.write_bytes(b"someone else's")
+    t = agg.parse_agg_trades(UM.read_bytes())
+    agg._save_block(path, t)
+    assert len(synced) == 1 and part.read_bytes() == b"someone else's"
+    assert np.array_equal(agg._load_block(path)["price"], t["price"])
+    assert sorted(x.name for x in path.parent.iterdir()) == ["B.npz", "B.npz.part"]
+
+
+async def test_row_outside_the_files_day_is_backend_error(tmp_path):
+    rows = b"1,100,0.1,1,1,1797465600003,true\n2,100,0.1,2,2,1797552000000,false\n"  # 2nd: 2026-12-18 00:00
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_zip("a.csv", rows))
+
+    p = _provider(handler, tmp_path)
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "backend_error" and "2026-12-17" in e.value.detail
+    assert not list((tmp_path / "cache").rglob("*.npz"))
+    await p.aclose()
+
+
+async def test_unwritable_cache_dir_is_config_error(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=UM.read_bytes())
+
+    (tmp_path / "file").write_text("not a dir")
+    http = Http("binance_aggtrades", agg.BASE_URL, retries=0, transport=httpx.MockTransport(handler))
+    p = BinanceAggTrades(http, cache_dir=tmp_path / "file")
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "config" and "lock" in e.value.detail
+    await p.aclose()
+
+
+async def test_missing_day_is_not_a_health_failure(tmp_path):
+    health = HealthRegistry()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="Not Found")
+
+    http = Http("binance_aggtrades", agg.BASE_URL, retries=2, health=health, transport=httpx.MockTransport(handler))
+    p = BinanceAggTrades(http, cache_dir=tmp_path / "cache")
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "data_unavailable"
+    h = health.snapshot()["providers"]["binance_aggtrades"]
+    assert (h["calls"], h["failures"], h["consecutive_failures"]) == (1, 0, 0)  # answered once, not retried
+    await p.aclose()
+
+
+async def test_concurrent_calls_download_a_shared_day_once(tmp_path):
+    seen: list[str] = []
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        await asyncio.sleep(0.05)  # the second call reaches the locks while the first downloads
+        return httpx.Response(200, content=UM.read_bytes())
+
+    p = _provider(handler, tmp_path)
+    f1, f2 = await asyncio.gather(p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000), p.window("um", "BTCUSDT", DAY0, DAY0 + 30_000))
+    assert seen == [UM_PATH]
+    assert (f1.data["blocks_downloaded"], f1.data["blocks_cached"]) == (1, 0)
+    assert (f2.data["blocks_downloaded"], f2.data["blocks_cached"]) == (0, 1) and f2.evidence.cached
+    assert np.array_equal(f2.data["ts_ms"], f1.data["ts_ms"][f1.data["ts_ms"] < DAY0 + 30_000])
+    await p.aclose()
+
+
+async def test_runtime_wiring_lazy_and_survives_aclose(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADEDESK_AGENTS_CACHE_DIR", str(tmp_path))
+    hits: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    rt = Runtime(Settings(http_retries=0, cache_scale=0.0), transports={"binance_aggtrades": httpx.MockTransport(handler)})
+    rt.now = lambda: datetime(2026, 12, 19, 12, tzinfo=UTC)  # the provider reads no clock; pinned all the same
+    assert rt._binance_aggtrades is None  # lazy: not built until a script asks
+    p = rt.binance_aggtrades
+    assert p is rt.binance_aggtrades and p.http._limiter.rate <= 1.0 and p.cache_dir == tmp_path / "aggtrades"
+    for i in range(2):  # a second session after aclose() works again (a new block each time: no cache hit)
+        f = await p.window("um", "BTCUSDT", DAY0 + i * agg.BLOCK_MS, DAY0 + i * agg.BLOCK_MS + 60_000)
+        assert f.data["start_ms"] == DAY0 + i * agg.BLOCK_MS
+        await rt.aclose()
+    assert hits == [UM_PATH, UM_PATH]

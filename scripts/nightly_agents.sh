@@ -48,6 +48,17 @@ fi
 echo $$ >"$LOCK/pid"
 trap 'rm -f "$LOCK/pid"; rmdir "$LOCK"' EXIT
 
+# Nothing of the agents' user outlives a step (tests and scripts run in the foreground or are awaited inside it). 17.12:
+# the alarm killed a step, its four background spot_book_fold.py (6.4 GB) lived on as tdagent for 2 days, held the
+# loop's service over MemoryHigh and every later step failed on a throttled git (128, 141). tradedesk cannot signal
+# tdagent; step 34 (scripts/server/34-tdagent-cleanup.sh) lets it run /usr/local/sbin/tdagent-cleanup as tdagent.
+# Called here (a crashed previous run) and after claude.
+agents_cleanup() {
+  [[ -n "${TRADEDESK_AGENTS_USER:-}" && -x /usr/local/sbin/tdagent-cleanup ]] || return 0
+  sudo -n -u "$TRADEDESK_AGENTS_USER" /usr/local/sbin/tdagent-cleanup || echo "tdagent-cleanup failed"
+}
+agents_cleanup
+
 WORK="$LOG_DIR/work.state" # "<work branch> <runs on it> <stamp of its first run> [<killed runs in a row>]"
 ACTIVE="$LOG_DIR/run.active" # exists while a run is under way; left behind, it marks a run killed before it reported
 PARKED="$LOG_DIR/parked.state" # one line per branch "<branch> <not-before epoch> <runs> <first>": work set aside until a time (".agent/next park")
@@ -561,6 +572,7 @@ ${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} perl -e 'alarm shift; exec @ARGV' "${TRADEDE
   --model "${TRADEDESK_AGENTS_COORDINATOR_MODEL:-sonnet}" --add-dir "$CACHE_DIR" \
   --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" >>"$SUMMARY"
 rc=$?
+agents_cleanup
 set -e
 # To a file, not `| tee`: a pipeline also waits for every leftover process that holds claude's stdout (10.12: claude
 # was killed by the alarm at 00:16 and the launcher stood until 03:35).

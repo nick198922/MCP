@@ -503,6 +503,8 @@ ALLOWED=(
   # of a branch main already has.
   "Bash(git --version)" "Bash(git -P log:*)" "Bash(git -P status:*)" "Bash(git -c core.quotepath=off diff:*)"
   "Bash(git cherry -v:*)"
+  # Read-only (20.12): calendar-expression check (refused twice) and log with quotepath off.
+  "Bash(systemd-analyze calendar:*)" "Bash(git -c core.quotepath=off log:*)"
   # Read-only (28.11): status with quotepath off in its other spelling, file attributes, the MCP service's state and
   # the update unit's log.
   "Bash(git -c core.quotepath=false status:*)" "Bash(git check-attr:*)" "Bash(systemctl status tradedesk-mcp:*)"

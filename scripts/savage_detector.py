@@ -321,15 +321,17 @@ def flow_factors(ph: Phase, cg: CoinGlass, block: tuple[int, int] | None) -> Non
         ph.factors[fields[0]], ph.factors[fields[1]] = w["values"]
 
 
-def stream_liq_factors(ph: Phase, store: Store, live: bool = False) -> None:
+def stream_liq_factors(ph: Phase, store: Store, now: int, live: bool = False) -> None:
     """Our own liquidation stream (``liquidations``, all three collector venues, BTC contracts) next to CoinGlass's
     ``cg_liq_*``: USD of longs / shorts liquidated in the last 60 min and 24 h. A window is a reason, not a number, when
     the store cannot be read, when no collector journal covers it, or when the journal shows a material gap for any
     exchange (a partial sum would read as a quiet market). The journal is checked over at least ``JOURNAL_CHECK_MS``:
     its rules need 75 min (share) and 2 h 15 min (two dead hours in a row), more than the 60 min window. They miss a
     stop shorter than an hour, so the 60 min window also has ``sd.stream_window_gaps`` (12 min lost in the journal hours
-    over it). Hourly and 15 min behind, the journal does not see a stop in the last 15 min before asof: such a 60 min
-    zero is not proven quiet.
+    over it; ``now``, the run's wall clock in ms, tells it which hours the journal has closed and so count whole). Hourly
+    and 15 min behind, the journal does not see a stop in the last 15 min before asof: such a 60 min zero is not proven
+    quiet. On a live run the connected seconds of the collector's last run (up to 15 min) can also hide a loss before
+    them in the asof hour.
 
     ``live`` (a run within ``LIVE_LAG_MS`` of asof): the collector stores rows in batches of 100 or at the end of its
     10 min run, so the last ~10 min of Bybit and OKX (a few minutes of Binance) are often not in the store yet. The 60
@@ -363,6 +365,7 @@ def stream_liq_factors(ph: Phase, store: Store, live: bool = False) -> None:
                 exchanges=tuple(JOURNAL_EXCHANGE.values()),
                 start_s=(asof - ms) // 1000,
                 now_s=asof // 1000,
+                journal_now_s=now // 1000,
             )
         if gaps or not any(c["checked_s"] for c in cov):
             ph.fail(group, fields, gaps or "no collector journal covers the window")
@@ -596,7 +599,7 @@ async def collect(
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, (ck.block_start, ck.pre_open))
-                stream_liq_factors(ph, store, run_kind(ph.asof, now) == "live")
+                stream_liq_factors(ph, store, now, run_kind(ph.asof, now) == "live")
             elif p == "session":
                 minutes = session_factors(ph, ck, k, k_why, cg, kp, kp_why)
             else:
@@ -610,7 +613,7 @@ async def collect(
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, None)
-                stream_liq_factors(ph, store, run_kind(ph.asof, now) == "live")
+                stream_liq_factors(ph, store, now, run_kind(ph.asof, now) == "live")
             out[p] = {**ph.as_dict(), "run_kind": run_kind(ph.asof, now)}
     finally:
         store.close()

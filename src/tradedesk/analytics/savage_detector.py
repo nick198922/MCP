@@ -511,20 +511,26 @@ def stream_window_gaps(
     exchanges: Sequence[str],
     start_s: int,
     now_s: int,
+    journal_now_s: int,
     lag_s: int = JOURNAL_LAG_S,
     max_lost_s: int = STREAM_60M_MAX_LOST_S,
 ) -> str | None:
     """Reason naming each collector exchange whose connection journal lost at least ``max_lost_s`` of link in the hours
     overlapping a short window ``[start_s, now_s)`` (the 60 min liquidation window), or None. ``stream_link_gaps`` needs
     a gap of a whole hour, so a 35-45 min stop inside a 60 min window passes it (review 2026-12-20 slice 4, item 2).
-    ``hours``: (exchange, hour start, connected_s) rows; ``first_hour``: exchange -> its oldest journal hour.
+    ``hours``: (exchange, hour start, connected_s) rows; ``first_hour``: exchange -> its oldest journal hour;
+    ``journal_now_s``: the wall clock of the run (unix s), which tells which hours the journal has closed.
 
-    Each hour counts its whole loss: ``HOUR_S - connected_s``, or for the newest hour the part up to ``now_s - lag_s``
-    (the collector journals an hour at the end of each 10 min run) minus its connected seconds. The journal does not
-    place a gap within its hour, so a loss just outside the window counts too: conservative. An hour with no row after
-    the exchange's first journal hour counts as lost; the first hour (the journal starts inside it), an exchange without
-    a journal and the newest ``lag_s`` are not checked here."""
+    An hour the journal has closed (``h + HOUR_S <= journal_now_s - lag_s``) counts its whole loss, ``HOUR_S -
+    connected_s``, even when it holds ``now_s`` (a backfill reads the asof hour complete; review 2026-12-20 slice 4,
+    item 9). Only the hour still being written (a live run) counts the part up to ``now_s - lag_s`` minus its connected
+    seconds (the collector journals an hour at the end of each 10 min run); there the connected seconds of the last run
+    (up to 15 min after ``now_s - lag_s``) can hide a loss before them. The journal does not place a gap within its
+    hour, so a loss just outside the window counts too: conservative. An hour with no row after the exchange's first
+    journal hour counts as lost; the first hour (the journal starts inside it), an exchange without a journal and the
+    newest ``lag_s`` are not checked here."""
     end = now_s - lag_s
+    closed = journal_now_s - lag_s
     conn: dict[tuple[str, int], float] = {}
     for ex, h, c in hours:
         hv, cv = _finite(h), _finite(c)
@@ -539,7 +545,8 @@ def stream_window_gaps(
         lost, h = 0.0, start_s // HOUR_S * HOUR_S
         while h < end:
             if h > first:
-                lost += max(0.0, min(h + HOUR_S, end) - h - min(conn.get((ex, h), 0.0), float(HOUR_S)))
+                top = h + HOUR_S if h + HOUR_S <= closed else min(h + HOUR_S, end)
+                lost += max(0.0, top - h - min(conn.get((ex, h), 0.0), float(HOUR_S)))
             h += HOUR_S
         if lost >= max_lost_s:
             parts.append(f"{ex} lost {lost / 60:.0f} min of link in the journal hours over the window")

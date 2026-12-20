@@ -1191,47 +1191,75 @@ def utc_s(hh: int, mm: int) -> int:
     return utc_ms(2026, 12, 18, hh, mm) // 1000
 
 
+BACKFILL_S = 12 * 3600  # a backfill runs hours after asof: the journal has closed the asof hour
+
+
 @pytest.mark.parametrize(
-    ("asof", "flushed", "down", "lost_min"),
+    ("asof", "flushed", "journal_now", "down", "lost_min"),
     [
-        (utc_s(14, 25), utc_s(14, 20), (utc_s(13, 35), utc_s(14, 10)), 26),  # 35 min of the 60 min window
-        (utc_s(14, 25), utc_s(14, 20), (utc_s(13, 25), utc_s(14, 10)), 36),  # 45 min, all inside the window
-        (utc_s(21, 0), utc_s(20, 55), (utc_s(20, 10), utc_s(20, 40)), 21),  # the evening asof: only the newest hour, to 20:45
-        (utc_s(14, 25), utc_s(14, 20), (utc_s(13, 50), utc_s(13, 53)), None),  # a short blip
-        (utc_s(14, 25), utc_s(14, 25) - 605, None, None),  # healthy, a 10 min run still going: its tail is not journaled
-        (utc_s(21, 0), utc_s(21, 0) - 605, None, None),
+        # Live runs (a minute after asof): the asof hour is still being written, only its part up to asof - 15 min counts.
+        (utc_s(14, 25), utc_s(14, 20), utc_s(14, 26), (utc_s(13, 35), utc_s(14, 10)), 26),  # 35 min of the 60 min window
+        (utc_s(14, 25), utc_s(14, 20), utc_s(14, 26), (utc_s(13, 25), utc_s(14, 10)), 36),  # 45 min, all inside the window
+        # The evening asof, only the newest hour: 30 min lost, but the 10 min connected in 20:45-20:55 hide 9 of them.
+        (utc_s(21, 0), utc_s(20, 55), utc_s(21, 1), (utc_s(20, 10), utc_s(20, 40)), 21),
+        (utc_s(14, 25), utc_s(14, 20), utc_s(14, 26), (utc_s(13, 50), utc_s(13, 53)), None),  # a short blip
+        (utc_s(14, 25), utc_s(14, 25) - 605, utc_s(14, 26), None, None),  # healthy, a run still going: its tail is not journaled
+        (utc_s(21, 0), utc_s(21, 0) - 605, utc_s(21, 1), None, None),
+        # Backfills (item 9): the asof hour is journaled whole and counts whole, so a loss before asof - 15 min is not
+        # hidden by the connected seconds after it.
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, (utc_s(13, 50), utc_s(14, 10)), 21),  # 20 min stop
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, (utc_s(13, 49), utc_s(14, 11)), 23),  # 22 min stop
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, (utc_s(13, 35), utc_s(14, 10)), 36),
+        (utc_s(21, 0), utc_s(21, 10), utc_s(21, 0) + BACKFILL_S, (utc_s(20, 10), utc_s(20, 40)), 31),
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, None, None),  # healthy: 35 s x 2 hours lost
+        (utc_s(21, 0), utc_s(21, 10), utc_s(21, 0) + BACKFILL_S, None, None),
     ],
-    ids=["35min", "45min", "evening_30min", "blip", "healthy_pre_open", "healthy_evening"],
+    ids=[
+        "35min",
+        "45min",
+        "evening_30min",
+        "blip",
+        "healthy_pre_open",
+        "healthy_evening",
+        "backfill_20min",
+        "backfill_22min",
+        "backfill_35min",
+        "backfill_evening_30min",
+        "backfill_healthy_pre_open",
+        "backfill_healthy_evening",
+    ],
 )
-def test_stream_window_gaps_catches_a_stop_shorter_than_an_hour(asof: int, flushed: int, down: tuple | None, lost_min: int | None) -> None:
-    """Item 2: the share rule of ``link_coverage`` needs an hour lost, so these stops passed it."""
+def test_stream_window_gaps_catches_a_stop_shorter_than_an_hour(
+    asof: int, flushed: int, journal_now: int, down: tuple | None, lost_min: int | None
+) -> None:
+    """Item 2: the share rule of ``link_coverage`` needs an hour lost, so these stops passed it. Item 9: on a backfill
+    the asof hour is closed and counts whole."""
     from tradedesk.analytics.liquidation_feed import link_coverage
 
     hours = outage_journal(flushed, down)
     first = dict.fromkeys(EXCHANGES, JOURNAL_FROM)
     cov = link_coverage(now_ts=asof, window_s=det.JOURNAL_CHECK_MS // 1000, exchanges=EXCHANGES, first_hour=first, hours=hours)
     assert sd.stream_link_gaps(cov) is None  # the old rule alone
-    why = sd.stream_window_gaps(hours, first, exchanges=EXCHANGES, start_s=asof - 3600, now_s=asof)
+    kw = {"exchanges": EXCHANGES, "start_s": asof - 3600, "now_s": asof, "journal_now_s": journal_now}
+    why = sd.stream_window_gaps(hours, first, **kw)
     if lost_min is None:
         assert why is None
     else:
         assert why == f"collector journal: binance lost {lost_min} min of link in the journal hours over the window (limit 12 min)"
     # No journal for an exchange, or the window inside its first (partial) hour: not checked here.
-    assert sd.stream_window_gaps(hours, {"bybit": JOURNAL_FROM}, exchanges=EXCHANGES, start_s=asof - 3600, now_s=asof) is None
-    assert (
-        sd.stream_window_gaps(hours, dict.fromkeys(EXCHANGES, asof // 3600 * 3600), exchanges=EXCHANGES, start_s=asof - 3600, now_s=asof)
-        is None
-    )
+    assert sd.stream_window_gaps(hours, {"bybit": JOURNAL_FROM}, **kw) is None
+    assert sd.stream_window_gaps(hours, dict.fromkeys(EXCHANGES, asof // 3600 * 3600), **kw) is None
 
 
 def test_a_35_min_stop_empties_the_60_min_stream_cell_and_keeps_the_24_h_one(tmp_path: Path) -> None:
+    """A backfill: the collector journaled the asof hour (14:00) whole, to 15:00 and past it."""
     db = tmp_path / "s.sqlite"
     make_store(db)
-    add_liquidations(db, liq_sample(), hours=outage_journal(utc_s(14, 20), (utc_s(13, 35), utc_s(14, 10))))
+    add_liquidations(db, liq_sample(), hours=outage_journal(utc_s(15, 20), (utc_s(13, 35), utc_s(14, 10))))
     phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), db, tmp_path / "cg"))
     f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
     assert f["liq_stream_long_usd_60m"] is None and f["liq_stream_short_usd_60m"] is None
-    assert miss["liq_stream_60m"].startswith("collector journal: binance lost 26 min")
+    assert miss["liq_stream_60m"].startswith("collector journal: binance lost 36 min")
     assert f["liq_stream_short_usd_24h"] == pytest.approx(LIQ_BUY_USD) and "liq_stream_24h" not in miss
     assert sd.STREAM_LIVE_KEY not in miss  # a backfill
 

@@ -393,7 +393,10 @@ def make_coinglass(root: Path) -> None:
 def test_collect_happy_path_and_rerun_replaces_rows(tmp_path: Path) -> None:
     make_store(tmp_path / "s.sqlite")
     make_coinglass(tmp_path / "cg")
-    rt = SimpleNamespace(binance_spot=FakeSpot(session_rows()), binance_aggtrades=FakeAgg())
+    # The perp too: a backfill whose perp bars failed would leave the minutes alone (review 2026-12-20 slice 4, item 1).
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows()), binance_aggtrades=FakeAgg(), binance_futures=FakeFutures(shifted(session_rows(), 10))
+    )
     now = CK.evening + sd.HOUR_MS
     phases, minutes = asyncio.run(det.collect(DAY, det.PHASES, now, rt, tmp_path / "s.sqlite", tmp_path / "cg"))
     pre, ses, eve = (phases[p]["factors"] for p in det.PHASES)
@@ -441,7 +444,10 @@ def test_coinglass_file_with_non_utf8_bytes_keeps_the_good_lines(tmp_path: Path)
 def test_write_tables_writes_minutes_before_factors_and_tags_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     make_store(tmp_path / "s.sqlite")
     make_coinglass(tmp_path / "cg")
-    rt = SimpleNamespace(binance_spot=FakeSpot(session_rows()), binance_aggtrades=FakeAgg())
+    # The perp too: a backfill whose perp bars failed would leave the minutes alone (review 2026-12-20 slice 4, item 1).
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows()), binance_aggtrades=FakeAgg(), binance_futures=FakeFutures(shifted(session_rows(), 10))
+    )
     now = CK.evening + sd.HOUR_MS
     phases, minutes = asyncio.run(det.collect(DAY, ["session"], now, rt, tmp_path / "s.sqlite", tmp_path / "cg"))
     table = tmp_path / "t"
@@ -898,3 +904,380 @@ def test_a_slow_rest_walk_is_cut_at_its_budget_and_the_post_goes_out_with_the_1m
     row = read_csv(tmp_path / "t" / "factors.csv")[0]
     assert row["block_source"] == "klines_1m" and row["block_poc"] != ""
     assert "REST: TimeoutError: no whole block in 0.05 s; POC approximated from 1m bars" in row["missing"]
+
+
+# ---------------------------------------------------------------- slice 4: our liquidation stream, the USD-M perp
+
+LIQ_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "savage_liquidations_btc_2026-12-18.json"
+
+
+def liq_sample() -> list[dict]:
+    """103 stored BTC liquidations of 18.12 14:15-14:35 UTC, 10 minutes on each side of 09:25 ET (our store, three
+    venues; see the fixture's header)."""
+    fx = json.loads(LIQ_FIXTURE.read_text())
+    return [dict(zip(fx["columns"], r, strict=True)) for r in fx["rows"]]
+
+
+LIQ_SELL_USD, LIQ_BUY_USD = 4005.3286, 45549.66814  # the fixture's sums by side before 09:25 ET, from SQL
+AFTER_SELL_USD, AFTER_BUY_USD = 13251.570420000002, 818762.7664099999  # and in the 10 minutes after it
+
+
+def test_stream_liquidations_on_the_stored_sample() -> None:
+    asof = CK.pre_open
+    assert asof // 1000 == 1797603900  # the sample's middle is the pre-open snapshot
+    s = sd.stream_liquidations(liq_sample(), asof - sd.HOUR_MS, asof)  # the 85 rows after asof are not known yet
+    assert s["n"] == 18
+    assert s["long_usd"] == pytest.approx(LIQ_SELL_USD, rel=1e-12) and s["short_usd"] == pytest.approx(LIQ_BUY_USD, rel=1e-12)
+    s = sd.stream_liquidations(liq_sample(), asof, asof + 10 * MIN)
+    assert s["n"] == 85 and s["long_usd"] == pytest.approx(AFTER_SELL_USD) and s["short_usd"] == pytest.approx(AFTER_BUY_USD)
+    t = asof // 1000 - 60
+
+    def row(
+        symbol: str, side: str, usd: float, *, ts: int = t, venue: str = "binanceusdm", qty: float = 1.0, src: str | None = "z"
+    ) -> dict:
+        return {"ts": ts, "venue": venue, "symbol": symbol, "side": side, "qty": qty, "price": 44000.0, "notional_usd": usd, "qty_src": src}
+
+    extra = [
+        row("BTCDOMUSDT", "sell", 5e4),  # an index, not BTC
+        row("ETHBTC", "sell", 5e4),
+        row("BTCUSDT", "sell", 1e6, ts=asof // 1000),  # at asof: not known yet
+        row("BTCUSDT", "sell", 1e6, ts=(asof - sd.HOUR_MS) // 1000 - 1),  # before the window
+        row("BTCUSD_PERP", "buy", 440_000.0, qty=10.0),  # COIN-M stored before the 2026-12-05 fix: 10 contracts = 1000 USD
+        row("BTCUSDT", "sell", float("nan"), venue="bybit", src=None),  # skipped
+        row("BTC-USD-SWAP", "sell", 250.0, venue="okx", src=None),
+        row("BTCUSDT", "liquidated", 9e9),  # unknown side
+    ]
+    s = sd.stream_liquidations(liq_sample() + extra, asof - sd.HOUR_MS, asof)
+    assert s["n"] == 20
+    assert s["long_usd"] == pytest.approx(LIQ_SELL_USD + 250.0) and s["short_usd"] == pytest.approx(LIQ_BUY_USD + 1000.0)
+    btc = ["BTCUSDT", "BTCUSDC", "BTCUSD1", "BTCU", "BTCUSDT_261225", "BTCUSD_270326", "BTCUSD_PERP", "BTC-USDT-SWAP", "BTC-USD-SWAP"]
+    assert all(sd.BTC_LIQ_SYMBOL.fullmatch(x) for x in btc)
+    assert not any(sd.BTC_LIQ_SYMBOL.fullmatch(x) for x in ("BTCDOMUSDT", "ETHBTC", "WBTCUSDT", "BTCSTUSDT"))
+
+
+def journal_hours(start_s: int, end_s: int, skip: set[tuple[str, int]] = frozenset()) -> list[tuple[str, int, float]]:
+    """A working collector's journal (about 50 s lost per hourly restart), without the ``skip`` (exchange, hour) rows."""
+    h0 = start_s // 3600 * 3600
+    return [(ex, h, 3565.0) for ex in ("binance", "bybit", "okx") for h in range(h0, end_s, 3600) if (ex, h) not in skip]
+
+
+def test_stream_link_gaps_names_the_dead_exchange() -> None:
+    from tradedesk.analytics.liquidation_feed import link_coverage
+
+    now = CK.pre_open // 1000
+    first = dict.fromkeys(("binance", "bybit", "okx"), now - 3 * 86400)
+
+    def cov(hours: list) -> list[dict]:
+        return link_coverage(now_ts=now, window_s=86400, exchanges=("binance", "bybit", "okx"), first_hour=first, hours=hours)
+
+    assert sd.stream_link_gaps(cov(journal_hours(now - 2 * 86400, now))) is None
+    dead = {("binance", h) for h in range(now // 3600 * 3600 - 4 * 3600, now // 3600 * 3600 - 3600, 3600)}
+    why = sd.stream_link_gaps(cov(journal_hours(now - 2 * 86400, now, dead)))
+    # 3 dead hours plus 35 s lost in each of the other hours (restarts); Bybit and OKX lose the same 0.2 h, not material.
+    assert why == "collector journal: binance no link 3.2 of 23.8 h (3 h in a row)"
+
+
+def test_merge_minutes_keeps_minutes_of_either_market() -> None:
+    spot = [{"t": 2, "state": "push"}, {"t": 3, "state": "holding"}]
+    perp = [{"t": 1, "state": "push", "delta": -5.0}, {"t": 3, "state": "absorbed", "delta": 1.0}]
+    got = sd.merge_minutes(spot, perp)
+    assert [r["t"] for r in got] == [1, 2, 3]
+    assert got[0] == {"t": 1, "perp_state": "push", "perp_delta": -5.0}
+    assert got[1] == {"t": 2, "state": "push"}
+    assert got[2] == {"t": 3, "state": "holding", "perp_state": "absorbed", "perp_delta": 1.0}
+    assert sd.merge_minutes([], []) == []
+
+
+def add_liquidations(
+    path: Path, rows: list[dict], *, skip: set[tuple[str, int]] = frozenset(), journal: bool = True, hours: list | None = None
+) -> None:
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE liquidations (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, venue TEXT NOT NULL, symbol TEXT NOT NULL,"
+        " side TEXT NOT NULL, qty REAL NOT NULL, price REAL NOT NULL, notional_usd REAL NOT NULL, qty_src TEXT)"
+    )
+    con.executemany(
+        "INSERT INTO liquidations (ts, venue, symbol, side, qty, price, notional_usd, qty_src) VALUES (?,?,?,?,?,?,?,?)",
+        [(r["ts"], r["venue"], r["symbol"], r["side"], r["qty"], r["price"], r["notional_usd"], r["qty_src"]) for r in rows],
+    )
+    if journal:
+        con.execute(
+            "CREATE TABLE liquidation_stream_hour (exchange TEXT NOT NULL, hour_ts INTEGER NOT NULL, connected_s REAL NOT NULL DEFAULT 0,"
+            " frames INTEGER NOT NULL DEFAULT 0, rows INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,"
+            " reconnects INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (exchange, hour_ts)) WITHOUT ROWID"
+        )
+        if hours is None:
+            hours = journal_hours(CK.pre_open // 1000 - 3 * 86400, CK.evening // 1000 + 3600, skip)
+        con.executemany("INSERT INTO liquidation_stream_hour (exchange, hour_ts, connected_s) VALUES (?,?,?)", hours)
+    con.commit()
+    con.close()
+
+
+def shifted(rows: list[list], d: float) -> list[list]:
+    """The same 1m bars, prices moved by ``d`` (another market: the USD-M perp)."""
+    return [[r[0], *(str(float(x) + d) for x in r[1:5]), *r[5:]] for r in rows]
+
+
+class FakeFutures:
+    """USD-M 1m bars (``rt.binance_futures.klines_range``) from ``rows``, or ``err``."""
+
+    def __init__(self, rows: list[list] | None = None, err: BaseException | None = None) -> None:
+        self.rows, self.err = rows or [], err
+
+    async def klines_range(self, symbol: str, interval: str, start: int, end: int, *, max_pages: int = 4) -> SimpleNamespace:
+        if self.err:
+            raise self.err
+        return SimpleNamespace(data={"rows": [r for r in self.rows if start <= r[0] < end], "complete": True})
+
+
+def test_collect_adds_the_liquidation_stream_and_the_perp(tmp_path: Path) -> None:
+    db = tmp_path / "s.sqlite"
+    make_store(db)
+    add_liquidations(db, liq_sample())
+    make_coinglass(tmp_path / "cg")
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows()), binance_aggtrades=FakeAgg(), binance_futures=FakeFutures(shifted(session_rows(), 10))
+    )
+    phases, minutes = asyncio.run(det.collect(DAY, det.PHASES, CK.evening + sd.HOUR_MS, rt, db, tmp_path / "cg"))
+    pre, ses, eve = (phases[p]["factors"] for p in det.PHASES)
+    # (в) Our stream next to CoinGlass: the sample is the last 10 minutes before 09:25 ET.
+    for span in ("60m", "24h"):
+        assert pre[f"liq_stream_long_usd_{span}"] == pytest.approx(LIQ_SELL_USD) and pre[f"liq_stream_short_usd_{span}"] == pytest.approx(
+            LIQ_BUY_USD
+        )
+    assert not [k for k in phases["pre_open"]["missing"] if k.startswith("liq_stream")]
+    # At the close (21:00 UTC) no row in the last hour, the whole sample in the last 24 h.
+    assert eve["liq_stream_long_usd_60m"] == 0.0 and eve["liq_stream_short_usd_24h"] == pytest.approx(LIQ_BUY_USD + AFTER_BUY_USD)
+    # (г) The perp's block from the archive 'um' (FakeAgg hands out the same synthetic trades for any market).
+    assert pre["perp_block_source"] == "aggtrades_um" and pre["perp_block_poc"] is not None
+    assert pre["block_source"] == "aggtrades_spot"
+    # The perp's own dump and absorption from its 1m bars, beside the spot's.
+    assert ses["perp_dump_side"] == "down" and ses["perp_block_full_low"] == 109.5 and ses["perp_dump_ext"] == pytest.approx(108.8)
+    assert ses["perp_final_state"] == "absorbed" and ses["perp_first_absorbed_ms"] == CK.open_at + 4 * MIN
+    assert ses["dump_ext"] == 98.8 and ses["perp_price"] == pytest.approx(109.8)
+    assert len(minutes) == 90 and minutes[1]["perp_state"] == "weakening" and minutes[1]["state"] == "weakening"
+    text = sd.post_text(DAY.isoformat(), phases)
+    assert "Блок 08:30–09:25 NY, перп USD-M:" in text and "(aggtrades_um)" in text
+    assert "(наш стрім: лонги $4 тис, шорти $46 тис)" in text
+    assert "Перп USD-M: винос вниз о 15:30 UTC+1 / 09:30 NY до 109" in text
+    det.write_tables(tmp_path / "t", DAY, phases, minutes)
+    f = {r["phase"]: r for r in read_csv(tmp_path / "t" / "factors.csv")}
+    assert float(f["pre_open"]["liq_stream_short_usd_60m"]) == pytest.approx(LIQ_BUY_USD, rel=1e-6)
+    assert f["session"]["perp_final_state"] == "absorbed"
+    m = read_csv(tmp_path / "t" / "minutes.csv")
+    assert m[0]["perp_state"] == "push" and m[0]["perp_close"] == "109.2"
+
+
+def test_live_perp_block_without_the_archive_comes_from_its_1m_bars(tmp_path: Path) -> None:
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows(), trades=block_trades()),
+        binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable", "day not published")),
+        binance_futures=FakeFutures(shifted(session_rows(), 10)),
+    )
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.pre_open + MIN, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    assert f["block_source"] == "aggtrades_spot_rest" and rt.binance_spot.agg_calls == [(CK.block_start, CK.pre_open)]  # REST for spot only
+    assert f["perp_block_source"] == "klines_1m" and (f["perp_block_low"], f["perp_block_high"]) == (109.5, 110.5)
+    assert (
+        miss["perp_block_poc_aggtrades"]
+        == "archive: data_unavailable: day not published; no REST walk for USD-M; POC approximated from 1m bars"
+    )
+
+
+@pytest.mark.parametrize("broken", ["journal_gap", "no_table", "no_journal"])
+def test_liquidation_stream_failures_go_to_missing_and_the_post_still_goes_out(tmp_path: Path, broken: str) -> None:
+    db = tmp_path / "s.sqlite"
+    make_store(db)
+    h = CK.pre_open // 1000 // 3600 * 3600
+    if broken == "journal_gap":  # Binance's stream down 3 whole hours before 09:25 ET: a partial sum, not a quiet market
+        add_liquidations(db, liq_sample(), skip={("binance", h - k * 3600) for k in (1, 2, 3)})
+    elif broken == "no_journal":
+        add_liquidations(db, liq_sample(), journal=False)
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows()),
+        binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable")),
+        binance_futures=FakeFutures(err=ProviderError("binance_futures", "rate_limited", "HTTP 429")),
+    )
+    phases, minutes = asyncio.run(det.collect(DAY, det.PHASES, CK.evening + sd.HOUR_MS, rt, db, tmp_path / "cg"))
+    pre, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    assert all(pre[f"liq_stream_{s}_usd_{w}"] is None for s in ("long", "short") for w in ("60m", "24h"))
+    want = {
+        "journal_gap": "collector journal: binance no link",
+        "no_table": "no such table: liquidations",
+        "no_journal": "no such table: liquidation_stream_hour",
+    }[broken]
+    assert want in miss["liq_stream_60m"] and want in miss["liq_stream_24h"]
+    # The perp's 1m bars failed: its block and session are reasons, the spot's are untouched.
+    assert "rate_limited" in miss["perp_block"] and "rate_limited" in phases["session"]["missing"]["perp_dump"]
+    assert phases["session"]["factors"]["perp_dump_side"] is None and phases["session"]["factors"]["dump_side"] == "down"
+    assert len(minutes) == 90 and "perp_state" not in minutes[0]
+    text = sd.post_text(DAY.isoformat(), phases)
+    assert "Перп USD-M: без даних (1m bars: rate_limited: HTTP 429)." in text and "наш стрім: лонги —, шорти —" in text
+    det.write_tables(tmp_path / "t", DAY, phases, minutes)
+    assert want in read_csv(tmp_path / "t" / "factors.csv")[0]["missing"]
+
+
+def test_minutes_of_a_perp_only_dump_are_written_with_empty_spot_columns(tmp_path: Path) -> None:
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows(dump=False)),
+        binance_aggtrades=FakeAgg(),
+        binance_futures=FakeFutures(shifted(session_rows(), 10)),
+    )
+    phases, minutes = asyncio.run(det.collect(DAY, ["session"], CK.session_end + MIN, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert phases["session"]["factors"]["dump_side"] is None and phases["session"]["factors"]["perp_dump_side"] == "down"
+    assert len(minutes) == 90 and "state" not in minutes[0]
+    det.write_tables(tmp_path / "t", DAY, phases, minutes)
+    m = read_csv(tmp_path / "t" / "minutes.csv")
+    assert len(m) == 90 and m[0]["state"] == "" and m[0]["perp_state"] == "push" and m[4]["perp_state"] == "absorbed"
+    text = sd.post_text(DAY.isoformat(), phases)
+    assert "Сесія: виносу за блок 09:30–10:00 NY не було." in text and "Перп USD-M: винос вниз" in text
+
+
+# ---------------------------------------------------------------- review 2026-12-20 slice 4: blockers 1-3
+
+
+def two_markets(spot_err: ProviderError | None = None, perp_err: ProviderError | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        binance_spot=FakeSpot(err=spot_err) if spot_err else FakeSpot(session_rows()),
+        binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable")),
+        binance_futures=FakeFutures(err=perp_err) if perp_err else FakeFutures(shifted(session_rows(), 10)),
+    )
+
+
+@pytest.mark.parametrize("failed", ["spot", "perp"])
+def test_backfill_with_one_market_failed_leaves_the_minutes_file_alone(tmp_path: Path, failed: str) -> None:
+    """Item 1: a morning backfill whose 1m bars failed on one market still has the other market's minutes; it must not
+    rewrite the day and blank the failed market's live columns."""
+    table = tmp_path / "t"
+    recs, m = asyncio.run(det.collect(DAY, ["session"], CK.session_end + MIN, two_markets(), tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["session"]["run_kind"] == "live"
+    det.write_tables(table, DAY, recs, m)
+    live = read_csv(table / "minutes.csv")
+    assert len(live) == 90 and live[0]["state"] == "push" and live[0]["perp_state"] == "push"
+    before = (table / "minutes.csv").read_bytes()
+    err = ProviderError("binance", "rate_limited", "HTTP 429")
+    rt = two_markets(spot_err=err) if failed == "spot" else two_markets(perp_err=err)
+    later = CK.evening + 12 * sd.HOUR_MS
+    recs, m = asyncio.run(det.collect(DAY, ["session"], later, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["session"]["run_kind"] == "backfill" and len(m) == 90  # the other market's minutes are there
+    assert ("dump" if failed == "spot" else "perp_dump") in recs["session"]["missing"]
+    det.write_tables(table, DAY, recs, m)
+    assert (table / "minutes.csv").read_bytes() == before
+    assert {r["run_kind"] for r in read_csv(table / "factors.csv")} == {"live", "backfill"}
+    # A healthy backfill still replaces the day's minutes with its own run.
+    recs, m = asyncio.run(det.collect(DAY, ["session"], later, two_markets(), tmp_path / "none.sqlite", tmp_path / "cg"))
+    det.write_tables(table, DAY, recs, m)
+    after = read_csv(table / "minutes.csv")
+    assert len(after) == 90 and after[0]["run_id"] != live[0]["run_id"] and after[0]["state"] == "push"
+
+
+EXCHANGES = ("binance", "bybit", "okx")
+JOURNAL_FROM = CK.pre_open // 1000 // 3600 * 3600 - 3 * 86400
+
+
+def outage_journal(flushed_s: int, down: tuple[int, int] | None = None) -> list[tuple[str, int, float]]:
+    """A working collector's journal (35 s lost per hour), journaled up to ``flushed_s`` (the end of the last 10 min
+    run), with Binance without link in ``down`` = [from, to) unix s."""
+    out = []
+    for ex in EXCHANGES:
+        for h in range(JOURNAL_FROM, flushed_s, 3600):
+            top = min(h + 3600, flushed_s)
+            lost = max(0, min(top, down[1]) - max(h, down[0])) if down and ex == "binance" else 0
+            out.append((ex, h, float(max(0, top - h - 35 - lost))))
+    return out
+
+
+def utc_s(hh: int, mm: int) -> int:
+    return utc_ms(2026, 12, 18, hh, mm) // 1000
+
+
+BACKFILL_S = 12 * 3600  # a backfill runs hours after asof: the journal has closed the asof hour
+
+
+@pytest.mark.parametrize(
+    ("asof", "flushed", "journal_now", "down", "lost_min"),
+    [
+        # Live runs (a minute after asof): the asof hour is still being written, only its part up to asof - 15 min counts.
+        (utc_s(14, 25), utc_s(14, 20), utc_s(14, 26), (utc_s(13, 35), utc_s(14, 10)), 26),  # 35 min of the 60 min window
+        (utc_s(14, 25), utc_s(14, 20), utc_s(14, 26), (utc_s(13, 25), utc_s(14, 10)), 36),  # 45 min, all inside the window
+        # The evening asof, only the newest hour: 30 min lost, but the 10 min connected in 20:45-20:55 hide 9 of them.
+        (utc_s(21, 0), utc_s(20, 55), utc_s(21, 1), (utc_s(20, 10), utc_s(20, 40)), 21),
+        (utc_s(14, 25), utc_s(14, 20), utc_s(14, 26), (utc_s(13, 50), utc_s(13, 53)), None),  # a short blip
+        (utc_s(14, 25), utc_s(14, 25) - 605, utc_s(14, 26), None, None),  # healthy, a run still going: its tail is not journaled
+        (utc_s(21, 0), utc_s(21, 0) - 605, utc_s(21, 1), None, None),
+        # Backfills (item 9): the asof hour is journaled whole and counts whole, so a loss before asof - 15 min is not
+        # hidden by the connected seconds after it.
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, (utc_s(13, 50), utc_s(14, 10)), 21),  # 20 min stop
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, (utc_s(13, 49), utc_s(14, 11)), 23),  # 22 min stop
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, (utc_s(13, 35), utc_s(14, 10)), 36),
+        (utc_s(21, 0), utc_s(21, 10), utc_s(21, 0) + BACKFILL_S, (utc_s(20, 10), utc_s(20, 40)), 31),
+        (utc_s(14, 25), utc_s(15, 10), utc_s(14, 25) + BACKFILL_S, None, None),  # healthy: 35 s x 2 hours lost
+        (utc_s(21, 0), utc_s(21, 10), utc_s(21, 0) + BACKFILL_S, None, None),
+    ],
+    ids=[
+        "35min",
+        "45min",
+        "evening_30min",
+        "blip",
+        "healthy_pre_open",
+        "healthy_evening",
+        "backfill_20min",
+        "backfill_22min",
+        "backfill_35min",
+        "backfill_evening_30min",
+        "backfill_healthy_pre_open",
+        "backfill_healthy_evening",
+    ],
+)
+def test_stream_window_gaps_catches_a_stop_shorter_than_an_hour(
+    asof: int, flushed: int, journal_now: int, down: tuple | None, lost_min: int | None
+) -> None:
+    """Item 2: the share rule of ``link_coverage`` needs an hour lost, so these stops passed it. Item 9: on a backfill
+    the asof hour is closed and counts whole."""
+    from tradedesk.analytics.liquidation_feed import link_coverage
+
+    hours = outage_journal(flushed, down)
+    first = dict.fromkeys(EXCHANGES, JOURNAL_FROM)
+    cov = link_coverage(now_ts=asof, window_s=det.JOURNAL_CHECK_MS // 1000, exchanges=EXCHANGES, first_hour=first, hours=hours)
+    assert sd.stream_link_gaps(cov) is None  # the old rule alone
+    kw = {"exchanges": EXCHANGES, "start_s": asof - 3600, "now_s": asof, "journal_now_s": journal_now}
+    why = sd.stream_window_gaps(hours, first, **kw)
+    if lost_min is None:
+        assert why is None
+    else:
+        assert why == f"collector journal: binance lost {lost_min} min of link in the journal hours over the window (limit 12 min)"
+    # No journal for an exchange, or the window inside its first (partial) hour: not checked here.
+    assert sd.stream_window_gaps(hours, {"bybit": JOURNAL_FROM}, **kw) is None
+    assert sd.stream_window_gaps(hours, dict.fromkeys(EXCHANGES, asof // 3600 * 3600), **kw) is None
+
+
+def test_a_35_min_stop_empties_the_60_min_stream_cell_and_keeps_the_24_h_one(tmp_path: Path) -> None:
+    """A backfill: the collector journaled the asof hour (14:00) whole, to 15:00 and past it."""
+    db = tmp_path / "s.sqlite"
+    make_store(db)
+    add_liquidations(db, liq_sample(), hours=outage_journal(utc_s(15, 20), (utc_s(13, 35), utc_s(14, 10))))
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), db, tmp_path / "cg"))
+    f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    assert f["liq_stream_long_usd_60m"] is None and f["liq_stream_short_usd_60m"] is None
+    assert miss["liq_stream_60m"].startswith("collector journal: binance lost 36 min")
+    assert f["liq_stream_short_usd_24h"] == pytest.approx(LIQ_BUY_USD) and "liq_stream_24h" not in miss
+    assert sd.STREAM_LIVE_KEY not in miss  # a backfill
+
+
+def test_a_live_run_labels_the_60_min_stream_figure_and_the_backfill_does_not(tmp_path: Path) -> None:
+    """Item 3: live, the collector has not stored its last ~10 min of rows yet; the figure stays, labelled."""
+    db = tmp_path / "s.sqlite"
+    make_store(db)
+    add_liquidations(db, liq_sample())
+    recs, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.pre_open + MIN, two_markets(), db, tmp_path / "cg"))
+    f, miss = recs["pre_open"]["factors"], recs["pre_open"]["missing"]
+    assert recs["pre_open"]["run_kind"] == "live" and f["liq_stream_short_usd_60m"] == pytest.approx(LIQ_BUY_USD)
+    assert miss[sd.STREAM_LIVE_KEY] == sd.STREAM_LIVE_NOTE and not [k for k in miss if k in ("liq_stream_60m", "liq_stream_24h")]
+    text = sd.post_text(DAY.isoformat(), recs)
+    assert "(наш стрім live, без останніх ~10 хв: лонги $4 тис, шорти $46 тис)" in text
+    assert sd.STREAM_LIVE_KEY not in text  # shown in its line, not as a missing input
+    det.write_tables(tmp_path / "t", DAY, recs, [])
+    assert f"{sd.STREAM_LIVE_KEY}: {sd.STREAM_LIVE_NOTE}" in read_csv(tmp_path / "t" / "factors.csv")[0]["missing"]
+    back, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), db, tmp_path / "cg"))
+    assert back["pre_open"]["run_kind"] == "backfill" and sd.STREAM_LIVE_KEY not in back["pre_open"]["missing"]
+    assert "(наш стрім: лонги $4 тис" in sd.post_text(DAY.isoformat(), back)

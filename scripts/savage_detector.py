@@ -14,21 +14,29 @@ Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents 
             within ``REST_BUDGET_S``; from 1m bars, said in ``missing``, only when both fail), walls from
             ``book_wall_event`` (last 24 h) and open now (spot and USD-M), CoinGlass taker flow and liquidations. The
             columns ``book_binance_1_*`` and ``book_binanceusdm_*_{imb,delta_btc}_*`` are no longer filled from 20.12
-            (the store rarely has those bands); older rows keep them.
-  session   asof 11:00 ET: the dump beyond the block in 09:30-10:00 ET and one row per minute of absorption state.
-  evening   asof the NYSE close (16:00 ET): the snapshot factors again and the move since the 09:30 open.
+            (the store rarely has those bands); older rows keep them. From slice 4: the USD-M perp's block
+            (``perp_block_*``: the archive ``um``, else 1m bars of fapi; no REST walk, see ``fetch_trades``) and our
+            own liquidation stream (``liq_stream_{long,short}_usd_{60m,24h}``: table ``liquidations``, BTC contracts
+            of Binance USD-M / COIN-M, Bybit and OKX; a lower bound, Binance sends one per symbol a second; empty with
+            a reason when the collector's connection journal shows a material gap, see ``stream_liq_factors``).
+  session   asof 11:00 ET: the dump beyond the block in 09:30-10:00 ET and one row per minute of absorption state,
+            for spot and the USD-M perp (``perp_*`` factors and minute columns; a minute row exists when either
+            market has one).
+  evening   asof the NYSE close (16:00 ET): the snapshot factors again (incl. ``liq_stream_*``) and the move since
+            the 09:30 open.
 A phase whose asof is still in the future is skipped. Every factor that cannot be computed is an empty cell with a reason
 in the ``missing`` column (never an exception). Network only through the runtime providers (``build_server()``).
 
 Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, default $TRADEDESK_COINGLASS_LIVE_DIR,
 else the collector's directory under /home/tradedesk; written by ``scripts/coinglass_live.py`` until the Hobbyist plan
-ends on 2027-01-08), Binance spot 1m klines and aggTrades.
+ends on 2027-01-08), Binance spot and USD-M 1m klines and aggTrades.
 Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date, phase and ``run_kind``) and ``minutes.csv``
 (one row per minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run).
 ``run_kind`` is ``live`` when the run comes within ``LIVE_LAG_MS`` of the phase's asof, else ``backfill``: the next-morning
 backfill (aggTrades POC) does not overwrite the live snapshot the post showed. A rerun of the same date and kind replaces
-its rows; ``minutes.csv`` keeps the latest session run of the day that has minute rows (a backfill without any, e.g.
-after a failed 1m-bar fetch, leaves them; match their ``run_id`` to the session row). An
+its rows; ``minutes.csv`` keeps the latest session run of the day that has minute rows (a backfill without any, or
+whose 1m bars failed for spot or the perp, leaves the file alone; match their ``run_id`` to the session row). On a
+live run the 60 min ``liq_stream_*`` figure may lack the collector's last ~10 min of rows: ``missing`` says so. An
 unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
 The minute ``cg_taker_*_delta_usd`` lags its bar by the poll offset (about 45 s, see ``minute_taker_delta``). The
 post goes to stdout, to ``--out`` and with ``--telegram`` to the group's ``agents`` topic (``scripts/tg_send.py``)
@@ -64,6 +72,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import common_helpers as cmn  # noqa: E402
 
 from tradedesk.analytics import savage_detector as sd  # noqa: E402
+from tradedesk.analytics.liquidation_feed import JOURNAL_EXCHANGE, link_coverage  # noqa: E402
 from tradedesk.analytics.tradfi_offhours import ET  # noqa: E402
 from tradedesk.core.errors import ProviderError  # noqa: E402
 
@@ -92,6 +101,7 @@ BOOK_VENUES = ("binance", "binanceusdm")  # open walls at asof from both
 # reached neither (+-0.25 % in 41-65 %, but the collector stores no such column). docs/changes/...-slice3.md. Keys
 # name the store columns; ``Store.depth_rows`` reads only bid_05 / ask_05.
 BOOK_BANDS: dict[str, dict[str, float]] = {"binance": {"05": 0.005}, "binanceusdm": {}}
+JOURNAL_CHECK_MS = 3 * sd.HOUR_MS + 15 * sd.MIN_MS  # liquidation_feed: a window of 3 h 15 min always holds two whole hours
 MINUTE_COLS = ("t", "close", "ext", "new_ext", "against", "with_", "delta", "cvd", "back_in_block", "since_ext", "state")
 
 
@@ -190,6 +200,32 @@ class Store:
         )
         return self.con.execute(q, (*sd.WALL_VENUES, SYMBOL, start_ms, end_ms)).fetchall()
 
+    def liquidation_rows(self, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        """Stored liquidations whose symbol starts with 'BTC' in the window (``sd.stream_liquidations`` picks the BTC
+        contracts and cuts the window exactly)."""
+        assert self.con is not None
+        cols = ("ts", "venue", "symbol", "side", "qty", "price", "notional_usd", "qty_src")
+        q = f"SELECT {', '.join(cols)} FROM liquidations WHERE symbol >= 'BTC' AND symbol < 'BTD' AND ts >= ? AND ts < ?"
+        return [dict(zip(cols, r, strict=True)) for r in self.con.execute(q, (start_ms // 1000, -(-end_ms // 1000)))]
+
+    def liquidation_journal(self, since_s: int, until_s: int) -> dict[str, Any]:
+        """The collector's connection journal for the window, as ``Store.liquidation_stream_window`` in the server's
+        store (``first`` = exchange -> oldest hour, ``hours`` = (exchange, hour_ts, connected_s))."""
+        assert self.con is not None
+        ex = tuple(JOURNAL_EXCHANGE.values())
+        marks = ",".join("?" * len(ex))
+        first = self.con.execute(
+            f"SELECT exchange, MIN(hour_ts) FROM liquidation_stream_hour WHERE hour_ts >= 0 AND hour_ts <= ?"
+            f" AND exchange IN ({marks}) GROUP BY exchange",
+            (until_s, *ex),
+        ).fetchall()
+        hours = self.con.execute(
+            "SELECT exchange, hour_ts, connected_s FROM liquidation_stream_hour WHERE hour_ts > ? AND hour_ts <= ?"
+            f" AND typeof(connected_s) IN ('integer', 'real') AND exchange IN ({marks}) ORDER BY exchange, hour_ts",
+            (since_s - 3600, until_s, *ex),
+        ).fetchall()
+        return {"first": {r[0]: r[1] for r in first}, "hours": [tuple(r) for r in hours]}
+
     def close(self) -> None:
         if self.con is not None:
             self.con.close()
@@ -285,6 +321,61 @@ def flow_factors(ph: Phase, cg: CoinGlass, block: tuple[int, int] | None) -> Non
         ph.factors[fields[0]], ph.factors[fields[1]] = w["values"]
 
 
+def stream_liq_factors(ph: Phase, store: Store, now: int, live: bool = False) -> None:
+    """Our own liquidation stream (``liquidations``, all three collector venues, BTC contracts) next to CoinGlass's
+    ``cg_liq_*``: USD of longs / shorts liquidated in the last 60 min and 24 h. A window is a reason, not a number, when
+    the store cannot be read, when no collector journal covers it, or when the journal shows a material gap for any
+    exchange (a partial sum would read as a quiet market). The journal is checked over at least ``JOURNAL_CHECK_MS``:
+    its rules need 75 min (share) and 2 h 15 min (two dead hours in a row), more than the 60 min window. They miss a
+    stop shorter than an hour, so the 60 min window also has ``sd.stream_window_gaps`` (12 min lost in the journal hours
+    over it; ``now``, the run's wall clock in ms, tells it which hours the journal has closed and so count whole). Hourly
+    and 15 min behind, the journal does not see a stop in the last 15 min before asof: such a 60 min zero is not proven
+    quiet. On a live run the connected seconds of the collector's last run (up to 15 min) can also hide a loss before
+    them in the asof hour.
+
+    ``live`` (a run within ``LIVE_LAG_MS`` of asof): the collector stores rows in batches of 100 or at the end of its
+    10 min run, so the last ~10 min of Bybit and OKX (a few minutes of Binance) are often not in the store yet. The 60
+    min figure stays, with ``sd.STREAM_LIVE_KEY`` in ``missing`` (the post labels it); the backfill row has the tail."""
+    asof = ph.asof
+    spans = {"60m": sd.HOUR_MS, "24h": sd.DAY_MS}
+    for span, ms in spans.items():
+        group, fields = f"liq_stream_{span}", [f"liq_stream_long_usd_{span}", f"liq_stream_short_usd_{span}"]
+        if store.con is None:
+            ph.fail(group, fields, f"store {store.reason}")
+            continue
+        check_s = max(ms, JOURNAL_CHECK_MS) // 1000
+        try:
+            rows = store.liquidation_rows(asof - ms, asof)
+            journal = store.liquidation_journal(asof // 1000 - check_s, asof // 1000)
+        except sqlite3.Error as e:
+            ph.fail(group, fields, reason_of(e))
+            continue
+        cov = link_coverage(
+            now_ts=asof // 1000,
+            window_s=check_s,
+            exchanges=tuple(JOURNAL_EXCHANGE.values()),
+            first_hour=journal["first"],
+            hours=journal["hours"],
+        )
+        gaps = sd.stream_link_gaps(cov)
+        if not gaps and span == "60m":
+            gaps = sd.stream_window_gaps(
+                journal["hours"],
+                journal["first"],
+                exchanges=tuple(JOURNAL_EXCHANGE.values()),
+                start_s=(asof - ms) // 1000,
+                now_s=asof // 1000,
+                journal_now_s=now // 1000,
+            )
+        if gaps or not any(c["checked_s"] for c in cov):
+            ph.fail(group, fields, gaps or "no collector journal covers the window")
+            continue
+        s = sd.stream_liquidations(rows, asof - ms, asof)
+        ph.factors[fields[0]], ph.factors[fields[1]] = s["long_usd"], s["short_usd"]
+        if live and span == "60m":
+            ph.missing[sd.STREAM_LIVE_KEY] = sd.STREAM_LIVE_NOTE
+
+
 BLOCK_FIELDS = ("block_high", "block_low", "block_poc", "block_vwap", "block_volume_btc", "block_delta_btc", "block_source")
 
 
@@ -296,7 +387,11 @@ def block_factors(
     start: int,
     end: int,
     source: str | None = "aggtrades_spot",
+    prefix: str = "",
+    k_why: str | None = None,
 ) -> None:
+    """The block's factors from aggTrades, else from 1m bars (``k_why``: why there are none); ``prefix`` 'perp_' for
+    the USD-M perp."""
     b = sd.trade_block(trades, start, end) if trades is not None else None
     if b is None:
         if trades_why is None:
@@ -304,21 +399,21 @@ def block_factors(
         b = sd.kline_block(k, start, end) if k is not None else None
         source = "klines_1m"
         if b is not None:
-            ph.missing["block_poc_aggtrades"] = f"{trades_why}; POC approximated from 1m bars"
+            ph.missing[f"{prefix}block_poc_aggtrades"] = f"{trades_why}; POC approximated from 1m bars"
     if b is None:
-        ph.fail("block", BLOCK_FIELDS, f"aggTrades: {trades_why}; 1m bars: none in the block")
+        bars = k_why if k is None and k_why else "none in the block"
+        ph.fail(f"{prefix}block", [prefix + f for f in BLOCK_FIELDS], f"aggTrades: {trades_why}; 1m bars: {bars}")
         return
-    ph.factors.update(
-        {
-            "block_high": b["high"],
-            "block_low": b["low"],
-            "block_poc": b["poc"],
-            "block_vwap": b["vwap"],
-            "block_volume_btc": b["volume"],
-            "block_delta_btc": b["delta"],
-            "block_source": source,
-        }
-    )
+    vals = {
+        "block_high": b["high"],
+        "block_low": b["low"],
+        "block_poc": b["poc"],
+        "block_vwap": b["vwap"],
+        "block_volume_btc": b["volume"],
+        "block_delta_btc": b["delta"],
+        "block_source": source,
+    }
+    ph.factors.update({prefix + k_: v for k_, v in vals.items()})
 
 
 def minute_taker_delta(obs: Mapping[int, Any], t: int) -> float | None:
@@ -331,51 +426,76 @@ def minute_taker_delta(obs: Mapping[int, Any], t: int) -> float | None:
     return w["values"][0] - w["values"][1] if w["complete"] and w["values"] else None
 
 
-def session_factors(ph: Phase, ck: sd.SessionClock, k: Mapping[str, Any] | None, k_why: str | None, cg: CoinGlass) -> list[dict[str, Any]]:
-    fields = (
-        "block_full_high",
-        "block_full_low",
-        "price_open",
-        "dump_side",
-        "dump_ms",
-        "dump_ext",
-        "dump_depth_pct",
-        "final_state",
-        "first_absorbed_ms",
-        "price",
-    )
+SESSION_FIELDS = (
+    "block_full_high",
+    "block_full_low",
+    "price_open",
+    "dump_side",
+    "dump_ms",
+    "dump_ext",
+    "dump_depth_pct",
+    "final_state",
+    "first_absorbed_ms",
+    "price",
+)
+
+
+def dump_factors(ph: Phase, ck: sd.SessionClock, k: Mapping[str, Any] | None, k_why: str | None, prefix: str = "") -> list[dict[str, Any]]:
+    """The dump and the absorption minutes of one market's 1m bars; factors under ``prefix`` ('perp_' for USD-M)."""
+    fields = [prefix + f for f in SESSION_FIELDS]
     if k is None:
-        ph.fail("dump", fields, f"1m bars: {k_why}")
+        ph.fail(f"{prefix}dump", fields, f"1m bars: {k_why}")
         return []
     kb = sd.kline_block(k, ck.block_start, ck.open_at)
     n_open = int(((k["t"] >= ck.open_at) & (k["t"] < ck.sweep_end)).sum())
     if kb is None or n_open == 0:
-        ph.fail("dump", fields, "no 1m bars in the block or in 09:30-10:00 ET")
+        ph.fail(f"{prefix}dump", fields, "no 1m bars in the block or in 09:30-10:00 ET")
         return []
     if kb["minutes"] < 60 or n_open < 30:
-        ph.missing["klines_gaps"] = f"1m bars: {kb['minutes']}/60 in the block, {n_open}/30 in 09:30-10:00 ET"
+        ph.missing[f"{prefix}klines_gaps"] = f"1m bars: {kb['minutes']}/60 in the block, {n_open}/30 in 09:30-10:00 ET"
     i_open = k["t"] == ck.open_at
-    ph.factors.update(
-        {"block_full_high": kb["high"], "block_full_low": kb["low"], "price_open": float(k["o"][i_open][0]) if i_open.any() else None}
-    )
     side, idx = sd.find_dump(k, ck, kb["high"], kb["low"])
-    ph.factors["dump_side"] = side
-    ph.factors["price"] = sd.price_at(k, ph.asof)
-    if side not in ("down", "up") or idx is None:
-        for f in ("dump_ms", "dump_ext", "dump_depth_pct", "final_state", "first_absorbed_ms"):
-            ph.factors[f] = None
-        return []
-    rows = sd.absorption_minutes(k, idx, ck.session_end, side, kb["high"], kb["low"], ck.open_at)
-    s = sd.session_summary(rows, side, kb["high"], kb["low"])
-    ph.factors.update(
+    vals: dict[str, Any] = dict.fromkeys(SESSION_FIELDS)
+    vals.update(
         {
-            "dump_ms": int(k["t"][idx]),
-            "dump_ext": s["ext"],
-            "dump_depth_pct": s["depth_pct"],
-            "final_state": s["final_state"],
-            "first_absorbed_ms": s["first_absorbed_ms"],
+            "block_full_high": kb["high"],
+            "block_full_low": kb["low"],
+            "price_open": float(k["o"][i_open][0]) if i_open.any() else None,
+            "dump_side": side,
+            "price": sd.price_at(k, ph.asof),
         }
     )
+    rows: list[dict[str, Any]] = []
+    if side in ("down", "up") and idx is not None:
+        rows = sd.absorption_minutes(k, idx, ck.session_end, side, kb["high"], kb["low"], ck.open_at)
+        s = sd.session_summary(rows, side, kb["high"], kb["low"])
+        vals.update(
+            {
+                "dump_ms": int(k["t"][idx]),
+                "dump_ext": s["ext"],
+                "dump_depth_pct": s["depth_pct"],
+                "final_state": s["final_state"],
+                "first_absorbed_ms": s["first_absorbed_ms"],
+            }
+        )
+    ph.factors.update({prefix + f: v for f, v in vals.items()})
+    return rows
+
+
+def session_factors(
+    ph: Phase,
+    ck: sd.SessionClock,
+    k: Mapping[str, Any] | None,
+    k_why: str | None,
+    cg: CoinGlass,
+    kp: Mapping[str, Any] | None = None,
+    kp_why: str | None = "not fetched",
+) -> list[dict[str, Any]]:
+    """Spot (``k``) and USD-M perp (``kp``) dumps; the minute rows of both (perp columns ``perp_*``) with CoinGlass
+    taker flow per minute."""
+    rows = sd.merge_minutes(dump_factors(ph, ck, k, k_why), dump_factors(ph, ck, kp, kp_why, "perp_"))
+    if not rows:
+        return []
     recs, why = cg.records(ck.open_at - sd.BAR4H_MS, ck.session_end)
     obs = {name: sd.cg_running_obs(recs, key, TAKER_FIELDS) for name, key in CG_TAKER.items()} if not why else {}
     for r in rows:
@@ -389,11 +509,13 @@ def session_factors(ph: Phase, ck: sd.SessionClock, k: Mapping[str, Any] | None,
 # ---------------------------------------------------------------- network inputs
 
 
-async def fetch_klines(rt: Any, start: int, end: int, now: int) -> tuple[dict[str, Any] | None, str | None]:
+async def fetch_klines(rt: Any, start: int, end: int, now: int, market: str = "spot") -> tuple[dict[str, Any] | None, str | None]:
+    """Closed 1m bars of BTCUSDT on Binance spot (``market`` 'spot') or USD-M (``'um'``), or (None, reason)."""
     if rt is None:
         return None, "network off (--no-net)"
     try:
-        f = await rt.binance_spot.klines_range(SYMBOL, "1m", start, end, max_pages=2)
+        venue = rt.binance_spot if market == "spot" else rt.binance_futures
+        f = await venue.klines_range(SYMBOL, "1m", start, end, max_pages=2)
     except Exception as e:  # ProviderError or anything else: the row is still written, with the reason
         return None, reason_of(e)
     k = sd.closed_klines(sd.parse_klines(f.data.get("rows", [])), now)
@@ -402,17 +524,22 @@ async def fetch_klines(rt: Any, start: int, end: int, now: int) -> tuple[dict[st
     return k, None
 
 
-async def fetch_trades(rt: Any, start: int, end: int) -> tuple[dict[str, Any] | None, str | None, str | None]:
+async def fetch_trades(rt: Any, start: int, end: int, market: str = "spot") -> tuple[dict[str, Any] | None, str | None, str | None]:
     """(trades, None, source) of the block, or (None, reason, None). The data.binance.vision archive first (one file,
-    published the next day: the backfill), else the REST ``aggTrades`` pages (live, about 60 requests a block). Any
-    failure of both is a reason for the row, never an exception: the post still goes out with the 1m-bar POC."""
+    published the next day: the backfill), else, for spot only, the REST ``aggTrades`` pages (live, about 60 requests a
+    block). The USD-M perp (``market`` 'um') has no REST walk: its block holds about twice the spot trades (17.12: 755 k
+    against 399 k in 4 h), about 170 pages of fapi weight 20 a block, over the 2400 weight a minute and the 90 s budget;
+    live, its POC is from 1m bars. Any failure is a reason for the row, never an exception: the post still goes out
+    with the 1m-bar POC."""
     if rt is None:
         return None, "network off (--no-net)", None
     try:
-        f = await rt.binance_aggtrades.windows("spot", SYMBOL, [(start, end)])
-        return f.data[0], None, "aggtrades_spot"  # one dict per window by contract; an empty list is a reason, not a crash
+        f = await rt.binance_aggtrades.windows(market, SYMBOL, [(start, end)])
+        return f.data[0], None, f"aggtrades_{market}"  # one dict per window by contract; an empty list is a reason, not a crash
     except Exception as e:  # as in fetch_klines
         why = f"archive: {reason_of(e)}"
+    if market != "spot":
+        return None, f"{why}; no REST walk for USD-M", None
     try:
         f = await asyncio.wait_for(rt.binance_spot.agg_trades_range(SYMBOL, start, end), REST_BUDGET_S)
         return f.data, None, "aggtrades_spot_rest"
@@ -456,6 +583,9 @@ async def collect(
     try:
         end = min(max(phase_asof(ck, p) for p in phases), now)
         k, k_why = await fetch_klines(rt, ck.block_start, end, now)
+        kp, kp_why = None, None
+        if {"pre_open", "session"} & set(phases):
+            kp, kp_why = await fetch_klines(rt, ck.block_start, min(ck.session_end, end), now, "um")
         for p in phases:
             ph = Phase(phase_asof(ck, p))
             if p == "pre_open":
@@ -463,12 +593,15 @@ async def collect(
                 ph.factors["price"] = sd.price_at(k, ph.asof) if k is not None else None
                 if k is None:
                     ph.missing["price"] = f"1m bars: {k_why}"
-                block_factors(ph, trades, t_why, k, ck.block_start, ck.pre_open, t_source)
+                block_factors(ph, trades, t_why, k, ck.block_start, ck.pre_open, t_source, k_why=k_why)
+                trades, t_why, t_source = await fetch_trades(rt, ck.block_start, ck.pre_open, "um")
+                block_factors(ph, trades, t_why, kp, ck.block_start, ck.pre_open, t_source, prefix="perp_", k_why=kp_why)
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, (ck.block_start, ck.pre_open))
+                stream_liq_factors(ph, store, now, run_kind(ph.asof, now) == "live")
             elif p == "session":
-                minutes = session_factors(ph, ck, k, k_why, cg)
+                minutes = session_factors(ph, ck, k, k_why, cg, kp, kp_why)
             else:
                 price = sd.price_at(k, ph.asof) if k is not None else None
                 i_open = k["t"] == ck.open_at if k is not None else None
@@ -480,6 +613,7 @@ async def collect(
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, None)
+                stream_liq_factors(ph, store, now, run_kind(ph.asof, now) == "live")
             out[p] = {**ph.as_dict(), "run_kind": run_kind(ph.asof, now)}
     finally:
         store.close()
@@ -561,16 +695,21 @@ def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, A
                 "t_utc": iso(r["t"]),
                 "run_utc": run,
                 "run_id": run_id,
-                **{c: r[c] for c in MINUTE_COLS if c != "t"},
+                # A minute only the perp has (its dump came first) leaves the spot columns empty, and the other way round.
+                **{c: r.get(c) for c in MINUTE_COLS if c != "t"},
+                **{f"perp_{c}": r.get(f"perp_{c}") for c in MINUTE_COLS if c != "t"},
                 **{c: v for c, v in r.items() if c.startswith("cg_")},
             }
             for r in minutes
         ]
-        # A rerun replaces the whole day: its dump may now start at another minute, or not at all. A backfill without
-        # minute rows (failed 1m-bar fetch, or no dump found) keeps the day's rows: the live ones cannot be rebuilt
-        # (review 2026-12-20, item 1).
-        keep = phases["session"].get("run_kind") == "backfill" and not mrows
-        merge_csv(table_dir / "minutes.csv", mrows, ("date", "t_utc"), tag=tag, drop_date=None if keep else day.isoformat())
+        # A rerun replaces the whole day: its dump may now start at another minute, or not at all. A backfill keeps the
+        # day's rows when it has no minute rows (no dump found) or when either market's 1m bars failed (``dump`` /
+        # ``perp_dump`` in missing): the merged rows would then carry that market's columns empty, and the live ones
+        # cannot be rebuilt (reviews 2026-12-20: slice 2 item 1, slice 4 item 1). It then writes no row, so the rows
+        # stay as they are (an unreadable file is still moved aside).
+        miss = phases["session"].get("missing", {})
+        keep = phases["session"].get("run_kind") == "backfill" and (not mrows or "dump" in miss or "perp_dump" in miss)
+        merge_csv(table_dir / "minutes.csv", [] if keep else mrows, ("date", "t_utc"), tag=tag, drop_date=None if keep else day.isoformat())
     rows = []
     for p, rec in phases.items():
         miss = "; ".join(f"{k}: {v}" for k, v in sorted(rec["missing"].items()))

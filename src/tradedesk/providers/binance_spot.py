@@ -1,6 +1,7 @@
 """Binance spot public market data (no key): klines with the taker-buy split; the depth snapshot that seeds the spot
-book of the book-walls collector (``depth``); market-wide margin borrow / repay flows of the last 24 h from the website
-(``margin_borrow_repay``, another host: ``WEB_URL``).
+book of the book-walls collector (``depth``); aggregated trades of a recent window (``agg_trades_range``, for the hours
+the data.binance.vision archive does not have yet); market-wide margin borrow / repay flows of the last 24 h from the
+website (``margin_borrow_repay``, another host: ``WEB_URL``).
 
 ccxt's unified OHLCV drops the taker-buy columns that spot CVD needs, so `/api/v3/klines` is read directly through
 our own `Http` (retries, rate limit, cache, health, `Evidence`). Rows are Binance's as-is:
@@ -11,8 +12,11 @@ ignore]`` with numbers as strings. One request returns at most 1000 klines; `kli
 
 from __future__ import annotations
 
+import math
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+import numpy as np
 
 from ..core.envelope import Evidence, Fetched
 from ..core.errors import ProviderError
@@ -24,6 +28,11 @@ MARGIN_PATH = "/bapi/margin/v1/public/margin/statistics/24h-borrow-and-repay"
 MARGIN_FIELDS = ("asset", "totalBorrow", "totalRepay", "totalBorrowInUsdt", "totalRepayInUsdt")
 MIN_CALC_MS, MAX_CALC_MS = 1_577_836_800_000, 4_102_444_800_000  # 2020-01-01 .. 2100-01-01: unix ms, not seconds or garbage
 KLINES_PAGE = 1000
+AGG_PAGE = 1000  # /api/v3/aggTrades rows per request (weight 4)
+AGG_SPAN_MS = 3_600_000  # startTime..endTime of one aggTrades request must stay under an hour
+# A BTCUSDT 55-minute block before the NYSE open took 56 pages (55 127 trades, 14 s) on 2026-12-18; a few times busier
+# still fits, a runaway window does not.
+AGG_MAX_PAGES = 200
 INTERVAL_MS = {
     "1m": 60_000,
     "5m": 300_000,
@@ -102,6 +111,29 @@ async def walk_klines(
     return Fetched({"rows": [rows[k] for k in sorted(rows)], "complete": complete}, ev)
 
 
+def parse_agg_trades(provider: str, data: Any) -> list[tuple[int, int, float, float, bool]]:
+    """``(id, T ms, price, qty, buyer_is_maker)`` of `/api/v3/aggTrades` rows ``{"a", "p", "q", "f", "l", "T", "m",
+    "M"}`` (price and quantity as strings). Untrusted: any row of another shape (including a price or quantity that is
+    not a string: ``float(True)`` would be a price of 1.0), a non-finite or non-positive price or quantity, or a time out
+    of range is a ``backend_error`` for the whole page (a dropped trade would move a POC)."""
+    if not isinstance(data, list):
+        raise ProviderError(provider, "backend_error", "unexpected response shape at /api/v3/aggTrades")
+    out: list[tuple[int, int, float, float, bool]] = []
+    for r in data:
+        try:
+            a, t, m, ps, qs = r["a"], r["T"], r["m"], r["p"], r["q"]
+            if not (isinstance(ps, str) and isinstance(qs, str)):
+                raise TypeError("price and quantity must be strings")
+            p, q = float(ps), float(qs)
+        except (KeyError, TypeError, ValueError, IndexError):
+            raise ProviderError(provider, "backend_error", "bad aggTrades row at /api/v3/aggTrades") from None
+        ints = all(isinstance(x, int) and not isinstance(x, bool) for x in (a, t))
+        if not ints or not isinstance(m, bool) or not 0 < t < 2**62 or not (math.isfinite(p) and p > 0 and math.isfinite(q) and q > 0):
+            raise ProviderError(provider, "backend_error", "bad aggTrades row at /api/v3/aggTrades")
+        out.append((a, t, p, q, m))
+    return out
+
+
 def margin_body_problem(body: Any) -> tuple[str, str] | None:
     """Why the margin statistics answer is not usable (an HTTP 200 body), or None. The endpoint is undocumented, so a code
     other than "000000", an absent field (top level or in any coin row) or another shape is a failure of the provider,
@@ -170,6 +202,58 @@ class BinanceSpot:
         if not isinstance(d, dict) or not isinstance(d.get("bids"), list) or not isinstance(d.get("asks"), list) or "lastUpdateId" not in d:
             raise ProviderError(self.name, "backend_error", "unexpected response shape at /api/v3/depth")
         return f
+
+    async def agg_trades_range(self, symbol: str, start_ms: int, end_ms: int, *, max_pages: int = AGG_MAX_PAGES) -> Fetched:
+        """Aggregated trades with exchange time ``T`` in [start_ms, end_ms) from `/api/v3/aggTrades`, oldest first, as
+        the columns of ``providers.binance_aggtrades`` (``ts_ms``, ``price``, ``qty``, ``is_buyer_maker``: True = the
+        taker sold), for windows the archive does not have yet (it is published the next day). The first request asks
+        by time (under an hour each; an hour without a trade moves on), then pages forward by ``fromId``, ``AGG_PAGE``
+        trades each, until a trade at or after ``end_ms`` or the newest trade. Only a whole window is returned: a failed
+        page, a malformed row or more than ``max_pages`` pages raise ``ProviderError`` (a partial block would move its
+        POC). ``end_ms`` should be in the past: trades the exchange has not printed yet are not waited for. Not cached."""
+        start_ms, end_ms = int(start_ms), int(end_ms)
+        if not 0 < start_ms < end_ms:
+            raise ProviderError(self.name, "config", f"aggTrades window must have 0 < start_ms < end_ms, got {start_ms}..{end_ms}")
+        got: list[tuple[int, int, float, float, bool]] = []
+        since, last_id, pages, latency = start_ms, -1, 0, 0
+        while True:
+            if pages >= max_pages:
+                raise ProviderError(self.name, "data_unavailable", f"aggTrades window needs more than {max_pages} pages of {AGG_PAGE}")
+            by_time = last_id < 0
+            slice_end = min(since + AGG_SPAN_MS, end_ms)
+            if by_time:
+                params: dict[str, Any] = {"symbol": symbol, "startTime": since, "endTime": slice_end - 1, "limit": AGG_PAGE}
+            else:
+                params = {"symbol": symbol, "fromId": last_id + 1, "limit": AGG_PAGE}
+            f = await self.http.get_json("/api/v3/aggTrades", params=params, ttl=0, tool="api/v3/aggTrades", args=params)
+            pages += 1
+            latency += f.evidence.latency_ms or 0
+            rows = parse_agg_trades(self.name, f.data)
+            if not rows:
+                if not by_time or slice_end >= end_ms:
+                    break  # no newer trade yet, or no trade in the rest of the window
+                since = slice_end
+                continue
+            # aggTrade ids are contiguous (checked live 2026-12-20): a repeat or a gap is a broken page, not a quiet minute.
+            if (not by_time and rows[0][0] != last_id + 1) or any(x[0] != y[0] + 1 for x, y in zip(rows[1:], rows, strict=False)):
+                raise ProviderError(self.name, "backend_error", "aggTrades ids are not contiguous")
+            got.extend(r for r in rows if start_ms <= r[1] < end_ms)
+            last_id = rows[-1][0]
+            if rows[-1][1] >= end_ms or (len(rows) < AGG_PAGE and (not by_time or slice_end >= end_ms)):
+                break
+        ev = Evidence(
+            provider=self.name,
+            tool="api/v3/aggTrades",
+            args={"symbol": symbol, "start_ms": start_ms, "end_ms": end_ms, "pages": pages},
+            latency_ms=latency,
+        )
+        cols = {
+            "ts_ms": np.asarray([r[1] for r in got], dtype=np.int64),
+            "price": np.asarray([r[2] for r in got], dtype=float),
+            "qty": np.asarray([r[3] for r in got], dtype=float),
+            "is_buyer_maker": np.asarray([r[4] for r in got], dtype=bool),
+        }
+        return Fetched(cols, ev)
 
     async def klines_range(self, symbol: str, interval: str, start_ms: int, end_ms: int, *, max_pages: int = 6) -> Fetched:
         """Spot klines with open time in [start_ms, end_ms): ``{"rows": [...], "complete": bool}`` (see `walk_klines`)."""

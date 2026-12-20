@@ -19,6 +19,11 @@ from hour to hour within a run; when the run starts, or resumes after skipped ho
 the first hour it folds are folded first without output, so the book is warm (a file with a snapshot makes that moot).
 Walls still open when a run ends are not written; a resumed run finds them again with a later ``open_ms``.
 
+Windows only (savage card item 3): ``--nyse-window-h 3`` keeps only the hours of [start, end) that overlap 09:30 New York
++- 3 h on NYSE days, ``--moments FILE`` (ISO UTC times) adds the hours within ``--moment-window-h`` of each time; each
+run of kept hours gets its own ``--warm-hours`` warm-up, and the window options do not enter ``params``, so these hours
+are the same as in a full-range run and a later full run skips them.
+
 Parallel runs: several processes may fold disjoint ``[start, end)`` ranges (or different symbols) into the same
 ``--out``; downloads by all of them are spaced one a second through the lock file ``<out>/.pace`` (the vendor's limit
 is per IP). Each range starts with its own ``--warm-hours`` warm-up, so the hours join without a hole, but walls open
@@ -44,13 +49,16 @@ import json
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 from typing import Any
 
 import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
 
 from tradedesk.analytics.book_walls import FULL_BOOK_KEEP
+from tradedesk.analytics.savage_detector import HOLIDAYS
 from tradedesk.analytics.spot_book_history import FOLD_VERSION, WARM_MS, SpotBookFold
+from tradedesk.analytics.tradfi_offhours import ET
 from tradedesk.core.errors import ProviderError
 from tradedesk.providers.cryptohftdata import RATE_PER_SECOND, iter_orderbook_rows
 from tradedesk.runtime import Runtime
@@ -68,6 +76,42 @@ def parse_hour(s: str) -> datetime:
 
 def out_path(out: Path, symbol: str, h: datetime) -> Path:
     return out / symbol / h.strftime("%Y-%m-%d") / f"{h:%H}.json"
+
+
+def window_hours(hours: list[datetime], nyse_h: float, moments: list[datetime], moment_h: float, bridge: int = 0) -> list[datetime]:
+    """The hours of ``hours`` that overlap a window: 09:30 New York (DST via zoneinfo) +- ``nyse_h`` on Mon-Fri days not
+    in ``savage_detector.HOLIDAYS`` (``nyse_h`` 0: no NYSE windows; that list has no 2025 closures before 25.12, so a
+    2025 holiday is folded too, which costs time only), or ``m`` +- ``moment_h`` for each moment ``m``; plus the hours
+    of any gap of at most ``bridge`` hours between two kept hours."""
+    spans = [(m - timedelta(hours=moment_h), m + timedelta(hours=moment_h)) for m in moments]
+    if nyse_h > 0 and hours:
+        d, last = hours[0].date() - timedelta(days=1), hours[-1].date() + timedelta(days=1)
+        while d <= last:
+            if d.weekday() < 5 and d not in HOLIDAYS:
+                o = datetime.combine(d, dtime(9, 30), tzinfo=ET).astimezone(UTC)
+                spans.append((o - timedelta(hours=nyse_h), o + timedelta(hours=nyse_h)))
+            d += timedelta(days=1)
+    kept = [h for h in hours if any(h < b and h + timedelta(hours=1) > a for a, b in spans)]
+    # A gap of at most `bridge` hours between kept hours is folded too: cheaper than a new warm-up of --warm-hours.
+    out: list[datetime] = []
+    for h in kept:
+        prev = out[-1] if out else None
+        if prev is not None and timedelta(hours=1) < h - prev <= timedelta(hours=bridge + 1):
+            out.extend([prev + timedelta(hours=k) for k in range(1, int((h - prev).total_seconds() // 3600))])
+        out.append(h)
+    return out
+
+
+def read_moments(path: str | None) -> list[datetime]:
+    """One ISO time per line (naive = UTC); blank lines and lines starting with '#' are skipped."""
+    if not path:
+        return []
+    out = []
+    for line in Path(path).expanduser().read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            t = datetime.fromisoformat(line.strip())
+            out.append(t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC))
+    return out
 
 
 def write_json(path: Path, doc: dict[str, Any]) -> None:
@@ -191,6 +235,8 @@ async def run(args: argparse.Namespace, out: Path, rt: Runtime | None = None, no
     while h < end:
         hours.append(h)
         h += timedelta(hours=1)
+    if args.nyse_window_h > 0 or args.moments:
+        hours = window_hours(hours, args.nyse_window_h, read_moments(args.moments), args.moment_window_h, bridge=args.warm_hours)
     params = fold_params(args)
     other = [h for h in hours if out_path(out, args.symbol, h).exists() and not same_fold(out_path(out, args.symbol, h), params)]
     if other and not args.refold:
@@ -262,6 +308,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--min-warm-min", type=int, default=WARM_MS // 60_000, help="minutes of warm-up before rows count")
     ap.add_argument("--keep-raw", action="store_true", help="keep the downloaded Parquet files")
     ap.add_argument("--refold", action="store_true", help="fold again hours written by another version or parameters")
+    ap.add_argument("--nyse-window-h", type=float, default=0.0, help="fold only hours within this many hours of 09:30 New York")
+    ap.add_argument("--moments", help="file of ISO UTC times, one per line: fold only hours near them (with --nyse-window-h: or)")
+    ap.add_argument("--moment-window-h", type=float, default=1.0, help="hours either side of each --moments time")
     return ap.parse_args(argv)
 
 

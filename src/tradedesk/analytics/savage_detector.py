@@ -3,8 +3,9 @@
 Pure functions, no I/O: every time (``asof``) is passed in, and every value used at ``asof`` was known strictly before
 it. The clock is New York time (DST by zoneinfo): the author's window 15:00-17:00 UTC+1 is 09:00-11:00 ET in winter.
 
-- Pre-open snapshot at 09:25 ET (15:25 UTC+1): liquidity delta bids - asks at +-0.5 / 1 % over the last 1 and 3 days
-  (CoinGlass aggregated depth in USD, our ``book_depth_minute`` in coins), the block 08:30-09:25 ET with its volume POC,
+- Pre-open snapshot at 09:25 ET (15:25 UTC+1): liquidity delta bids - asks over the last 1 and 3 days (CoinGlass
+  aggregated depth in USD at +-0.5 / 1 %, our ``book_depth_minute`` of Binance spot in coins at +-0.5 %: in
+  2026-12-10..19 our spot book never reached 1 %, the USD-M one never 0.5 %), the block 08:30-09:25 ET with its POC,
   walls closed in the last 24 h (``book_wall_event``), CoinGlass taker flow and liquidations.
 - Session (asof 11:00 ET): the "dump" is the first 1m bar of 09:30-10:00 ET that trades beyond the full block
   08:30-09:30 ET (the rule of ``nyse_open_absorption``, on 1m bars); after it, one row per minute with the absorption
@@ -508,7 +509,7 @@ def post_text(day: str, phases: Mapping[str, Mapping[str, Any]]) -> str:
             lines.append(f"Сесія: без даних ({ses['missing']['dump']}).")
         else:
             lines.append("Сесія: виносу за блок 09:30–10:00 NY не було.")
-    # Our book rows rarely reach +-0.5 / 1 % (the perp view is about 0.3 %), so those reasons go last.
+    # Our book reasons (spot rows short of +-0.5 % on a thin day, no row in the last minutes) are the least telling: last.
     miss = sorted({f"{k}: {v}" for ph in phases.values() for k, v in ph["missing"].items()}, key=lambda s: (s.startswith("book_"), s))
     if miss:
         lines.append("Без даних: " + "; ".join(miss[:8]) + (f" (+{len(miss) - 8})" if len(miss) > 8 else "") + ".")

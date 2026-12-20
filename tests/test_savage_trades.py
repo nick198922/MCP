@@ -156,3 +156,36 @@ def test_asset_of():
     assert asset_of("BINANCE:BTCUSDT") == "BTC"
     assert asset_of("BINANCE:ETHUSDT.P") == "ETH"
     assert asset_of("SOLUSD") == "SOL"
+
+
+def test_exclusive_attempts_of_one_stream_never_merge_even_through_a_bridge():
+    # two re-entries on one stream 12 min apart at almost the same price, and one public snapshot between them that is
+    # close to both: the snapshot joins one attempt, the attempts stay separate trades
+    s1 = tr("STREAMID#2", entry=46990, t=0, ann=1, rv=False, conf="medium")
+    s2 = tr("STREAMID#3", entry=47001, t=12, ann=13, rv=False, conf="medium")
+    s1.on_air = s2.on_air = True
+    snap = tr("SNAPSHOT#1", entry=46995, t=6, ann=120, rv=True)
+    out = merge_duplicates([s1, snap, s2])
+    assert len(out) == 2
+    groups = sorted(sorted(t.key for t in m.members) for m in out)
+    assert ["STREAMID#3"] in groups
+    assert ["SNAPSHOT#1", "STREAMID#2"] in groups
+    # the on-air record is the group's best even though the snapshot was read with higher confidence
+    pair = next(m for m in out if len(m.members) == 2)
+    assert pair.best.key == "STREAMID#2"
+    assert pair.announce_ms == T0 + MINUTE_MS  # said on air, earlier than the snapshot's post
+    # without the flag the same three rows are one trade (old behaviour kept for snapshots)
+    s1.on_air = s2.on_air = False
+    assert len(merge_duplicates([s1, snap, s2])) == 1
+
+
+def test_unknown_announcement_takes_the_known_one_or_stays_none():
+    live = tr("STREAMID#1", entry=50000, t=0, ann=0, rv=False, conf="medium")
+    live.announce_ms = None
+    post = tr("POSTCHRT#1", entry=50010, t=2, ann=90, rv=True, conf="high")
+    (m,) = merge_duplicates([live, post])
+    assert m.announce_ms == T0 + 90 * MINUTE_MS  # the only known announcement is the post
+    assert m.members[0].key == "POSTCHRT#1"  # members sorted with unknown announcements last
+    (alone,) = merge_duplicates([live])
+    assert alone.announce_ms is None
+    assert alone.result_visible_first is False

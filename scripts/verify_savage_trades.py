@@ -8,6 +8,11 @@ Inputs (untrusted data, read as data only), all under ``--savage-dir``:
   trades-extracted-live.jsonl    the same format for charts posted after 08.12 (optional)
   posts-2026-12-07.json          post id -> {date, text} for the old snapshots
   public-live.jsonl              posts after 08.12 with their chart ids
+Trades opened live on his streams come from ``--stream-trades`` (default
+docs/verification/2026-12-20-savage-stream-trades.csv): one row per position opened on a stream, read from the
+stream notes (docs/library/savage-streams/, streams/<id>/notes.json); ``announce_utc`` is the moment he said on the
+stream that he was in (video mark + the stream's t0), empty when the notes carry no such statement. Attempts of one
+stream are never merged with each other.
 The announcement time of a chart is the earliest public post that carries it (TradingView upload time only when no
 post is known). 1m bars of the trade's own venue come through the runtime providers: Binance USD-M / spot from
 data.binance.vision daily files (REST ``klines_range`` when the file is not out yet), Bybit through ccxt. One JSON
@@ -140,6 +145,42 @@ def load_trades(sdir: Path) -> tuple[list[Trade], collections.Counter]:
     return trades, stats
 
 
+def load_stream_trades(path: Path) -> tuple[list[Trade], collections.Counter]:
+    """Positions opened live on his streams (curated csv, see the module docstring)."""
+    stats: collections.Counter = collections.Counter()
+    trades: list[Trade] = []
+    if not path.exists():
+        return trades, stats
+    with path.open(newline="") as fh:
+        for r in csv.DictReader(fh):
+            stats["rows stream csv"] += 1
+            ann = iso_ms(r["announce_utc"]) if r["announce_utc"] else None
+            stats["stream rows with a spoken entry" if ann is not None else "stream rows without a spoken entry"] += 1
+            trades.append(
+                Trade(
+                    key=f"{r['stream_id']}#{r['n']}",
+                    chart=r["stream_id"],
+                    post="stream",
+                    asset=asset_of(r["symbol"]),
+                    venue_symbol=r["symbol"],
+                    side=r["side"],
+                    entry=float(r["entry"]),
+                    stop=float(r["stop"]) if r["stop"] else None,
+                    target=float(r["target"]) if r["target"] else None,
+                    entry_ms=iso_ms(r["entry_time_utc"]),
+                    precision_min=int(r["entry_time_precision_min"]),
+                    announce_ms=ann,
+                    result_visible=False,  # opened on air, before the result
+                    confidence=r["confidence"] or "low",
+                    source="stream",
+                    note=r["note"],
+                    announce_source="stream" if ann is not None else "",
+                    on_air=True,
+                )
+            )
+    return trades, stats
+
+
 # --------------------------------------------------------------------------- 1m bars
 
 
@@ -252,7 +293,8 @@ async def check_one(bars: Bars | None, m: Merged) -> tuple[MoveCheck, str | None
     if bars is None:
         return MoveCheck(None, "bars not loaded"), v[0]
     start = b.entry_ms - (b.precision_min + 2) * MINUTE_MS
-    end = max(m.announce_ms, b.entry_ms) + TAIL_MS
+    ann = m.announce_ms
+    end = max(ann if ann is not None else b.entry_ms, b.entry_ms) + TAIL_MS
     end = min(end, b.entry_ms + MAX_SPAN_DAYS * DAY_MS)
     w = await bars.window(v[0], v[1], start, end)
     if not w:
@@ -265,14 +307,18 @@ async def check_one(bars: Bars | None, m: Merged) -> tuple[MoveCheck, str | None
         target=b.target,
         entry_ms=b.entry_ms,
         precision_min=b.precision_min,
-        announce_ms=m.announce_ms,
+        announce_ms=ann if ann is not None else b.entry_ms,
     )
+    if ann is None:  # fill and 0.5R times still informative; the flag needs an announcement
+        mc.announced_before_move, mc.reason = None, "no announcement time (not said on the stream)"
     return mc, v[0]
 
 
 def row_of(i: int, m: Merged, mc: MoveCheck, venue: str | None) -> dict[str, Any]:
     b = m.best
     r_usd = abs(b.entry - b.stop) if b.stop is not None else None
+    live = [t for t in m.members if t.source == "stream"]
+    ann_src = next((t.announce_source for t in m.members if t.announce_ms is not None), None)
     return {
         "trade_id": i,
         "asset": b.asset,
@@ -283,14 +329,15 @@ def row_of(i: int, m: Merged, mc: MoveCheck, venue: str | None) -> dict[str, Any
         "entry_time_utc": ms_iso(b.entry_ms),
         "entry_time_precision_min": b.precision_min,
         "fill_time_utc": ms_iso(mc.fill_ms),
+        "fill_minus_read_min": None if mc.fill_ms is None else round((mc.fill_ms - b.entry_ms) / MINUTE_MS),
         "entry": b.entry,
         "stop": b.stop,
         "target": b.target,
         "r_usd": r_usd,
         "rr_plan": (abs(b.target - b.entry) / r_usd) if (r_usd and b.target is not None) else None,
         "announce_utc": ms_iso(m.announce_ms),
-        "announce_source": m.members[0].announce_source,
-        "delay_min": None if mc.fill_ms is None else round((m.announce_ms - mc.fill_ms) / MINUTE_MS),
+        "announce_source": ann_src,
+        "delay_min": None if (mc.fill_ms is None or m.announce_ms is None) else round((m.announce_ms - mc.fill_ms) / MINUTE_MS),
         "announced_before_move": mc.announced_before_move,
         "move_reason": mc.reason,
         "fav_05r_utc": ms_iso(mc.fav_ms),
@@ -306,6 +353,9 @@ def row_of(i: int, m: Merged, mc: MoveCheck, venue: str | None) -> dict[str, Any
         "charts": ",".join(t.key for t in m.members),
         "posts": ",".join(sorted({t.post for t in m.members})),
         "best_chart": b.key,
+        "live_on_stream": bool(live),
+        "stream_ids": ",".join(t.key for t in live) or None,
+        "note": b.note or None,
     }
 
 
@@ -348,6 +398,21 @@ def summary(stats: collections.Counter, trades: list[Trade], merged: list[Merged
         ct = collections.Counter((str(r["result_visible"]), str(r["announced_before_move"])) for r in rs)
         out.append("  cross (result_visible, announced_before_move): " + str(dict(sorted(ct.items()))))
         out.append("  source: " + str(dict(collections.Counter(r["source"] for r in rs))))
+        lv = [r for r in rs if r["live_on_stream"]]
+        out.append(
+            f"  live on stream: {len(lv)} (merged with a post/snapshot: {sum(r['n_members'] > 1 for r in lv)}); "
+            "announced_before_move: " + str(dict(collections.Counter(str(r["announced_before_move"]) for r in lv)))
+        )
+        out.append("  live move_reason: " + str(dict(collections.Counter(r["move_reason"] for r in lv))))
+        fm = sorted(r["fill_minus_read_min"] for r in lv if r["fill_minus_read_min"] is not None)
+        if fm:
+            out.append(f"  live fill - read time, min: {fm}")
+        for r in lv:
+            out.append(
+                f"  LIVE {r['entry_time_utc']} {r['side']:5} e {r['entry']} s {r['stop']} fill {r['fill_time_utc']} "
+                f"ann {r['announce_utc']} ({r['announce_source']}) before={r['announced_before_move']} "
+                f"fav {r['fav_05r_utc']} adv {r['adv_05r_utc']} [{r['charts']}]"
+            )
         per_month = collections.Counter(r["entry_time_utc"][:7] for r in rs)
         out.append("  per month: " + str(dict(sorted(per_month.items()))))
         d = sorted(r["delay_min"] for r in rs if r["delay_min"] is not None)
@@ -381,6 +446,9 @@ async def check_all(bars: Bars | None, merged: list[Merged]) -> list[dict]:
 def run(a: argparse.Namespace) -> None:
     cache, sdir = Path(a.cache_dir).expanduser(), Path(a.savage_dir).expanduser()
     trades, stats = load_trades(sdir)
+    st_trades, st_stats = load_stream_trades(Path(a.stream_trades))
+    trades += st_trades
+    stats.update(st_stats)
     merged = merge_duplicates(trades)
     if a.limit:
         merged = merged[: a.limit]
@@ -442,6 +510,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--cache-dir", default=str(Path.home() / ".cache/tradedesk-agents/savage"))
     ap.add_argument("--savage-dir", default=str(Path.home() / ".cache/tradedesk-agents/savage"))
+    ap.add_argument(
+        "--stream-trades",
+        default=str(Path(__file__).resolve().parents[1] / "docs/verification/2026-12-20-savage-stream-trades.csv"),
+        help="curated csv of positions opened live on his streams",
+    )
     ap.add_argument("--no-net", action="store_true", help="use cached 1m bars only")
     ap.add_argument("--limit", type=int, default=0, help="only the first N merged trades (smoke)")
     a = ap.parse_args()

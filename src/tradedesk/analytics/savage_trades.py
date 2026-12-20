@@ -55,12 +55,15 @@ class Trade:
     target: float | None
     entry_ms: int
     precision_min: int
-    announce_ms: int
+    announce_ms: int | None  # None = no known announcement (stream trade with no spoken entry in the notes)
     result_visible: bool | None
     confidence: str
     source: str
     note: str = ""
-    announce_source: str = ""  # "post" | "live post" | "upload" (no public post known)
+    announce_source: str = ""  # "post" | "live post" | "upload" (no public post known) | "stream" (said live)
+    # opened live on a stream: attempts of one stream never merge with each other, and an on-air member with a stop is
+    # its group's best (the fill time was seen on air; snapshots read it from a coarse time axis)
+    on_air: bool = False
 
 
 @dataclass
@@ -69,7 +72,7 @@ class Merged:
 
     members: list[Trade]
     best: Trade
-    announce_ms: int  # earliest public post of any member
+    announce_ms: int | None  # earliest known announcement of any member
     result_visible_first: bool | None  # as read on the earliest post(s)
     result_visible_any: bool | None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -86,9 +89,13 @@ def _close(a: Trade, b: Trade, price_tol: float, min_window_min: int) -> bool:
 
 def merge_duplicates(trades: Sequence[Trade], *, price_tol: float = 0.0015, min_window_min: int = 30) -> list[Merged]:
     """Union-find over trades: link pairs that are ``_close`` or tied by a ``same as`` note (same side, entry within
-    0.5 %). Returns merged trades sorted by entry time. Membership is transitive."""
+    0.5 %). Returns merged trades sorted by entry time. Membership is transitive, except that a link is refused when
+    it would put two ``on_air`` trades of the same chart (two attempts opened on one stream) in one group.
+    ``announce_ms`` of a group is the earliest known announcement; ``None`` when no member has one."""
     n = len(trades)
     parent = list(range(n))
+    # charts with an ``on_air`` member in each group: two on-air trades of one chart never share a group
+    excl: dict[int, set[str]] = {i: ({trades[i].chart} if trades[i].on_air else set()) for i in range(n)}
 
     def find(i: int) -> int:
         while parent[i] != i:
@@ -98,8 +105,11 @@ def merge_duplicates(trades: Sequence[Trade], *, price_tol: float = 0.0015, min_
 
     def union(i: int, j: int) -> None:
         ri, rj = find(i), find(j)
-        if ri != rj:
-            parent[max(ri, rj)] = min(ri, rj)
+        if ri == rj or excl[ri] & excl[rj]:
+            return
+        lo, hi = min(ri, rj), max(ri, rj)
+        parent[hi] = lo
+        excl[lo] = excl[lo] | excl.pop(hi)
 
     by_chart: dict[str, list[int]] = {}
     for i, t in enumerate(trades):
@@ -124,8 +134,18 @@ def merge_duplicates(trades: Sequence[Trade], *, price_tol: float = 0.0015, min_
         groups.setdefault(find(i), []).append(trades[i])
     out = []
     for members in groups.values():
-        members = sorted(members, key=lambda t: (t.announce_ms, t.key))
-        best = min(members, key=lambda t: (CONFIDENCE_RANK.get(t.confidence, 3), t.stop is None, t.precision_min, t.announce_ms))
+        members = sorted(members, key=lambda t: (t.announce_ms is None, t.announce_ms or 0, t.key))
+        best = min(
+            members,
+            key=lambda t: (
+                not (t.on_air and t.stop is not None),
+                CONFIDENCE_RANK.get(t.confidence, 3),
+                t.stop is None,
+                t.precision_min,
+                t.announce_ms is None,
+                t.announce_ms or 0,
+            ),
+        )
         first_ms = members[0].announce_ms
         first = [t.result_visible for t in members if t.announce_ms == first_ms]
         known = [t.result_visible for t in members if t.result_visible is not None]

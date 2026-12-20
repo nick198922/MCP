@@ -73,6 +73,7 @@ import common_helpers as cmn  # noqa: E402
 
 from tradedesk.analytics import savage_detector as sd  # noqa: E402
 from tradedesk.analytics.liquidation_feed import JOURNAL_EXCHANGE, link_coverage  # noqa: E402
+from tradedesk.analytics.liquidation_rows import binance_coinm_note  # noqa: E402
 from tradedesk.analytics.tradfi_offhours import ET  # noqa: E402
 from tradedesk.core.errors import ProviderError  # noqa: E402
 
@@ -210,7 +211,9 @@ class Store:
 
     def liquidation_journal(self, since_s: int, until_s: int) -> dict[str, Any]:
         """The collector's connection journal for the window, as ``Store.liquidation_stream_window`` in the server's
-        store (``first`` = exchange -> oldest hour, ``hours`` = (exchange, hour_ts, connected_s))."""
+        store (``first`` = exchange -> oldest hour, ``hours`` = (exchange, hour_ts, connected_s)). The SQL is a copy of
+        that method's (a sync connection here, aiosqlite there): change both together;
+        ``test_liquidation_journal_matches_the_server_store_query`` runs the two on one database."""
         assert self.con is not None
         ex = tuple(JOURNAL_EXCHANGE.values())
         marks = ",".join("?" * len(ex))
@@ -324,8 +327,10 @@ def flow_factors(ph: Phase, cg: CoinGlass, block: tuple[int, int] | None) -> Non
 def stream_liq_factors(ph: Phase, store: Store, now: int, live: bool = False) -> None:
     """Our own liquidation stream (``liquidations``, all three collector venues, BTC contracts) next to CoinGlass's
     ``cg_liq_*``: USD of longs / shorts liquidated in the last 60 min and 24 h. A window is a reason, not a number, when
-    the store cannot be read, when no collector journal covers it, or when the journal shows a material gap for any
-    exchange (a partial sum would read as a quiet market). The journal is checked over at least ``JOURNAL_CHECK_MS``:
+    the store cannot be read, when no collector journal covers it, when an exchange's journal starts inside the checked
+    span or is absent (``sd.stream_journal_unknown``), or when the journal shows a material gap for any exchange (a
+    partial sum would read as a quiet market). Old Binance COIN-M rows left out by ``correct_binance_coinm`` keep the
+    number and add ``liq_stream_{span}_coinm`` to ``missing``. The journal is checked over at least ``JOURNAL_CHECK_MS``:
     its rules need 75 min (share) and 2 h 15 min (two dead hours in a row), more than the 60 min window. They miss a
     stop shorter than an hour, so the 60 min window also has ``sd.stream_window_gaps`` (12 min lost in the journal hours
     over it; ``now``, the run's wall clock in ms, tells it which hours the journal has closed and so count whole). Hourly
@@ -357,9 +362,12 @@ def stream_liq_factors(ph: Phase, store: Store, now: int, live: bool = False) ->
             first_hour=journal["first"],
             hours=journal["hours"],
         )
-        gaps = sd.stream_link_gaps(cov)
-        if not gaps and span == "60m":
-            gaps = sd.stream_window_gaps(
+        if not any(c["checked_s"] for c in cov):
+            why = "no collector journal covers the window"
+        else:
+            why = sd.stream_link_gaps(cov) or sd.stream_journal_unknown(cov)
+        if not why and span == "60m":
+            why = sd.stream_window_gaps(
                 journal["hours"],
                 journal["first"],
                 exchanges=tuple(JOURNAL_EXCHANGE.values()),
@@ -367,11 +375,13 @@ def stream_liq_factors(ph: Phase, store: Store, now: int, live: bool = False) ->
                 now_s=asof // 1000,
                 journal_now_s=now // 1000,
             )
-        if gaps or not any(c["checked_s"] for c in cov):
-            ph.fail(group, fields, gaps or "no collector journal covers the window")
+        if why:
+            ph.fail(group, fields, why)
             continue
         s = sd.stream_liquidations(rows, asof - ms, asof)
         ph.factors[fields[0]], ph.factors[fields[1]] = s["long_usd"], s["short_usd"]
+        if s["coinm_dropped"]:  # old COIN-M rows left out: the sum is lower, say why (review 2026-12-20 slice 4, item 4)
+            ph.missing[f"{group}_coinm"] = binance_coinm_note(s["coinm_corrected"], s["coinm_dropped"])
         if live and span == "60m":
             ph.missing[sd.STREAM_LIVE_KEY] = sd.STREAM_LIVE_NOTE
 
@@ -526,7 +536,8 @@ async def fetch_klines(rt: Any, start: int, end: int, now: int, market: str = "s
 
 async def fetch_trades(rt: Any, start: int, end: int, market: str = "spot") -> tuple[dict[str, Any] | None, str | None, str | None]:
     """(trades, None, source) of the block, or (None, reason, None). The data.binance.vision archive first (one file,
-    published the next day: the backfill), else, for spot only, the REST ``aggTrades`` pages (live, about 60 requests a
+    published the next day: the backfill), else (a failure, or no trade of the window in the answered file), for spot
+    only, the REST ``aggTrades`` pages (live, about 60 requests a
     block). The USD-M perp (``market`` 'um') has no REST walk: its block holds about twice the spot trades (17.12: 755 k
     against 399 k in 4 h), about 170 pages of fapi weight 20 a block, over the 2400 weight a minute and the 90 s budget;
     live, its POC is from 1m bars. Any failure is a reason for the row, never an exception: the post still goes out
@@ -535,9 +546,13 @@ async def fetch_trades(rt: Any, start: int, end: int, market: str = "spot") -> t
         return None, "network off (--no-net)", None
     try:
         f = await rt.binance_aggtrades.windows(market, SYMBOL, [(start, end)])
-        return f.data[0], None, f"aggtrades_{market}"  # one dict per window by contract; an empty list is a reason, not a crash
+        trades = f.data[0]  # one dict per window by contract; an empty list is a reason, not a crash
+        # An answered day with no trade in the window (review 2026-12-20 slice 3, item 6) is a reason too: try REST.
+        why = None if len(trades["ts_ms"]) else "archive: no trades in the window"
     except Exception as e:  # as in fetch_klines
         why = f"archive: {reason_of(e)}"
+    if why is None:
+        return trades, None, f"aggtrades_{market}"
     if market != "spot":
         return None, f"{why}; no REST walk for USD-M", None
     try:

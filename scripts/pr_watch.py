@@ -400,6 +400,14 @@ def message(pr: dict, kind: str, detail: str, held: bool = False, why: str = "")
     return f"⏳ <b>PR застряг</b> {detail} год без руху, хоча мав злитись сам: {title}.{reason}"
 
 
+class GitHubDown(RuntimeError):
+    """GitHub did not answer or answered 5xx; ``main`` skips quietly until it lasts DOWN_MAX runs in a row."""
+
+
+DOWN_MAX = 4  # consecutive runs (the timer fires every 15 min): a failed unit and the doctor only after ~1 h
+DOWN_FILE = "pr_watch.down"
+
+
 def watch(
     call: Call,
     repo: str,
@@ -415,6 +423,8 @@ def watch(
     (record_ci_failures), before any re-run, so a flaky failure counts too."""
     status, prs = call("GET", f"/repos/{repo}/pulls?state=open&per_page=100", None)
     if status != 200 or not isinstance(prs, list):
+        if status == 0 or status >= 500:  # no answer or GitHub's own failure: likely gone by the next run
+            raise GitHubDown(f"GitHub pulls: HTTP {status}")
         raise RuntimeError(f"GitHub pulls: HTTP {status}")
     new_state: dict = {}
     out: list[tuple[str, str]] = []
@@ -555,15 +565,29 @@ def main(argv: list[str] | None = None) -> int:
         state = json.loads(state_file.read_text())
     except (OSError, ValueError):
         state = {}
-    msgs, new_state = watch(
-        caller(token),
-        args.repo,
-        state,
-        datetime.now(UTC),
-        fix=None if args.dry_run else merge_main,
-        give_back=None if args.dry_run else hand_back,
-        ci_log=None if args.dry_run else LOG_DIR / CI_FAILURES,
-    )
+    down_file = LOG_DIR / DOWN_FILE
+    try:
+        msgs, new_state = watch(
+            caller(token),
+            args.repo,
+            state,
+            datetime.now(UTC),
+            fix=None if args.dry_run else merge_main,
+            give_back=None if args.dry_run else hand_back,
+            ci_log=None if args.dry_run else LOG_DIR / CI_FAILURES,
+        )
+    except GitHubDown as e:  # a GitHub blip (20.12: one 503) must not fail the unit and wake the doctor
+        try:
+            runs = int(down_file.read_text()) + 1
+        except (OSError, ValueError):
+            runs = 1
+        if not args.dry_run:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            down_file.write_text(str(runs))
+        print(f"{e} ({runs} run(s) in a row)", file=sys.stderr)
+        return 1 if runs >= DOWN_MAX else 0
+    if not args.dry_run:
+        down_file.unlink(missing_ok=True)
     for text, url in msgs:
         if args.dry_run:
             print(text, url)

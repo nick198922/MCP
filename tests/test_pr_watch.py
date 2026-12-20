@@ -551,3 +551,30 @@ def test_ci_failures_mode_reads_the_file_without_a_token(log_dir, monkeypatch, c
     (log_dir / pw.CI_FAILURES).write_text(f'{{"ts": "{ts}", "pr": 5, "author": "chat"}}\n')
     assert pw.main(["--ci-failures"]) == 0
     assert " chat: 1 (1 PR)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", [0, 502, 503])
+def test_github_down_raises_its_own_error(status):
+    with pytest.raises(pw.GitHubDown):
+        pw.watch(lambda m, p, b: (status, {}), "o/r", {}, NOW)
+
+
+def test_other_pulls_failure_stays_a_plain_error():
+    with pytest.raises(RuntimeError) as e:
+        pw.watch(lambda m, p, b: (401, {}), "o/r", {}, NOW)
+    assert not isinstance(e.value, pw.GitHubDown)
+
+
+def test_main_skips_a_github_blip_and_fails_only_when_it_lasts(log_dir, monkeypatch, capsys):
+    """20.12 one 503 failed the unit and woke the doctor; now the unit fails after DOWN_MAX runs in a row."""
+    monkeypatch.setattr(pw, "load_env", lambda path: {"GITHUB_TOKEN": "t"})
+    down = {"on": True}
+    monkeypatch.setattr(pw, "caller", lambda token: lambda m, p, b: (503, {}) if down["on"] else (200, []))
+    codes = [pw.main([]) for _ in range(pw.DOWN_MAX)]
+    assert codes == [0] * (pw.DOWN_MAX - 1) + [1]
+    assert "HTTP 503" in capsys.readouterr().err
+    down["on"] = False
+    assert pw.main([]) == 0
+    assert not (log_dir / pw.DOWN_FILE).exists()  # an answer resets the count
+    down["on"] = True
+    assert pw.main([]) == 0

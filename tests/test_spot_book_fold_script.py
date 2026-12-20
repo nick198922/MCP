@@ -275,3 +275,38 @@ async def test_three_bad_hours_in_a_row_stop_the_run(tmp_path):
     hits: list[str] = []
     assert await _run(tmp_path, broken, hits, "--min-warm-min", "0", end="2026-12-07T20") == 1
     assert len(hits) == 3
+
+
+def _hours(a: str, b: str) -> list[datetime]:
+    return [
+        h
+        for h in (
+            datetime.fromtimestamp(t, UTC) for t in range(int(sbf.parse_hour(a).timestamp()), int(sbf.parse_hour(b).timestamp()), 3600)
+        )
+    ]
+
+
+def test_window_hours_follow_new_york_dst_weekends_holidays_and_moments():
+    summer = sbf.window_hours(_hours("2025-07-01T00", "2025-07-02T00"), 3, [], 1)  # EDT: 13:30 UTC +- 3 h
+    assert [h.hour for h in summer] == list(range(10, 17))
+    winter = sbf.window_hours(_hours("2025-12-01T00", "2025-12-02T00"), 3, [], 1)  # EST: 14:30 UTC +- 3 h
+    assert [h.hour for h in winter] == list(range(11, 18))
+    assert sbf.window_hours(_hours("2025-07-05T00", "2025-07-07T00"), 3, [], 1) == []  # Saturday and Sunday
+    assert sbf.window_hours(_hours("2026-07-03T00", "2026-07-04T00"), 3, [], 1) == []  # NYSE holiday
+    moment = [datetime(2025, 7, 5, 8, 30, tzinfo=UTC)]  # a Saturday moment +- 1 h: 07:30-09:30
+    assert [h.hour for h in sbf.window_hours(_hours("2025-07-05T00", "2025-07-06T00"), 0, moment, 1)] == [7, 8, 9]
+    both = sbf.window_hours(_hours("2025-07-01T00", "2025-07-02T00"), 3, [datetime(2025, 7, 1, 2, 0, tzinfo=UTC)], 0.5)
+    assert [h.hour for h in both] == [1, 2, *range(10, 17)]
+    bridged = sbf.window_hours(_hours("2025-07-01T00", "2025-07-02T00"), 3, [datetime(2025, 7, 1, 2, 0, tzinfo=UTC)], 0.5, bridge=7)
+    assert [h.hour for h in bridged] == list(range(1, 17))  # gap 03..09 (7 h) folded instead of a new warm-up
+    assert sbf.window_hours(_hours("2025-07-01T00", "2025-07-02T00"), 3, [datetime(2025, 7, 1, 2, 0, tzinfo=UTC)], 0.5, bridge=6) == both
+
+
+async def test_nyse_window_folds_only_window_hours(tmp_path):
+    blob = FIXTURE.read_bytes()
+    hits: list[str] = []
+    # 2026-12-07 is a Monday in EST: 09:30 New York = 14:30 UTC, +- 0.5 h keeps only hour 14 of 08..14
+    code = await _run(tmp_path, blob, hits, "--min-warm-min", "0", "--nyse-window-h", "0.5", start="2026-12-07T08", end="2026-12-07T15")
+    assert code == 0
+    assert hits == ["binance_spot/2026-12-07/14/BTCUSDT_orderbook.parquet"]
+    assert [p.name for p in (tmp_path / "BTCUSDT" / "2026-12-07").iterdir()] == ["14.json"]

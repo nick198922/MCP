@@ -5,11 +5,12 @@ it. The clock is New York time (DST by zoneinfo): the author's window 15:00-17:0
 
 - Pre-open snapshot at 09:25 ET (15:25 UTC+1): liquidity delta bids - asks over the last 1 and 3 days (CoinGlass
   aggregated depth in USD at +-0.5 / 1 %, our ``book_depth_minute`` of Binance spot in coins at +-0.5 %: in
-  2026-12-10..19 our spot book never reached 1 %, the USD-M one never 0.5 %), the block 08:30-09:25 ET with its POC,
-  walls closed in the last 24 h (``book_wall_event``), CoinGlass taker flow and liquidations.
+  2026-12-10..19 our spot book never reached 1 %, the USD-M one never 0.5 %), the block 08:30-09:25 ET with its POC
+  (Binance spot and USD-M perp), walls closed in the last 24 h (``book_wall_event``), CoinGlass taker flow and
+  liquidations, and the liquidations of our own stream (``stream_liquidations``).
 - Session (asof 11:00 ET): the "dump" is the first 1m bar of 09:30-10:00 ET that trades beyond the full block
   08:30-09:30 ET (the rule of ``nyse_open_absorption``, on 1m bars); after it, one row per minute with the absorption
-  state (``absorption_minutes``).
+  state (``absorption_minutes``), for spot and, separately, for the USD-M perp (``merge_minutes``).
 - Evening snapshot at the NYSE close (16:00 ET, 13:00 on early-close days).
 
 Descriptive only, not a signal: the mechanical NYSE-open rules from the same author were negative after costs on
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import bisect
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -35,6 +37,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from tradedesk.analytics.agg_flow import volume_profile
+from tradedesk.analytics.liquidation_feed import DOWN_RUN_MIN_H, HOUR_S, JOURNAL_LAG_S, coverage_note
+from tradedesk.analytics.liquidation_rows import correct_binance_coinm
 from tradedesk.analytics.tradfi_offhours import ET, NYSE_EARLY_CLOSES, NYSE_HOLIDAYS, et_ms
 
 MIN_MS = 60_000
@@ -441,6 +445,123 @@ def walls_summary(
     return out
 
 
+# ---------------------------------------------------------------- our liquidation stream
+
+# BTC contracts in the store's ``liquidations.symbol`` (2026-10-17..12-20: Binance USD-M BTCUSDT / BTCUSDC / BTCUSD1 /
+# BTCU, dated BTCUSDT_YYMMDD, COIN-M BTCUSD_PERP / BTCUSD_YYMMDD; Bybit BTCUSDT; OKX BTC-USDT-SWAP / BTC-USD-SWAP), as
+# CoinGlass ``liquidations_BTC`` sums every BTC contract. Not BTCDOMUSDT (an index) nor ETHBTC.
+BTC_LIQ_SYMBOL = re.compile(r"BTC(?:USD[TC1]?|U)(?:_(?:PERP|\d{6}))?|BTC-USD[TC]?-(?:SWAP|\d{6})")
+
+
+def stream_liquidations(rows: Iterable[Mapping[str, Any]], start_ms: int, end_ms: int) -> dict[str, Any]:
+    """Liquidations of BTC contracts (``BTC_LIQ_SYMBOL``) stored with ``start_ms <= ts * 1000 < end_ms``: ``long_usd``
+    (side 'sell': a long was liquidated), ``short_usd`` (side 'buy'), ``n`` rows used. Rows are the store's
+    ``liquidations`` columns (ts unix s, venue, symbol, side, qty, price, notional_usd, qty_src); Binance COIN-M rows
+    stored before the 2026-12-05 fix are converted (``liquidation_rows.correct_binance_coinm``), a non-finite or
+    negative notional is skipped. A lower bound: Binance sends at most one liquidation per symbol per second and OKX's
+    channel is not its total."""
+    picked = [
+        r
+        for r in rows
+        if isinstance(r.get("symbol"), str)
+        and BTC_LIQ_SYMBOL.fullmatch(r["symbol"])
+        and r.get("side") in ("buy", "sell")
+        and isinstance(r.get("ts"), int)
+        and not isinstance(r.get("ts"), bool)
+        and start_ms <= r["ts"] * 1000 < end_ms
+    ]
+    out = {"long_usd": 0.0, "short_usd": 0.0, "n": 0}
+    for r in correct_binance_coinm(picked).rows:
+        usd = _finite(r.get("notional_usd"))
+        if usd is None or usd < 0:
+            continue
+        out["long_usd" if r["side"] == "sell" else "short_usd"] += usd
+        out["n"] += 1
+    return out
+
+
+def stream_link_gaps(coverage: Iterable[Mapping[str, Any]]) -> str | None:
+    """Short reason naming each collector exchange whose connection journal shows a material gap in the window (rows of
+    ``liquidation_feed.link_coverage``; the same rule as ``coverage_note``), or None. The newest 15 min and any time
+    before an exchange's journal starts are not checked."""
+    parts = []
+    for c in coverage:
+        if coverage_note([c]) is None:
+            continue
+        text = f"{c['exchange']} no link {c['not_connected_s'] / 3600:.1f} of {c['checked_s'] / 3600:.1f} h"
+        if c["down_run_h"] >= DOWN_RUN_MIN_H:
+            text += f" ({c['down_run_h']} h in a row)"
+        parts.append(text)
+    return "collector journal: " + "; ".join(parts) if parts else None
+
+
+STREAM_60M_MAX_LOST_S = 12 * 60  # 20 % of the 60 min window, the share of liquidation_feed.COVERAGE_GAP_FRAC
+# A live run's 60 min figure (review 2026-12-20 slice 4, item 3): the collector stores a venue's rows in batches of 100 or
+# at the end of its 600 s run, so Bybit's and OKX's last minutes are often not in the store yet at asof.
+STREAM_LIVE_KEY = "liq_stream_60m_live"
+STREAM_LIVE_NOTE = (
+    "live: the collector writes rows at the end of its 10 min run; the last ~10 min may be absent (the backfill row has them)"
+)
+
+
+def stream_window_gaps(
+    hours: Iterable[tuple[Any, Any, Any]],
+    first_hour: Mapping[str, Any],
+    *,
+    exchanges: Sequence[str],
+    start_s: int,
+    now_s: int,
+    lag_s: int = JOURNAL_LAG_S,
+    max_lost_s: int = STREAM_60M_MAX_LOST_S,
+) -> str | None:
+    """Reason naming each collector exchange whose connection journal lost at least ``max_lost_s`` of link in the hours
+    overlapping a short window ``[start_s, now_s)`` (the 60 min liquidation window), or None. ``stream_link_gaps`` needs
+    a gap of a whole hour, so a 35-45 min stop inside a 60 min window passes it (review 2026-12-20 slice 4, item 2).
+    ``hours``: (exchange, hour start, connected_s) rows; ``first_hour``: exchange -> its oldest journal hour.
+
+    Each hour counts its whole loss: ``HOUR_S - connected_s``, or for the newest hour the part up to ``now_s - lag_s``
+    (the collector journals an hour at the end of each 10 min run) minus its connected seconds. The journal does not
+    place a gap within its hour, so a loss just outside the window counts too: conservative. An hour with no row after
+    the exchange's first journal hour counts as lost; the first hour (the journal starts inside it), an exchange without
+    a journal and the newest ``lag_s`` are not checked here."""
+    end = now_s - lag_s
+    conn: dict[tuple[str, int], float] = {}
+    for ex, h, c in hours:
+        hv, cv = _finite(h), _finite(c)
+        if isinstance(ex, str) and hv is not None and cv is not None:
+            key = (ex, int(hv // HOUR_S * HOUR_S))
+            conn[key] = conn.get(key, 0.0) + max(cv, 0.0)
+    parts = []
+    for ex in exchanges:
+        first = _finite(first_hour.get(ex))
+        if first is None:
+            continue
+        lost, h = 0.0, start_s // HOUR_S * HOUR_S
+        while h < end:
+            if h > first:
+                lost += max(0.0, min(h + HOUR_S, end) - h - min(conn.get((ex, h), 0.0), float(HOUR_S)))
+            h += HOUR_S
+        if lost >= max_lost_s:
+            parts.append(f"{ex} lost {lost / 60:.0f} min of link in the journal hours over the window")
+    if not parts:
+        return None
+    return "collector journal: " + "; ".join(parts) + f" (limit {max_lost_s // 60} min)"
+
+
+# ---------------------------------------------------------------- spot and USD-M minutes
+
+
+def merge_minutes(spot: Sequence[Mapping[str, Any]], perp: Sequence[Mapping[str, Any]], prefix: str = "perp_") -> list[dict[str, Any]]:
+    """One row per minute ``t`` in either list, sorted by ``t``: the spot row's fields as they are and the perp row's
+    fields under ``prefix`` (absent on a side that has no row for that minute; the two dumps may start at different
+    minutes, or only one market may break its block)."""
+    by_t: dict[int, dict[str, Any]] = {int(r["t"]): dict(r) for r in spot}
+    for r in perp:
+        row = by_t.setdefault(int(r["t"]), {"t": int(r["t"])})
+        row.update({f"{prefix}{k}": v for k, v in r.items() if k != "t"})
+    return [by_t[t] for t in sorted(by_t)]
+
+
 # ---------------------------------------------------------------- the post
 
 
@@ -467,10 +588,12 @@ def post_text(day: str, phases: Mapping[str, Mapping[str, Any]]) -> str:
     if pre:
         f = pre["factors"]
         lines.append(f"Перед відкриттям ({clock_label(pre['asof'])}): ціна {_px(f.get('price'))}.")
-        lines.append(
-            f"Блок 08:30–09:25 NY: {_px(f.get('block_low'))}–{_px(f.get('block_high'))}, POC {_px(f.get('block_poc'))}"
-            f" ({f.get('block_source') or 'нема'}), дельта тейкерів {_btc(f.get('block_delta_btc'))}."
-        )
+        for p, label in (("", "спот"), ("perp_", "перп USD-M")):
+            lines.append(
+                f"Блок 08:30–09:25 NY, {label}: {_px(f.get(f'{p}block_low'))}–{_px(f.get(f'{p}block_high'))},"
+                f" POC {_px(f.get(f'{p}block_poc'))} ({f.get(f'{p}block_source') or 'нема'}),"
+                f" дельта тейкерів {_btc(f.get(f'{p}block_delta_btc'))}."
+            )
     for name, label in (("pre_open", "до відкриття"), ("evening", "ввечері")):
         ph = phases.get(name)
         if not ph:
@@ -488,33 +611,45 @@ def post_text(day: str, phases: Mapping[str, Mapping[str, Any]]) -> str:
         lines.append(f"Стіни 24 год (Binance спот / перп), з'їдено біди·аски: {consumed}; знято біля ціни: {pulled}.")
         lines.append(
             f"Тейкери 60 хв (CoinGlass): спот {_usd(f.get('cg_taker_spot_delta_usd_60m'))}, перп {_usd(f.get('cg_taker_fut_delta_usd_60m'))};"
-            f" ліквідації 60 хв: лонги {_usd(f.get('cg_liq_long_usd_60m'), signed=False)}, шорти {_usd(f.get('cg_liq_short_usd_60m'), signed=False)}."
+            f" ліквідації 60 хв: лонги {_usd(f.get('cg_liq_long_usd_60m'), signed=False)}, шорти {_usd(f.get('cg_liq_short_usd_60m'), signed=False)}"
+            f" (наш стрім{' live, без останніх ~10 хв' if STREAM_LIVE_KEY in ph['missing'] else ''}:"
+            f" лонги {_usd(f.get('liq_stream_long_usd_60m'), signed=False)},"
+            f" шорти {_usd(f.get('liq_stream_short_usd_60m'), signed=False)})."
         )
     ses = phases.get("session")
     if ses:
-        f = ses["factors"]
-        side = f.get("dump_side")
-        if side in ("down", "up"):
-            word = "вниз" if side == "down" else "вгору"
-            absorbed = f.get("first_absorbed_ms")
-            lines.append(
-                f"Сесія: винос {word} о {clock_label(f['dump_ms'])} до {_px(f.get('dump_ext'))} ({_pct(f.get('dump_depth_pct'))} за край блоку);"
-                f" стан на {clock_label(ses['asof'])}: {_num(f.get('final_state'))}"
-                + (f", поглинання з {clock_label(absorbed)}" if absorbed else "")
-                + f"; ціна {_px(f.get('price'))}."
-            )
-        elif side == "both":
-            lines.append("Сесія: перша хвилина пробила обидва краї блоку, стан не рахуємо.")
-        elif ses["missing"].get("dump"):
-            lines.append(f"Сесія: без даних ({ses['missing']['dump']}).")
-        else:
-            lines.append("Сесія: виносу за блок 09:30–10:00 NY не було.")
+        for p, label in (("", "Сесія"), ("perp_", "Перп USD-M")):
+            lines.append(_session_line(label, ses, p))
     # Our book reasons (spot rows short of +-0.5 % on a thin day, no row in the last minutes) are the least telling: last.
-    miss = sorted({f"{k}: {v}" for ph in phases.values() for k, v in ph["missing"].items()}, key=lambda s: (s.startswith("book_"), s))
+    # The live note of our stream is in its line above, not a missing input.
+    miss = sorted(
+        {f"{k}: {v}" for ph in phases.values() for k, v in ph["missing"].items() if k != STREAM_LIVE_KEY},
+        key=lambda s: (s.startswith("book_"), s),
+    )
     if miss:
         lines.append("Без даних: " + "; ".join(miss[:8]) + (f" (+{len(miss) - 8})" if len(miss) > 8 else "") + ".")
     lines.append("Опис, не сигнал: механічні правила відкриття NYSE на історії ✗ (nyse-dump, nyse-open-absorption).")
     return "\n".join(lines)
+
+
+def _session_line(label: str, ses: Mapping[str, Any], p: str) -> str:
+    """The session's dump and absorption state of one market (``p`` = factor prefix: '' spot, 'perp_' USD-M)."""
+    f = ses["factors"]
+    side = f.get(f"{p}dump_side")
+    if side in ("down", "up") and f.get(f"{p}dump_ms") is not None:
+        word = "вниз" if side == "down" else "вгору"
+        absorbed = f.get(f"{p}first_absorbed_ms")
+        return (
+            f"{label}: винос {word} о {clock_label(f[f'{p}dump_ms'])} до {_px(f.get(f'{p}dump_ext'))}"
+            f" ({_pct(f.get(f'{p}dump_depth_pct'))} за край блоку); стан на {clock_label(ses['asof'])}: {_num(f.get(f'{p}final_state'))}"
+            + (f", поглинання з {clock_label(absorbed)}" if absorbed else "")
+            + f"; ціна {_px(f.get(f'{p}price'))}."
+        )
+    if side == "both":
+        return f"{label}: перша хвилина пробила обидва краї блоку, стан не рахуємо."
+    if ses["missing"].get(f"{p}dump"):
+        return f"{label}: без даних ({ses['missing'][f'{p}dump']})."
+    return f"{label}: виносу за блок 09:30–10:00 NY не було."
 
 
 def _num(x: Any) -> str:

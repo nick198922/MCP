@@ -28,6 +28,9 @@ QerP6xPgVkk,1,BINANCE:BTCUSDT.P,short,83867,84299.6,82920,2026-10-01T14:49,2,202
 QerP6xPgVkk,2,BINANCE:BTCUSDT.P,long,83844,83775,84438.5,2026-10-01T15:44,1,,,medium,not announced
 RGOj8HIfhZo,1,BYBIT:BTCUSDT.P,long,59862.6,59570.7,60775.3,2026-11-24T15:30,1,2026-11-24T15:33:06,13:13,medium,
 _PbD8x3sVQc,1,BYBIT:BTCUSDT.P,short,81685.3,82035.4,80975.3,2026-10-29T16:13,1,,,medium,
+_WHCl56mbXg,1,BINANCE:ETHUSDT.P,long,2634.2,2627.85,2662,2026-09-19T13:46,7,2026-09-19T14:30:27,53:41,medium,TradeLocker demo (venue unknown: Binance UM as proxy); entry not said; first in-position words are the partial fix; target approx
+_WHCl56mbXg,2,BINANCE:ETHUSDT.P,long,2634.5,,,2026-09-19T14:40,2,2026-09-19T14:45:51,1:09:05,low,TradeLocker demo; re-entry by the arrow; stop BE right after entry (no number)
+_WHCl56mbXg,7,BINANCE:ETHUSDT.P,long,2639.27,2634.39,,2026-09-19T15:37,3,2026-09-19T15:40:40,2:03:54,medium,TradeLocker card OPEN @2639.27; stop = entry - tool distance 4.88
 _eJ6hTrqQNQ,1,BINANCE:BTCUSDT.P,long,81809.2,81619.7,83573,2026-10-14T15:15,2,,,low,PnL card average entry; only intent said
 bGdR5FyQWIc,2,BINANCE:BTCUSDT.P,long,63565,63375,,2026-11-18T15:35,2,2026-11-18T15:35:28,29:25,low,entry 63 56x and stop 63 37x from a blurry crop; said after the fact
 bGdR5FyQWIc,3,BINANCE:BTCUSDT.P,long,62548.4,62237.0,62838.7,2026-11-18T16:24,4,2026-11-18T16:27:01,1:20:58,low,open by 16:27; plan 'можно тапать' at 16:21:26 not counted

@@ -2141,7 +2141,9 @@ class Store:
     async def liquidation_stream_window(self, *, since_ts: int, until_ts: int, exchanges: Sequence[str]) -> dict[str, Any]:
         """The connection journal of ``exchanges`` for a window (analytics.liquidation_feed.link_coverage): ``first`` =
         exchange -> its oldest hour in 0 .. ``until_ts`` (any row: where its journal starts); ``hours`` = (exchange,
-        hour_ts, connected_s) of the hours that may overlap [``since_ts``, ``until_ts``] with a numeric connected_s."""
+        hour_ts, connected_s) of the hours that may overlap [``since_ts``, ``until_ts``] with a numeric connected_s.
+        ``scripts/savage_detector.py`` ``Store.liquidation_journal`` copies this SQL (a sync read-only connection):
+        change both together; ``tests/test_savage_detector.py`` runs the two on one database."""
         if not exchanges:
             return {"first": {}, "hours": []}
         marks = ",".join("?" * len(exchanges))

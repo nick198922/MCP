@@ -50,7 +50,8 @@ POC_TICK = 10.0  # USD per volume-profile level for BTC
 ABSORB_QUIET_MIN = 3  # minutes without a new extreme (and back inside the block) before "absorbed"
 WALL_VENUES = ("binance", "binanceusdm")  # spot and USD-M; Bybit / Coinbase walls are a market-maker ladder (25.11)
 AUTHOR_TZ = ZoneInfo("Europe/Madrid")  # the author posts in UTC+1 (CET), UTC+2 in summer
-# 2027 from nyse.com "Holidays & Trading Hours" (read 2026-12-19); the shared list in tradfi_offhours ends at 2026.
+# 2027 and 2028 from nyse.com "Holidays & Trading Hours" (2027 read 2026-12-19, 2028 read 2026-12-20: 1 January 2028
+# is a Saturday, so no New Year's Day holiday is observed); the shared list in tradfi_offhours ends at 2026.
 HOLIDAYS: frozenset[date] = NYSE_HOLIDAYS | {
     date(2027, 1, 1),
     date(2027, 1, 18),
@@ -62,9 +63,18 @@ HOLIDAYS: frozenset[date] = NYSE_HOLIDAYS | {
     date(2027, 9, 6),
     date(2027, 11, 25),
     date(2027, 12, 24),
+    date(2028, 1, 17),
+    date(2028, 2, 21),
+    date(2028, 4, 14),
+    date(2028, 5, 29),
+    date(2028, 6, 19),
+    date(2028, 7, 4),
+    date(2028, 9, 4),
+    date(2028, 11, 23),
+    date(2028, 12, 25),
 }
-EARLY_CLOSES: frozenset[date] = NYSE_EARLY_CLOSES | {date(2027, 11, 26)}
-CALENDAR_YEARS = (2026, 2027)  # years whose holidays and early closes are all listed
+EARLY_CLOSES: frozenset[date] = NYSE_EARLY_CLOSES | {date(2027, 11, 26), date(2028, 7, 3), date(2028, 11, 24)}
+CALENDAR_YEARS = (2026, 2027, 2028)  # years whose holidays and early closes are all listed
 
 
 @dataclass(frozen=True)
@@ -457,9 +467,10 @@ def stream_liquidations(rows: Iterable[Mapping[str, Any]], start_ms: int, end_ms
     """Liquidations of BTC contracts (``BTC_LIQ_SYMBOL``) stored with ``start_ms <= ts * 1000 < end_ms``: ``long_usd``
     (side 'sell': a long was liquidated), ``short_usd`` (side 'buy'), ``n`` rows used. Rows are the store's
     ``liquidations`` columns (ts unix s, venue, symbol, side, qty, price, notional_usd, qty_src); Binance COIN-M rows
-    stored before the 2026-12-05 fix are converted (``liquidation_rows.correct_binance_coinm``), a non-finite or
-    negative notional is skipped. A lower bound: Binance sends at most one liquidation per symbol per second and OKX's
-    channel is not its total."""
+    stored before the 2026-12-05 fix are converted (``liquidation_rows.correct_binance_coinm``; ``coinm_corrected`` /
+    ``coinm_dropped`` count the rows of the window it converted / left out, so a caller can say why a sum is lower),
+    a non-finite or negative notional is skipped. A lower bound: Binance sends at most one liquidation per symbol per
+    second and OKX's channel is not its total."""
     picked = [
         r
         for r in rows
@@ -470,8 +481,9 @@ def stream_liquidations(rows: Iterable[Mapping[str, Any]], start_ms: int, end_ms
         and not isinstance(r.get("ts"), bool)
         and start_ms <= r["ts"] * 1000 < end_ms
     ]
-    out = {"long_usd": 0.0, "short_usd": 0.0, "n": 0}
-    for r in correct_binance_coinm(picked).rows:
+    fix = correct_binance_coinm(picked)
+    out = {"long_usd": 0.0, "short_usd": 0.0, "n": 0, "coinm_corrected": fix.corrected, "coinm_dropped": fix.dropped}
+    for r in fix.rows:
         usd = _finite(r.get("notional_usd"))
         if usd is None or usd < 0:
             continue
@@ -493,6 +505,24 @@ def stream_link_gaps(coverage: Iterable[Mapping[str, Any]]) -> str | None:
             text += f" ({c['down_run_h']} h in a row)"
         parts.append(text)
     return "collector journal: " + "; ".join(parts) if parts else None
+
+
+def stream_journal_unknown(coverage: Iterable[Mapping[str, Any]]) -> str | None:
+    """Short reason naming each collector exchange whose connection journal does not cover the start of the checked
+    window (``unknown_s > 0`` in rows of ``liquidation_feed.link_coverage``: its journal starts inside the window, or it
+    has none), or None. ``stream_link_gaps`` does not check that time, so without this a partly unknown window would
+    read as a number (review 2026-12-20 slice 4, item 5): conservative, the stream may well have run there."""
+    parts = []
+    for c in coverage:
+        unknown = _finite(c.get("unknown_s"))
+        if unknown is None or unknown <= 0:
+            continue
+        total = unknown + (_finite(c.get("checked_s")) or 0.0) + (_finite(c.get("pending_s")) or 0.0)
+        if unknown >= total:
+            parts.append(f"{c['exchange']} has no journal in the {total / 3600:.1f} h window")
+        else:
+            parts.append(f"{c['exchange']} journal starts {unknown / 3600:.1f} h into the {total / 3600:.1f} h window")
+    return "collector journal: " + "; ".join(parts) + " (unknown, not checked)" if parts else None
 
 
 STREAM_60M_MAX_LOST_S = 12 * 60  # 20 % of the 60 min window, the share of liquidation_feed.COVERAGE_GAP_FRAC

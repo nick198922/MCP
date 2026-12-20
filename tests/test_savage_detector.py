@@ -541,9 +541,16 @@ def test_calendar_2027_and_years_it_does_not_cover(capsys: pytest.CaptureFixture
     assert sd.is_nyse_day(date(2027, 1, 4)) and sd.is_nyse_day(date(2027, 11, 26))
     assert sd.session_clock(date(2027, 11, 26)).evening == utc_ms(2027, 11, 26, 18, 0)  # 13:00 ET early close
     assert sd.session_clock(date(2027, 12, 23)).evening == utc_ms(2027, 12, 23, 21, 0)  # no early close in 2027
-    assert not sd.calendar_covers(date(2028, 1, 3)) and not sd.is_nyse_day(date(2028, 1, 3))
-    assert det.main(["--date", "2028-01-03", "--no-net"]) == 0
-    assert "календар NYSE не покриває 2028" in capsys.readouterr().out
+    # 2028 (slice 5): 1 January is a Saturday and is not observed, so Friday 31.12.2027 trades; early closes 3.07, 24.11.
+    assert sd.is_nyse_day(date(2027, 12, 31)) and sd.is_nyse_day(date(2028, 1, 3)) and sd.calendar_covers(date(2028, 12, 29))
+    for d in (date(2028, 1, 17), date(2028, 4, 14), date(2028, 6, 19), date(2028, 7, 4), date(2028, 11, 23), date(2028, 12, 25)):
+        assert not sd.is_nyse_day(d), d
+    assert sd.session_clock(date(2028, 7, 3)).evening == utc_ms(2028, 7, 3, 17, 0)  # 13:00 EDT
+    assert sd.session_clock(date(2028, 11, 24)).evening == utc_ms(2028, 11, 24, 18, 0)  # 13:00 EST
+    assert det.previous_session(date(2028, 1, 3)) == date(2027, 12, 31)
+    assert not sd.calendar_covers(date(2029, 1, 2)) and not sd.is_nyse_day(date(2029, 1, 2))
+    assert det.main(["--date", "2029-01-02", "--no-net"]) == 0
+    assert "календар NYSE не покриває 2029" in capsys.readouterr().out
 
 
 def nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -596,7 +603,7 @@ def nyse_rules(year: int) -> tuple[set[date], set[date]]:
 
 @pytest.mark.parametrize("year", sd.CALENDAR_YEARS)
 def test_calendar_matches_the_nyse_rules(year: int) -> None:
-    assert easter(2026) == date(2026, 4, 5) and easter(2027) == date(2027, 3, 28)  # the algorithm itself
+    assert (easter(2026), easter(2027), easter(2028)) == (date(2026, 4, 5), date(2027, 3, 28), date(2028, 4, 16))  # the algorithm
     hol, early = nyse_rules(year)
     assert {d for d in sd.HOLIDAYS if d.year == year} == hol
     assert {d for d in sd.EARLY_CLOSES if d.year == year} == early
@@ -1281,3 +1288,148 @@ def test_a_live_run_labels_the_60_min_stream_figure_and_the_backfill_does_not(tm
     back, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), db, tmp_path / "cg"))
     assert back["pre_open"]["run_kind"] == "backfill" and sd.STREAM_LIVE_KEY not in back["pre_open"]["missing"]
     assert "(наш стрім: лонги $4 тис" in sd.post_text(DAY.isoformat(), back)
+
+
+# ---------------------------------------------------------------- slice 5: review 2026-12-20 slice 4, items 4-7
+
+
+def old_coinm_rows() -> list[dict]:
+    """Two Binance COIN-M rows stored before the 2026-12-05 fix, 5 min before 09:25 ET: one is converted (10 contracts
+    of 100 USD), the other has qty 0 and is left out by ``correct_binance_coinm``."""
+    t = CK.pre_open // 1000 - 300
+    base = {"ts": t, "venue": "binanceusdm", "symbol": "BTCUSD_PERP", "side": "buy", "price": 44000.0, "qty_src": None}
+    return [{**base, "qty": 10.0, "notional_usd": 440_000.0}, {**base, "qty": 0.0, "notional_usd": 0.0}]
+
+
+def test_old_coinm_rows_left_out_are_counted_and_named_in_missing(tmp_path: Path) -> None:
+    """Item 4: a COIN-M row ``correct_binance_coinm`` drops made the sum lower without a reason."""
+    from tradedesk.analytics.liquidation_rows import binance_coinm_note
+
+    s = sd.stream_liquidations(liq_sample() + old_coinm_rows(), CK.pre_open - sd.HOUR_MS, CK.pre_open)
+    assert (s["coinm_corrected"], s["coinm_dropped"]) == (1, 1) and s["short_usd"] == pytest.approx(LIQ_BUY_USD + 1000.0)
+    clean = sd.stream_liquidations(liq_sample(), CK.pre_open - sd.HOUR_MS, CK.pre_open)
+    assert (clean["coinm_corrected"], clean["coinm_dropped"]) == (0, 0)
+    db = tmp_path / "s.sqlite"
+    make_store(db)
+    add_liquidations(db, liq_sample() + old_coinm_rows())
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), db, tmp_path / "cg"))
+    f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    for span in ("60m", "24h"):  # the number stays, with the reason it is lower
+        assert f[f"liq_stream_short_usd_{span}"] == pytest.approx(LIQ_BUY_USD + 1000.0)
+        assert miss[f"liq_stream_{span}_coinm"] == binance_coinm_note(1, 1)
+    assert "1 of them (unknown contract size, or a bad qty / price) were left out" in miss["liq_stream_60m_coinm"]
+    # Without a dropped row there is no such reason (the sample is clean).
+    make_store(tmp_path / "clean.sqlite")
+    add_liquidations(tmp_path / "clean.sqlite", liq_sample())
+    phases, _ = asyncio.run(
+        det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), tmp_path / "clean.sqlite", tmp_path / "cg")
+    )
+    assert not [k for k in phases["pre_open"]["missing"] if k.startswith("liq_stream")]
+
+
+def test_stream_journal_unknown_names_an_exchange_whose_journal_starts_late_or_is_absent() -> None:
+    """Item 5, the pure rule: time before an exchange's journal starts is unknown, so it is a reason, not a number."""
+    from tradedesk.analytics.liquidation_feed import link_coverage
+
+    now = CK.pre_open // 1000
+    hours = journal_hours(now - 3 * 86400, now)
+
+    def why(first: dict) -> str | None:
+        return sd.stream_journal_unknown(link_coverage(now_ts=now, window_s=86400, exchanges=EXCHANGES, first_hour=first, hours=hours))
+
+    assert why(dict.fromkeys(EXCHANGES, JOURNAL_FROM)) is None
+    late = {**dict.fromkeys(EXCHANGES, JOURNAL_FROM), "okx": now // 3600 * 3600 - 2 * 3600}  # 2 h 25 min before asof
+    assert why(late) == "collector journal: okx journal starts 21.6 h into the 24.0 h window (unknown, not checked)"
+    assert why({"binance": JOURNAL_FROM, "bybit": JOURNAL_FROM}) == (
+        "collector journal: okx has no journal in the 24.0 h window (unknown, not checked)"
+    )
+
+
+def test_a_journal_that_starts_inside_the_window_empties_the_stream_cells(tmp_path: Path) -> None:
+    """Item 5 in the script: OKX's journal starts at 12:00 UTC, inside both checked spans of the 09:25 ET snapshot
+    (3 h 15 min and 24 h); every hour it has is healthy, so only the unknown start can stop the number."""
+    db = tmp_path / "s.sqlite"
+    make_store(db)
+    okx_from = CK.pre_open // 1000 // 3600 * 3600 - 2 * 3600
+    hours = [r for r in outage_journal(utc_s(15, 20)) if r[0] != "okx" or r[1] >= okx_from]
+    add_liquidations(db, liq_sample(), hours=hours)
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.evening + 12 * sd.HOUR_MS, two_markets(), db, tmp_path / "cg"))
+    f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    assert all(f[f"liq_stream_{s}_usd_{w}"] is None for s in ("long", "short") for w in ("60m", "24h"))
+    assert miss["liq_stream_60m"].startswith("collector journal: okx journal starts 0.8 h into the 3.2 h window")
+    assert miss["liq_stream_24h"].startswith("collector journal: okx journal starts 21.6 h into the 24.0 h window")
+    assert "binance" not in miss["liq_stream_60m"] and "bybit" not in miss["liq_stream_24h"]
+
+
+def test_liquidation_journal_matches_the_server_store_query(tmp_path: Path) -> None:
+    """Item 6: ``Store.liquidation_journal`` is a copy of the server store's ``liquidation_stream_window`` SQL; both
+    run here on one database (the server's own schema) and must give the same journal."""
+    from tradedesk.analytics.liquidation_feed import JOURNAL_EXCHANGE
+    from tradedesk.store.db import Store
+
+    path = tmp_path / "server.sqlite"
+    h0 = CK.pre_open // 1000 // 3600 * 3600
+    since, until = h0 - 3 * 3600 - 900, h0 + 1500
+
+    async def build_and_read() -> dict:
+        store = Store(path)
+        await store.init()
+        try:
+            for i, ex in enumerate(("binance", "bybit", "okx", "kraken")):  # kraken: not a journal exchange
+                hours = {h0 - k * 3600: {"connected_s": 3500.0 + i + k, "frames": 1} for k in range(-1, 8) if (ex, k) != ("okx", 2)}
+                await store.add_liquidation_stream_hours(ex, hours)
+            await store.add_liquidation_stream_hours("bybit", {1000 * 3600: {"connected_s": 12.0}})  # the oldest hour
+            # A non-numeric connected_s (another writer) and hours exactly on the query's edges.
+            await store.conn.execute(
+                "INSERT INTO liquidation_stream_hour (exchange, hour_ts, connected_s) VALUES ('okx', ?, 'x')", (h0 - 2 * 3600,)
+            )
+            await store.conn.commit()
+            return await store.liquidation_stream_window(since_ts=since, until_ts=until, exchanges=tuple(JOURNAL_EXCHANGE.values()))
+        finally:
+            await store.aclose()
+
+    server = asyncio.run(build_and_read())
+    ours = det.Store(path)
+    try:
+        script = ours.liquidation_journal(since, until)
+    finally:
+        ours.close()
+    assert script == server
+    assert server["first"] == {"binance": h0 - 7 * 3600, "bybit": 1000 * 3600, "okx": h0 - 7 * 3600}
+    hours = {(ex, h) for ex, h, _ in server["hours"]}
+    assert ("okx", h0 - 2 * 3600) not in hours and ("binance", h0 - 4 * 3600) in hours and ("binance", h0 - 5 * 3600) not in hours
+    assert ("binance", h0 + 3600) not in hours and not any(ex == "kraken" for ex, _ in hours)
+
+
+def empty_archive() -> object:
+    """The archive answers for the day, but no trade of it falls in the window."""
+
+    class Agg:
+        async def windows(self, market: str, symbol: str, windows: list) -> SimpleNamespace:
+            a, z = windows[0]
+            cols = {
+                "ts_ms": np.empty(0, dtype=np.int64),
+                "price": np.empty(0),
+                "qty": np.empty(0),
+                "is_buyer_maker": np.empty(0, dtype=bool),
+            }
+            return SimpleNamespace(data=[{"start_ms": a, "end_ms": z, **cols}])
+
+    return Agg()
+
+
+def test_an_empty_archive_window_is_a_reason_and_spot_tries_rest(tmp_path: Path) -> None:
+    """Item 7 (slice 3 review, item 6): an answered archive with no trade in the window took the POC from 1m bars."""
+    spot = FakeSpot(session_rows(), trades=block_trades())
+    rt = SimpleNamespace(binance_spot=spot, binance_aggtrades=empty_archive(), binance_futures=FakeFutures(shifted(session_rows(), 10)))
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.pre_open + MIN, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    assert spot.agg_calls == [(CK.block_start, CK.pre_open)]
+    assert f["block_source"] == "aggtrades_spot_rest" and f["block_poc"] == 43945.0 and "block_poc_aggtrades" not in miss
+    # The USD-M perp has no REST walk: the empty window is its reason, the POC from its 1m bars.
+    assert f["perp_block_source"] == "klines_1m"
+    assert miss["perp_block_poc_aggtrades"] == "archive: no trades in the window; no REST walk for USD-M; POC approximated from 1m bars"
+    # REST failing too: both reasons.
+    rt.binance_spot = FakeSpot()
+    trades, why, source = asyncio.run(det.fetch_trades(rt, CK.block_start, CK.pre_open))
+    assert trades is None and source is None and why == "archive: no trades in the window; REST: backend_error: HTTP 503: down"

@@ -1,0 +1,2 @@
+- Savage п. 3: стакан спота BTC у вікнах NYSE згорнуто ще за 8, 9, 12, 13, 14, 15 і 16 жовтня 2026 (по одному дню; без `missing` / `bad`, `gaps` 0).
+- Код не змінено; решта дат — у п. 3 [spot-book-history](../ideas/IDEA-20261208-spot-book-history.md).

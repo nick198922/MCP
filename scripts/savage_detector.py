@@ -8,10 +8,13 @@ item 6). Read-only: no orders, no keys; descriptive, not a signal (the mechanica
     uv run python scripts/savage_detector.py --previous                              # next-morning backfill
 
 Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents every factor):
-  pre_open  asof 09:25 ET: liquidity delta at +-0.5 / 1 % over 1 and 3 days (CoinGlass spot / futures depth, our
-            ``book_depth_minute`` of Binance spot and USD-M), the block 08:30-09:25 ET with its POC (aggTrades from
-            data.binance.vision; the archive is published the next day, so live the POC falls back to 1m bars and says
-            so), walls from ``book_wall_event`` (last 24 h) and open now, CoinGlass taker flow and liquidations.
+  pre_open  asof 09:25 ET: liquidity delta at +-0.5 / 1 % over 1 and 3 days (CoinGlass spot / futures depth; our
+            ``book_depth_minute`` of Binance spot at +-0.5 % only, see ``BOOK_BANDS``), the block 08:30-09:25 ET with
+            its POC (aggTrades from data.binance.vision, published the next day; live from the REST ``aggTrades``
+            within ``REST_BUDGET_S``; from 1m bars, said in ``missing``, only when both fail), walls from
+            ``book_wall_event`` (last 24 h) and open now (spot and USD-M), CoinGlass taker flow and liquidations. The
+            columns ``book_binance_1_*`` and ``book_binanceusdm_*_{imb,delta_btc}_*`` are no longer filled from 20.12
+            (the store rarely has those bands); older rows keep them.
   session   asof 11:00 ET: the dump beyond the block in 09:30-10:00 ET and one row per minute of absorption state.
   evening   asof the NYSE close (16:00 ET): the snapshot factors again and the move since the 09:30 open.
 A phase whose asof is still in the future is skipped. Every factor that cannot be computed is an empty cell with a reason
@@ -33,8 +36,9 @@ before the tables are written; a table failure exits with code 1, a failed Teleg
 
 Daily schedule: user timers in deploy/user-units/tradedesk-savage-detector-*.timer (New York calendar): 09:26 pre_open,
 11:02 session, 13:05 and 16:05 evening (on a normal day the close is not reached at 13:05; on an early-close day
-``--live`` skips the 16:05 run, 3 h after the close), and ``--previous`` at 08:00 New York to replace the live 1m-bar
-POC with the aggTrades one.
+``--live`` skips the 16:05 run, 3 h after the close), and ``--previous`` at 08:00 New York (its own ``backfill`` rows,
+the block from the archive). The live units stop a run after TimeoutStartSec=5min, so the REST aggTrades walk has its
+own ``REST_BUDGET_S`` (90 s); past it the block's POC is from 1m bars and the post still goes out.
 """
 
 from __future__ import annotations
@@ -69,6 +73,9 @@ CG_ENV = "TRADEDESK_COINGLASS_LIVE_DIR"
 # look in its own home.
 DEFAULT_CG = Path("/home/tradedesk/private/data/coinglass/live")
 LIVE_LAG_MS = 30 * 60_000  # a run this close to a phase's asof is the live snapshot; later it is a backfill
+# The REST aggTrades walk (about 60 pages, 15 s when Binance is healthy) must end well inside the units'
+# TimeoutStartSec=5min, with the archive, the 1m bars and CoinGlass still to come; past it the POC is from 1m bars.
+REST_BUDGET_S = 90.0
 DEFAULT_TABLE = Path.home() / ".cache" / "tradedesk-agents" / "savage_detector"
 SYMBOL = "BTCUSDT"
 PHASES = ("pre_open", "session", "evening")
@@ -79,8 +86,12 @@ CG_LIQ = "liquidations_BTC"
 LIQ_FIELDS = ("aggregated_long_liquidation_usd", "aggregated_short_liquidation_usd")
 WINDOWS = {"1d": sd.DAY_MS, "3d": 3 * sd.DAY_MS}
 MIN_POINTS = {"1d": 360, "3d": 1080}  # a quarter of the minutes in the window (CoinGlass polls and book rows are per minute)
-BOOK_VENUES = ("binance", "binanceusdm")
-BOOK_BANDS = {"05": 0.005, "1": 0.01}
+BOOK_VENUES = ("binance", "binanceusdm")  # open walls at asof from both
+# Depth bands per venue that our book rows reach often enough. In 2026-12-10..19 Binance spot reached +-0.5 % on both
+# sides in 47-78 % of the minutes of a day (above MIN_POINTS), +-1 % in none; the USD-M view is about 0.3 %, so it
+# reached neither (+-0.25 % in 41-65 %, but the collector stores no such column). docs/changes/...-slice3.md. Keys
+# name the store columns; ``Store.depth_rows`` reads only bid_05 / ask_05.
+BOOK_BANDS: dict[str, dict[str, float]] = {"binance": {"05": 0.005}, "binanceusdm": {}}
 MINUTE_COLS = ("t", "close", "ext", "new_ext", "against", "with_", "delta", "cvd", "back_in_block", "since_ext", "state")
 
 
@@ -162,9 +173,10 @@ class Store:
             self.con.execute("PRAGMA busy_timeout = 30000")
 
     def depth_rows(self, venue: str, start_ms: int, end_ms: int) -> list[tuple[Any, ...]]:
+        """``(ts, bid_05, ask_05, bid_view, ask_view, walls_bid, walls_ask)``: the only band used is 0.5 % (``BOOK_BANDS``)."""
         assert self.con is not None
         q = (
-            "SELECT ts, bid_05, bid_1, ask_05, ask_1, bid_view, ask_view, walls_bid, walls_ask FROM book_depth_minute"
+            "SELECT ts, bid_05, ask_05, bid_view, ask_view, walls_bid, walls_ask FROM book_depth_minute"
             " WHERE venue = ? AND symbol = ? AND ts >= ? AND ts < ? ORDER BY ts"
         )
         return self.con.execute(q, (venue, SYMBOL, start_ms // 1000, -(-end_ms // 1000))).fetchall()
@@ -202,23 +214,23 @@ def depth_factors(ph: Phase, cg: CoinGlass, store: Store) -> None:
                 ph.missing[f"{name}_{w}"] = f"{r['n']} CoinGlass polls, need {MIN_POINTS[w]}"
     for venue in BOOK_VENUES:
         group = f"book_{venue}"
-        fields = [f"{group}_{band}_{m}_{w}" for band in BOOK_BANDS for w in WINDOWS for m in ("imb", "delta_btc")]
+        bands = BOOK_BANDS[venue]
+        fields = [f"{group}_{band}_{m}_{w}" for band in bands for w in WINDOWS for m in ("imb", "delta_btc")]
         fields += [f"walls_{venue}_open_bid", f"walls_{venue}_open_ask"]
         if store.con is None:
             ph.fail(group, fields, f"store {store.reason}")
             continue
         try:
-            rows = store.depth_rows(venue, asof - 3 * sd.DAY_MS, asof)
+            rows = store.depth_rows(venue, asof - (3 * sd.DAY_MS if bands else 2 * sd.MIN_MS), asof)
         except sqlite3.Error as e:
             ph.fail(group, fields, reason_of(e))
             continue
-        cols = list(zip(*rows, strict=True)) if rows else [()] * 9
-        for band, frac in BOOK_BANDS.items():
-            i_b, i_a = (1, 3) if band == "05" else (2, 4)
-            bid = [x if x is not None else float("nan") for x in cols[i_b]]
-            ask = [x if x is not None else float("nan") for x in cols[i_a]]
-            bv = [x if x is not None else 0.0 for x in cols[5]]
-            av = [x if x is not None else 0.0 for x in cols[6]]
+        cols = list(zip(*rows, strict=True)) if rows else [()] * 7
+        for band, frac in bands.items():
+            bid = [x if x is not None else float("nan") for x in cols[1]]
+            ask = [x if x is not None else float("nan") for x in cols[2]]
+            bv = [x if x is not None else 0.0 for x in cols[3]]
+            av = [x if x is not None else 0.0 for x in cols[4]]
             t, b, a = sd.book_band(list(cols[0]), bid, ask, bv, av, frac)
             for w, ms in WINDOWS.items():
                 r = sd.depth_delta(t, b, a, asof=asof, window_ms=ms, min_points=MIN_POINTS[w])
@@ -226,8 +238,8 @@ def depth_factors(ph: Phase, cg: CoinGlass, store: Store) -> None:
                 if r["imb"] is None:
                     ph.missing[f"{group}_{band}_{w}"] = f"book reaches +-{frac:.1%} in {r['n']} minutes, need {MIN_POINTS[w]}"
         last = [r for r in rows if asof - 2 * sd.MIN_MS <= int(r[0]) * 1000 < asof]
-        if last and last[-1][7] is not None and last[-1][8] is not None:
-            ph.factors[f"walls_{venue}_open_bid"], ph.factors[f"walls_{venue}_open_ask"] = int(last[-1][7]), int(last[-1][8])
+        if last and last[-1][5] is not None and last[-1][6] is not None:
+            ph.factors[f"walls_{venue}_open_bid"], ph.factors[f"walls_{venue}_open_ask"] = int(last[-1][5]), int(last[-1][6])
         else:
             ph.fail(f"walls_{venue}_open", [f"walls_{venue}_open_bid", f"walls_{venue}_open_ask"], "no book row in the last 2 minutes")
 
@@ -277,10 +289,15 @@ BLOCK_FIELDS = ("block_high", "block_low", "block_poc", "block_vwap", "block_vol
 
 
 def block_factors(
-    ph: Phase, trades: Mapping[str, Any] | None, trades_why: str | None, k: Mapping[str, Any] | None, start: int, end: int
+    ph: Phase,
+    trades: Mapping[str, Any] | None,
+    trades_why: str | None,
+    k: Mapping[str, Any] | None,
+    start: int,
+    end: int,
+    source: str | None = "aggtrades_spot",
 ) -> None:
     b = sd.trade_block(trades, start, end) if trades is not None else None
-    source = "aggtrades_spot"
     if b is None:
         if trades_why is None:
             trades_why = "no aggTrades in the block"
@@ -385,14 +402,24 @@ async def fetch_klines(rt: Any, start: int, end: int, now: int) -> tuple[dict[st
     return k, None
 
 
-async def fetch_trades(rt: Any, start: int, end: int) -> tuple[dict[str, Any] | None, str | None]:
+async def fetch_trades(rt: Any, start: int, end: int) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """(trades, None, source) of the block, or (None, reason, None). The data.binance.vision archive first (one file,
+    published the next day: the backfill), else the REST ``aggTrades`` pages (live, about 60 requests a block). Any
+    failure of both is a reason for the row, never an exception: the post still goes out with the 1m-bar POC."""
     if rt is None:
-        return None, "network off (--no-net)"
+        return None, "network off (--no-net)", None
     try:
         f = await rt.binance_aggtrades.windows("spot", SYMBOL, [(start, end)])
-        return f.data[0], None  # one dict per window by contract; an empty list is a reason, not a crash
+        return f.data[0], None, "aggtrades_spot"  # one dict per window by contract; an empty list is a reason, not a crash
     except Exception as e:  # as in fetch_klines
-        return None, reason_of(e)
+        why = f"archive: {reason_of(e)}"
+    try:
+        f = await asyncio.wait_for(rt.binance_spot.agg_trades_range(SYMBOL, start, end), REST_BUDGET_S)
+        return f.data, None, "aggtrades_spot_rest"
+    except TimeoutError:  # a slow exchange: the 1m-bar POC, inside the unit's TimeoutStartSec
+        return None, f"{why}; REST: TimeoutError: no whole block in {REST_BUDGET_S:g} s", None
+    except Exception as e:  # as above
+        return None, f"{why}; REST: {reason_of(e)}", None
 
 
 # ---------------------------------------------------------------- run
@@ -432,11 +459,11 @@ async def collect(
         for p in phases:
             ph = Phase(phase_asof(ck, p))
             if p == "pre_open":
-                trades, t_why = await fetch_trades(rt, ck.block_start, ck.pre_open)
+                trades, t_why, t_source = await fetch_trades(rt, ck.block_start, ck.pre_open)
                 ph.factors["price"] = sd.price_at(k, ph.asof) if k is not None else None
                 if k is None:
                     ph.missing["price"] = f"1m bars: {k_why}"
-                block_factors(ph, trades, t_why, k, ck.block_start, ck.pre_open)
+                block_factors(ph, trades, t_why, k, ck.block_start, ck.pre_open, t_source)
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, (ck.block_start, ck.pre_open))

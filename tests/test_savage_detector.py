@@ -11,6 +11,7 @@ import json
 import math
 import sqlite3
 import sys
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -270,13 +271,31 @@ def test_post_text_with_values_and_nulls() -> None:
 
 
 class FakeSpot:
-    def __init__(self, rows: list[list] | None = None, err: ProviderError | None = None) -> None:
-        self.rows, self.err = rows or [], err
+    """1m bars from ``rows``; REST aggTrades from ``trades`` (columns), else ``agg_err`` (by default a failure, so a
+    test without trades takes the 1m-bar POC as before slice 3)."""
+
+    def __init__(
+        self,
+        rows: list[list] | None = None,
+        err: ProviderError | None = None,
+        trades: dict | None = None,
+        agg_err: BaseException | None = None,
+    ) -> None:
+        self.rows, self.err, self.trades = rows or [], err, trades
+        self.agg_err = agg_err or ProviderError("binance_spot", "backend_error", "HTTP 503: down")
+        self.agg_calls: list[tuple[int, int]] = []
 
     async def klines_range(self, symbol: str, interval: str, start: int, end: int, *, max_pages: int = 2) -> SimpleNamespace:
         if self.err:
             raise self.err
         return SimpleNamespace(data={"rows": [r for r in self.rows if start <= r[0] < end], "complete": True})
+
+    async def agg_trades_range(self, symbol: str, start: int, end: int) -> SimpleNamespace:
+        self.agg_calls.append((start, end))
+        if self.trades is None:
+            raise self.agg_err
+        m = (self.trades["ts_ms"] >= start) & (self.trades["ts_ms"] < end)
+        return SimpleNamespace(data={c: v[m] for c, v in self.trades.items()})
 
 
 class FakeAgg:
@@ -381,7 +400,10 @@ def test_collect_happy_path_and_rerun_replaces_rows(tmp_path: Path) -> None:
     assert pre["price"] == 100.0 and pre["block_source"] == "aggtrades_spot" and pre["block_high"] == 100.2
     assert pre["cg_spot_r1_imb_1d"] == pytest.approx(0.2) and pre["cg_spot_r1_imb_3d"] is None  # 865 polls < 1080
     assert "cg_spot_r1_3d" in phases["pre_open"]["missing"]
-    assert pre["book_binance_05_imb_1d"] == pytest.approx(0.5) and pre["book_binance_1_imb_1d"] is None  # view 0.6 % < 1 %
+    assert pre["book_binance_05_imb_1d"] == pytest.approx(0.5) and pre["book_binance_05_delta_btc_1d"] == pytest.approx(20.0)
+    # Slice 3 (BACKLOG (д)): the +-1 % band and the USD-M depth bands are gone, the USD-M open walls stay.
+    assert not [k for k in pre if k.startswith(("book_binance_1_", "book_binanceusdm_"))]
+    assert "walls_binanceusdm_open_bid" in pre and "walls_binanceusdm_open" in phases["pre_open"]["missing"]
     assert (pre["walls_binance_open_bid"], pre["walls_binance_open_ask"]) == (2, 1)
     assert pre["walls_binance_consumed_bid"] == 1 and pre["walls_binance_top_bid_price"] == 99.0
     assert pre["cg_taker_spot_delta_usd_60m"] == pytest.approx(60.0) and pre["cg_taker_spot_buy_share_60m"] == pytest.approx(2 / 3)
@@ -680,8 +702,9 @@ def test_fetch_trades_with_empty_data_gives_a_reason() -> None:
         async def windows(self, market: str, symbol: str, windows: list) -> SimpleNamespace:
             return SimpleNamespace(data=[])
 
-    trades, why = asyncio.run(det.fetch_trades(SimpleNamespace(binance_aggtrades=Empty()), CK.block_start, CK.pre_open))
-    assert trades is None and why is not None and "IndexError" in why
+    rt = SimpleNamespace(binance_aggtrades=Empty(), binance_spot=FakeSpot())
+    trades, why, source = asyncio.run(det.fetch_trades(rt, CK.block_start, CK.pre_open))
+    assert trades is None and source is None and why is not None and "archive: IndexError" in why and "REST: backend_error" in why
 
 
 def read_csv(path: Path) -> list[dict]:
@@ -777,3 +800,101 @@ def test_post_text_session_without_a_state_shows_a_dash() -> None:
     f = {"dump_side": "down", "dump_ms": CK.open_at, "dump_ext": None, "dump_depth_pct": None, "final_state": None, "price": None}
     text = sd.post_text(DAY.isoformat(), {"session": {"asof": CK.session_end, "factors": f, "missing": {}}})
     assert "None" not in text and f"стан на {sd.clock_label(CK.session_end)}: —;" in text
+
+
+# ---------------------------------------------------------------- slice 3
+
+
+def block_trades() -> dict:
+    """aggTrades of the block with a known profile (10 USD levels): 30 taker buys of 2 BTC at 43 945.5, 20 sells of 1 at
+    43 962 and 10 sells of 1 at 44 001, so POC = mid of [43 940, 43 950) = 43 945, delta = 60 - 30 = +30 BTC."""
+    px = [43945.5] * 30 + [43962.0] * 20 + [44001.0] * 10
+    qty = [2.0] * 30 + [1.0] * 30
+    ts = np.linspace(CK.block_start, CK.pre_open - 1, len(px)).astype(np.int64)
+    return {"ts_ms": ts, "price": np.asarray(px), "qty": np.asarray(qty), "is_buyer_maker": np.asarray([False] * 30 + [True] * 30)}
+
+
+def test_live_pre_open_takes_the_block_from_rest_when_the_archive_is_not_out(tmp_path: Path) -> None:
+    spot = FakeSpot(session_rows(), trades=block_trades())
+    rt = SimpleNamespace(
+        binance_spot=spot, binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable", "day not published"))
+    )
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.pre_open + MIN, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    f, miss = phases["pre_open"]["factors"], phases["pre_open"]["missing"]
+    assert spot.agg_calls == [(CK.block_start, CK.pre_open)]
+    assert f["block_source"] == "aggtrades_spot_rest" and f["block_poc"] == 43945.0
+    assert (f["block_low"], f["block_high"], f["block_volume_btc"]) == (43945.5, 44001.0, 90.0)
+    assert f["block_delta_btc"] == pytest.approx(30.0) and "block_poc_aggtrades" not in miss and "block" not in miss
+    assert "(aggtrades_spot_rest)" in sd.post_text(DAY.isoformat(), phases)
+    # The archive, once out, still comes first and REST is not called.
+    spot.agg_calls.clear()
+    rt.binance_aggtrades = FakeAgg()
+    phases, _ = asyncio.run(det.collect(DAY, ["pre_open"], CK.pre_open + sd.DAY_MS, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert phases["pre_open"]["factors"]["block_source"] == "aggtrades_spot" and spot.agg_calls == []
+
+
+@pytest.mark.parametrize("agg_err", [ProviderError("binance_spot", "rate_limited", "HTTP 429"), RuntimeError("boom")])
+def test_rest_failure_goes_to_missing_and_the_post_still_goes_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agg_err: BaseException
+) -> None:
+    import tg_send
+
+    import tradedesk.server
+
+    async def aclose() -> None:
+        return None
+
+    rt = SimpleNamespace(
+        binance_spot=FakeSpot(session_rows(), agg_err=agg_err),
+        binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable", "day not published")),
+        aclose=aclose,
+    )
+    monkeypatch.setattr(tradedesk.server, "build_server", lambda: (None, rt))
+    sent: list[str] = []
+    monkeypatch.setattr(tg_send, "send", lambda text, **kw: sent.append(text) or True)
+    args = ["--date", "2026-12-18", "--phase", "pre_open", "--live", "--telegram", "--now", "2026-12-18T14:26:00+00:00"]
+    args += ["--db", str(tmp_path / "none.sqlite"), "--coinglass-dir", str(tmp_path / "cg"), "--table-dir", str(tmp_path / "t")]
+    assert det.main(args) == 0
+    assert len(sent) == 1 and "(klines_1m)" in sent[0]
+    row = read_csv(tmp_path / "t" / "factors.csv")[0]
+    assert row["block_source"] == "klines_1m" and row["block_poc"] != "" and row["run_kind"] == "live"
+    want = "rate_limited: HTTP 429" if isinstance(agg_err, ProviderError) else "RuntimeError: boom"
+    assert f"archive: data_unavailable: day not published; REST: {want}; POC approximated from 1m bars" in row["missing"]
+
+
+class SlowSpot(FakeSpot):
+    """A degraded but live Binance: every REST aggTrades walk answers, only too late."""
+
+    async def agg_trades_range(self, symbol: str, start: int, end: int) -> SimpleNamespace:
+        await asyncio.sleep(5)
+        return await super().agg_trades_range(symbol, start, end)
+
+
+def test_a_slow_rest_walk_is_cut_at_its_budget_and_the_post_goes_out_with_the_1m_poc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tg_send
+
+    import tradedesk.server
+
+    async def aclose() -> None:
+        return None
+
+    rt = SimpleNamespace(
+        binance_spot=SlowSpot(session_rows(), trades=block_trades()),
+        binance_aggtrades=FakeAgg(err=ProviderError("binance_aggtrades", "data_unavailable", "day not published")),
+        aclose=aclose,
+    )
+    monkeypatch.setattr(det, "REST_BUDGET_S", 0.05)
+    monkeypatch.setattr(tradedesk.server, "build_server", lambda: (None, rt))
+    sent: list[str] = []
+    monkeypatch.setattr(tg_send, "send", lambda text, **kw: sent.append(text) or True)
+    args = ["--date", "2026-12-18", "--phase", "pre_open", "--live", "--telegram", "--now", "2026-12-18T14:26:00+00:00"]
+    args += ["--db", str(tmp_path / "none.sqlite"), "--coinglass-dir", str(tmp_path / "cg"), "--table-dir", str(tmp_path / "t")]
+    t0 = time.monotonic()
+    assert det.main(args) == 0
+    assert time.monotonic() - t0 < 4  # the 5 s walk was not waited for
+    assert len(sent) == 1 and "(klines_1m)" in sent[0]
+    row = read_csv(tmp_path / "t" / "factors.csv")[0]
+    assert row["block_source"] == "klines_1m" and row["block_poc"] != ""
+    assert "REST: TimeoutError: no whole block in 0.05 s; POC approximated from 1m bars" in row["missing"]

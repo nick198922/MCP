@@ -1,0 +1,51 @@
+stream_id,n,symbol,side,entry,stop,target,entry_time_utc,entry_time_precision_min,announce_utc,announce_mark,confidence,note
+-2iSjI96mdM,2,BINANCE:BTCUSDT.P,long,46990.2,46730.9,,2026-12-14T15:28,2,2026-12-14T15:28:36,08:23,low,position-tool label; a market fill at 15:28:36 would be 20-140 higher
+-2iSjI96mdM,3,BINANCE:BTCUSDT.P,long,47001.5,46730.9,,2026-12-14T15:40,2,2026-12-14T15:40:44,20:31,medium,re-entry; position-tool label
+-2iSjI96mdM,4,BINANCE:BTCUSDT.P,long,47006.3,46740.5,,2026-12-14T16:02,3,2026-12-14T16:06:01,45:48,low,said after the fact; possible add 16:05-16:07
+1UXwPo_voVQ,1,BYBIT:BTCUSDT.P,long,85604.4,,,2026-09-23T13:50,3,2026-09-23T14:05:49,33:09,medium,Bybit card; two market entries; stop not read
+1UXwPo_voVQ,2,BINANCE:BTCUSDT.P,long,84503,,,2026-09-23T14:13,1,2026-09-23T14:14:08,41:28,medium,TradeLocker account (venue unknown: Binance UM as proxy); stop not read
+2rndA5AJnbk,1,BINANCE:BTCUSDT.P,long,82075,81680,83243,2026-10-08T13:50,1,2026-10-08T13:51:51,12:31,low,entry +-90 from the position tool; said after the fact
+2rndA5AJnbk,3,BINANCE:BTCUSDT.P,long,81000,,,2026-10-08T15:36,1,2026-10-08T15:36:06,1:56:46,low,limit order at 81000; stop not read
+4GM0DF6NxCI,2,BINANCE:BTCUSDT.P,long,83095.3,82505,84107,2026-10-07T13:52,2,2026-10-07T14:02:31,31:31,medium,PnL card entry; stop 82 50x read from the tool box; intent 'можно и перезаходик' at 13:49:28 not counted
+4GM0DF6NxCI,3,BINANCE:BTCUSDT.P,long,83075,,,2026-10-07T14:06,1,2026-10-07T14:13:47,42:47,low,entry 83 07x from the fill arrow; stop not read
+4sHUuzsuMOE,1,BINANCE:BTCUSDT.P,long,77567.9,77185.2,78834.9,2026-11-03T15:44,2,2026-11-03T15:46:16,27:46,medium,said after the fact
+4sHUuzsuMOE,2,BINANCE:BTCUSDT.P,short,77581.0,77866.2,77203.3,2026-11-03T16:10,1,2026-11-03T16:10:19,51:49,medium,
+4sHUuzsuMOE,3,BINANCE:BTCUSDT.P,short,77550,77819.4,,2026-11-03T16:42,2,2026-11-03T16:43:26,1:24:56,low,entry ~77 550 from open P&L
+75qazxi3rcc,1,BYBIT:BTCUSDT.P,long,81480,,,2026-10-22T15:48,2,2026-10-22T16:24:25,47:42,medium,Bybit fill; Texaris fill higher; said after the fact; stop not read
+EpXSKBBdAPI,1,BINANCE:BTCUSDT.P,short,86557.9,,85475.9,2026-10-02T14:10,1,,,medium,broker entry label appears after 14:10:22; no spoken entry in the notes
+F4CXP8nNGMM,1,BINANCE:BTCUSDT.P,long,59110,58735.2,59568.8,2026-11-27T15:10,1,2026-11-27T15:09:36,07:20,medium,
+IesljJ-9rzg,1,BINANCE:BTCUSDT.P,long,75428,75212,,2026-11-06T14:36,1,2026-11-06T14:56:57,21:50,medium,he says it was posted to the club channel; the post time is not known
+IesljJ-9rzg,2,BINANCE:BTCUSDT.P,long,75166,74810,75678.4,2026-11-06T15:07,1,2026-11-06T15:13:24,38:17,medium,average entry
+Kb9OQS_s9wI,1,BINANCE:BTCUSDT.P,long,76070.1,75530,,2026-11-05T16:11,1,2026-11-05T16:11:29,33:59,medium,stop 525-555 below the entry (+-15)
+LRLmM9rmcow,1,BINANCE:BTCUSDT.P,long,86090.8,85752.2,86442.5,2026-10-05T13:47,1,2026-10-05T13:47:08,11:46,medium,
+LRLmM9rmcow,2,BINANCE:BTCUSDT.P,long,85153.6,84935,85715,2026-10-05T16:49,2,2026-10-05T16:51:56,3:16:34,low,stop and target +-30 from the box edges; plan said at 3:12:30 not counted
+NlbccuLBnfI,1,BINANCE:BTCUSDT.P,long,83656,83287,85130.8,2026-09-25T14:21,1,2026-09-25T14:21:32,20:57,medium,
+NlbccuLBnfI,2,BINANCE:BTCUSDT.P,long,83676,83275.1,84666.1,2026-09-25T14:53,4,2026-09-25T14:51:38,51:03,low,re-entries at 14:51 and 14:56
+PbeTOXl3YlQ,1,BINANCE:NEARUSDT.P,short,5.2635,5.392,5.084,2026-09-30T14:31,3,,,medium,plan said at 17:47 (video); the fill is not announced
+Q6RjXg_JXYQ,2,BYBIT:BTCUSDT.P,short,77957.8,78436.5,,2026-11-02T14:39,3,2026-11-02T14:42:54,10:39,medium,
+Q6RjXg_JXYQ,3,BYBIT:BTCUSDT.P,short,77845.3,78239.4,,2026-11-02T15:37,1,,,low,no fill arrow; not announced
+QerP6xPgVkk,1,BINANCE:BTCUSDT.P,short,83867,84299.6,82920,2026-10-01T14:49,2,2026-10-01T14:51:41,04:25,low,probably opened live (execution marks already at video 01:37)
+QerP6xPgVkk,2,BINANCE:BTCUSDT.P,long,83844,83775,84438.5,2026-10-01T15:44,1,,,medium,not announced
+RGOj8HIfhZo,1,BYBIT:BTCUSDT.P,long,59862.6,59570.7,60775.3,2026-11-24T15:30,1,2026-11-24T15:33:06,13:13,medium,
+_PbD8x3sVQc,1,BYBIT:BTCUSDT.P,short,81685.3,82035.4,80975.3,2026-10-29T16:13,1,,,medium,
+_eJ6hTrqQNQ,1,BINANCE:BTCUSDT.P,long,81809.2,81619.7,83573,2026-10-14T15:15,2,,,low,PnL card average entry; only intent said
+bGdR5FyQWIc,2,BINANCE:BTCUSDT.P,long,63565,63375,,2026-11-18T15:35,2,2026-11-18T15:35:28,29:25,low,entry 63 56x and stop 63 37x from a blurry crop; said after the fact
+bGdR5FyQWIc,3,BINANCE:BTCUSDT.P,long,62548.4,62237.0,62838.7,2026-11-18T16:24,4,2026-11-18T16:27:01,1:20:58,low,open by 16:27; plan 'можно тапать' at 16:21:26 not counted
+cDX3ok1ED8w,2,BINANCE:BTCUSDT.P,long,46828.0,46473.1,,2026-12-08T17:49,6,,,low,'Я зашел в ланг' at 17:39:02 precedes the tool-price fill (17:43-17:55): which fill it means is unclear
+gbRIxt2yYb8,2,BYBIT:BTCUSDT.P,long,73204,72806.0,,2026-11-10T15:50,1,2026-11-10T15:51:16,1:11:46,low,first said when stopped
+iA_XKj4rARg,1,BYBIT:BTCUSDT.P,short,80784.6,81005.4,79845.4,2026-09-18T14:26,2,,,medium,
+iA_XKj4rARg,3,BYBIT:BTCUSDT.P,short,80896.7,81133.9,79845.4,2026-09-18T15:01,1,,,medium,
+k5KaTeYyagU,2,BINANCE:BTCUSDT.P,short,83525,83815,83135,2026-10-13T15:36,1,,,medium,entry 83 52x; only intent said (1:16:45)
+kXygOHFwESA,2,BINANCE:BTCUSDT.P,short,45322.8,45763.3,,2026-12-15T14:32,1,2026-12-15T14:32:10,01:59,medium,axis label; a market fill may be lower
+khQxFe7vxSk,2,BINANCE:BTCUSDT.P,long,57919.0,,,2026-11-25T15:26,3,2026-11-25T15:42:43,46:59,low,said after the fact; stop not read
+lfWUjeUBUro,1,BYBIT:BTCUSDT.P,short,85884.8,86332.9,85566.6,2026-09-21T15:58,5,,,medium,
+lfWUjeUBUro,2,BYBIT:TAOUSDT.P,short,288.54,,,2026-09-21T16:35,1,,,low,stop not read
+o8zSPHDr4Uc,1,BINANCE:BTCUSDT.P,short,86495,86682.8,86165,2026-10-06T15:20,2,,,medium,entry 86 49x; stop = entry + 187.8 (tool)
+oeh59eBp_8E,1,BINANCE:BTCUSDT.P,long,63683.1,63308.8,64226.8,2026-11-17T15:56,1,2026-11-17T16:06:50,1:02:34,medium,said after the fact
+pILeHrggY7s,2,BINANCE:BTCUSDT.P,long,46710.3,46060.4,,2026-12-07T15:01,1,2026-12-07T15:12:27,30:40,medium,said after the fact
+tsCeIFgUYSY,1,BINANCE:ONDOUSDT.P,short,0.5011,0.5137,0.4605,2026-09-24T14:45,1,2026-09-24T14:45:46,51:40,medium,
+tYmbA3JJIXg,1,BINANCE:BTCUSDT.P,long,82716.5,82385.5,83168,2026-10-09T14:09,3,2026-10-09T14:12:43,27:28,medium,PnL card average entry; add to the previous day's long
+uGfHhgzlCqU,1,BINANCE:BTCUSDT.P,long,42786.4,42502.6,,2026-12-16T16:49,1,2026-12-16T16:49:17,2:18:08,medium,
+uGfHhgzlCqU,2,BINANCE:BTCUSDT.P,long,42842.5,42524.9,,2026-12-16T17:00,3,,,low,only intent said (2:25:22)
+uGfHhgzlCqU,3,BINANCE:BTCUSDT.P,long,42969.2,42600,43401.8,2026-12-16T17:11,1,2026-12-16T17:10:19,2:39:10,low,
+wxy534VrAok,1,BINANCE:BTCUSDT.P,long,71556,70957.9,,2026-11-12T15:58,2,,,medium,entry from the closed-part profit card

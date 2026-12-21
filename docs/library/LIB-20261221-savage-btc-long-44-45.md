@@ -1,6 +1,6 @@
 # LIB-20261221-savage-btc-long-44-45: Savage Traderrr, 21.12 — лонги BTC від зони 45–44k з підтвердженням маркет-покупками
 
-Статус: new
+Статус: triaged
 <!-- new → triaged → used | archived (див. README) -->
 Додано: 2026-12-21 · Джерело: Savage Traderrr, публічний канал t.me/savagetraderrrvlc, пост #8857 (21.12.2026 13:38:59 UTC; власник переслав у тему «💬 Claude») · Тип: пост
 Теми: BTC, великі лімітки на споті, підтвердження маркет-покупками, система Savage ([IDEA-20261219-savage-system](../ideas/IDEA-20261219-savage-system.md))
@@ -45,3 +45,4 @@
 
 ## Що з цього взяли
 - Рядок у `docs/calls/calls.csv` (`SAV-BTC-LONG-44-45-1221`), запис у журнал його угод `~/private/savage/live.jsonl` (Claude, 21.12).
+- Звірка 21.12 — у картці savage-system п. 7.

@@ -14,6 +14,7 @@ import asyncio
 import fcntl
 import io
 import os
+import threading
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -185,6 +186,92 @@ async def test_window_across_days_and_missing_day(tmp_path):
     await p.aclose()
 
 
+async def test_skip_missing_keeps_the_rest_of_the_batch(tmp_path):
+    blob = UM.read_bytes()
+    seen: list[str] = []
+    next_path = UM_PATH.replace("2026-12-17", "2026-12-18")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=blob) if req.url.path == UM_PATH else httpx.Response(404, text="Not Found")
+
+    p = _provider(handler, tmp_path)
+    wins = [
+        (DAY0, DAY0 + 20_000),  # 2026-12-17: in the archive
+        (DAY0 + agg.DAY_MS, DAY0 + agg.DAY_MS + 60_000),  # 2026-12-18: not published
+        (DAY0 + 23 * 3_600_000, DAY0 + 25 * 3_600_000),  # spans both days: dropped whole, never partial
+    ]
+    f = await p.windows("um", "BTCUSDT", wins, skip_missing=True)
+    assert sorted(seen) == sorted([UM_PATH, next_path])
+    ok, gone, spans = f.data
+    assert ok["missing"] == [] and len(ok["ts_ms"]) == 399
+    assert gone["missing"] == ["2026-12-18"] and spans["missing"] == ["2026-12-18"]
+    for w in (gone, spans):
+        assert all(len(w[c]) == 0 for c in agg.COLUMNS) and w["ts_ms"].dtype == np.int64
+    assert ok["blocks_downloaded"] == 2  # 00-02 and 22-24 of 2026-12-17, both cached for later calls
+    # the default stays strict: the same batch fails whole
+    with pytest.raises(ProviderError) as e:
+        await p.windows("um", "BTCUSDT", wins)
+    assert e.value.reason == "data_unavailable"
+    await p.aclose()
+
+
+async def test_skip_missing_still_raises_other_failures(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    p = _provider(handler, tmp_path, retries=0)
+    with pytest.raises(ProviderError) as e:
+        await p.windows("um", "BTCUSDT", [(DAY0, DAY0 + 60_000)], skip_missing=True)
+    assert e.value.reason == "backend_error"
+    await p.aclose()
+
+
+async def test_cancel_waits_for_the_day_parse_before_releasing_the_locks(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    real_split = agg._split_day
+
+    def slow_split(blob, blocks):
+        started.set()
+        release.wait(10)
+        return real_split(blob, blocks)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=UM.read_bytes())
+
+    monkeypatch.setattr(agg, "_split_day", slow_split)
+    p = _provider(handler, tmp_path)
+    task = asyncio.create_task(p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000))
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        task.cancel()
+        await asyncio.sleep(0.1)
+        # the parse thread still runs: the call has not ended and both locks are still held
+        assert not task.done() and p._lock.locked()
+        fd = os.open(tmp_path / "cache" / ".lock", os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not p._lock.locked() and not list((tmp_path / "cache").rglob("*.npz"))  # a cancelled parse is dropped
+    fd = os.open(tmp_path / "cache" / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released now
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    await p.aclose()
+
+
 async def test_spot_window(tmp_path):
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=SPOT.read_bytes()) if req.url.path == SPOT_PATH else httpx.Response(404)
@@ -303,8 +390,13 @@ def _npz(**cols) -> bytes:
         b"PK\x03\x04garbage",
         _npz(ts_ms=np.array([DAY0, DAY0 + 1]), price=np.array([1.0]), qty=np.array([1.0, 2.0]), is_buyer_maker=np.array([True, False])),
         _npz(ts_ms=np.array([DAY0]), price=np.array([1.0])),  # columns missing
+        # right columns and lengths, wrong dtypes (a string ts_ms made slice_trades raise UFuncTypeError later)
+        _npz(ts_ms=np.array([str(DAY0)]), price=np.array([1.0]), qty=np.array([1.0]), is_buyer_maker=np.array([True])),
+        _npz(ts_ms=np.array([DAY0], dtype=np.float64), price=np.array([1.0]), qty=np.array([1.0]), is_buyer_maker=np.array([True])),
+        _npz(ts_ms=np.array([DAY0]), price=np.array([1]), qty=np.array([1.0]), is_buyer_maker=np.array([True])),
+        _npz(ts_ms=np.array([DAY0]), price=np.array([1.0]), qty=np.array([1.0]), is_buyer_maker=np.array([1.0])),
     ],
-    ids=["empty", "not-npz", "pk-garbage", "unequal-columns", "missing-columns"],
+    ids=["empty", "not-npz", "pk-garbage", "unequal-columns", "missing-columns", "str-ts", "float-ts", "int-price", "float-side"],
 )
 async def test_broken_cache_file_is_fetched_again(tmp_path, content):
     seen: list[str] = []

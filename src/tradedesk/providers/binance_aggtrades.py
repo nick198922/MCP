@@ -23,6 +23,7 @@ cache files are read with ``allow_pickle=False``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import io
 import os
@@ -220,9 +221,12 @@ def _save_block(path: Path, t: dict[str, np.ndarray]) -> None:
         raise _cfg(f"cannot write {path.name}: {type(e).__name__}") from None
 
 
+_DTYPES = {"ts_ms": np.dtype(np.int64), "price": np.dtype(np.float64), "qty": np.dtype(np.float64), "is_buyer_maker": np.dtype(bool)}
+
+
 def _load_block(path: Path) -> dict[str, np.ndarray] | None:
     """A cache block, or None when the file is absent, broken in any way (empty, truncated, not an npz, wrong
-    columns or column lengths): the cache is untrusted state, a bad file is simply fetched again."""
+    columns, column lengths or dtypes): the cache is untrusted state, a bad file is simply fetched again."""
     try:
         with np.load(path, allow_pickle=False) as z:
             t = {c: z[c] for c in COLUMNS}
@@ -230,7 +234,26 @@ def _load_block(path: Path) -> dict[str, np.ndarray] | None:
         return None
     if len({len(v) for v in t.values()}) != 1 or any(v.ndim != 1 for v in t.values()):
         return None
+    if any(t[c].dtype != _DTYPES[c] for c in COLUMNS):  # e.g. a string ts_ms would break slice_trades later
+        return None
     return t
+
+
+async def _to_thread_to_end(fn: Any, *args: Any) -> Any:
+    """``asyncio.to_thread`` whose cancellation waits for the thread to finish before it propagates. A thread cannot
+    be interrupted, so a plain ``to_thread`` cancelled mid-parse would let the caller's ``finally`` release the
+    download locks while the day zip and its parse are still in memory, and the next call would start a second
+    download beside it (memory x2). The result of a cancelled run is dropped."""
+    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        while not fut.done():  # bounded: the thread parses or writes one day at most; repeated cancels wait too
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({fut})  # never cancels `fut`, never raises its error
+        if not fut.cancelled():
+            fut.exception()  # mark retrieved: no "exception was never retrieved" log
+        raise
 
 
 def _split_day(blob: bytes, blocks: list[int]) -> dict[int, dict[str, np.ndarray]]:
@@ -288,17 +311,21 @@ class BinanceAggTrades:
                 loaded[b] = t
         return missing
 
-    async def windows(self, market: str, symbol: str, windows: list[tuple[int, int]]) -> Fetched:
+    async def windows(self, market: str, symbol: str, windows: list[tuple[int, int]], *, skip_missing: bool = False) -> Fetched:
         """Trades of ``symbol`` on ``market`` ('spot' | 'um') inside each ``[start_ms, end_ms)`` window (epoch ms UTC,
         each at most ``MAX_WINDOW_MS``). Data: one dict per window, in order: ``start_ms``, ``end_ms`` and the
-        ``COLUMNS`` arrays sorted as in the archive, plus ``blocks_downloaded`` / ``blocks_cached`` for the whole call.
+        ``COLUMNS`` arrays sorted as in the archive, ``missing`` (the UTC days, ``YYYY-MM-DD``, of this window that the
+        archive does not have; always empty unless ``skip_missing``), plus ``blocks_downloaded`` / ``blocks_cached``
+        for the whole call.
         Each day file is downloaded once per call and only the 2-hour blocks the windows touch are kept in the cache;
         cached blocks are never downloaded again. Memory: the call holds every block it touches plus a copy of each
         window's rows, so it touches at most ``MAX_BLOCKS_PER_CALL`` distinct blocks (24 = 2 days) and its windows sum
         to at most ``MAX_SPAN_MS_PER_CALL`` (48 h); beyond that -> ``config`` before any request: split the events
         into several calls and drop each result before the next. A missing day (not published yet, symbol not
-        listed) -> ``data_unavailable``; bad arguments -> ``config`` before any request; another process downloading
-        -> ``rate_limited``."""
+        listed) -> ``data_unavailable`` for the whole call; with ``skip_missing=True`` the call goes on instead and
+        every window touching that day comes back with empty arrays and the day in its ``missing`` (never a partial
+        window). Bad arguments -> ``config`` before any request; another process downloading -> ``rate_limited``;
+        other download or parse failures raise in both modes."""
         _check(market, symbol)
         wins: list[tuple[int, int]] = []
         for w in windows:
@@ -334,12 +361,17 @@ class BinanceAggTrades:
                     for b in missing:
                         by_day.setdefault(_day(b), []).append(b)
                     for day, blocks in by_day.items():
-                        f = await self.http.get_bytes(day_path(market, symbol, day), tool="agg_trades_daily", expect_404=True)
+                        try:
+                            f = await self.http.get_bytes(day_path(market, symbol, day), tool="agg_trades_daily", expect_404=True)
+                        except ProviderError as e:
+                            if not (skip_missing and e.reason == "data_unavailable"):
+                                raise
+                            continue  # its blocks stay out of `loaded`: the windows touching them report the day
                         ev = ev or f.evidence
-                        got = await asyncio.to_thread(_split_day, f.data, blocks)
+                        got = await _to_thread_to_end(_split_day, f.data, blocks)
                         del f
                         for b, t in got.items():
-                            await asyncio.to_thread(_save_block, self._block_path(market, symbol, b), t)
+                            await _to_thread_to_end(_save_block, self._block_path(market, symbol, b), t)
                             loaded[b] = t
                             downloaded += 1
                 finally:
@@ -347,8 +379,9 @@ class BinanceAggTrades:
                     os.close(fd)
         out: list[dict[str, Any]] = []
         for a, z in wins:
-            t = slice_trades(concat_trades(loaded[b] for b in blocks_for(a, z)), a, z)
-            out.append({"start_ms": a, "end_ms": z, **t})
+            gone = sorted({_day(b) for b in blocks_for(a, z) if b not in loaded})
+            t = empty_trades() if gone else slice_trades(concat_trades(loaded[b] for b in blocks_for(a, z)), a, z)
+            out.append({"start_ms": a, "end_ms": z, **t, "missing": gone})
         meta = {"market": market, "symbol": symbol, "windows": len(wins)}
         if ev is None:
             ev = Evidence(provider=_NAME, tool="agg_trades_daily", args=meta, cached=True)

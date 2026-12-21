@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import fnmatch
 import json
 import math
 import sqlite3
@@ -1433,3 +1434,77 @@ def test_an_empty_archive_window_is_a_reason_and_spot_tries_rest(tmp_path: Path)
     rt.binance_spot = FakeSpot()
     trades, why, source = asyncio.run(det.fetch_trades(rt, CK.block_start, CK.pre_open))
     assert trades is None and source is None and why == "archive: no trades in the window; REST: backend_error: HTTP 503: down"
+
+
+# ---------------------------------------------------------------- BACKLOG 21.12: no empty cell without a reason
+
+
+def unexplained_cells(row: dict, rec: dict, phase: str) -> list[str]:
+    """Empty cells of a factors.csv ``row`` that are neither the phase's own factors (``Phase.flag_unexplained`` names
+    any of those without a reason) nor named by its ``NOT_IN_PHASE`` note."""
+    pats = [p for _, _, group in det.NOT_IN_PHASE[phase] for p in group]
+    return [
+        c
+        for c, v in row.items()
+        if not v and c != "missing" and c not in rec["factors"] and not any(fnmatch.fnmatchcase(c, p) for p in pats)
+    ]
+
+
+SESSION_CASES = {
+    "healthy": lambda: two_markets(),
+    "no_spot_dump": lambda: SimpleNamespace(
+        binance_spot=FakeSpot(session_rows(dump=False)),
+        binance_aggtrades=FakeAgg(),
+        binance_futures=FakeFutures(shifted(session_rows(), 10)),
+    ),
+    "spot_failed": lambda: two_markets(spot_err=ProviderError("binance_spot", "rate_limited", "HTTP 429")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SESSION_CASES))
+def test_every_empty_cell_of_a_row_has_a_reason(tmp_path: Path, case: str) -> None:
+    """The 21.12 session row: its POC, block delta, CoinGlass, walls and liquidation cells were empty and ``missing`` too,
+    because the session phase does not compute them (factors.csv is one table for all phases). Each phase runs live, as
+    the timers do, into one table; every empty cell of every row must have a reason."""
+    db, cg, table = tmp_path / "s.sqlite", tmp_path / "cg", tmp_path / "t"
+    make_store(db)
+    make_coinglass(cg)
+    recs = {}
+    for phase, now in (("pre_open", CK.pre_open + MIN), ("session", CK.session_end + 2 * MIN), ("evening", CK.evening + 5 * MIN)):
+        got, minutes = asyncio.run(det.collect(DAY, [phase], now, SESSION_CASES[case](), db, cg))
+        assert got[phase]["run_kind"] == "live"
+        det.write_tables(table, DAY, got, minutes)
+        recs[phase] = got[phase]
+    rows = {r["phase"]: r for r in read_csv(table / "factors.csv")}
+    assert rows["session"]["missing"], "the session row has empty cells and no reason"
+    for phase, row in rows.items():
+        assert det.SCOPE_KEY in recs[phase]["missing"] and "unexplained" not in recs[phase]["missing"], recs[phase]["missing"]
+        assert unexplained_cells(row, recs[phase], phase) == []
+    # The cells of the 21.12 report: in the session row they are named with the row that has them.
+    ses = rows["session"]
+    assert all(ses[c] == "" for c in ("block_poc", "block_delta_btc", "cg_taker_spot_delta_usd_60m", "walls_binance_consumed_bid"))
+    assert "block_*, perp_block_*" in ses["missing"] and "liq_stream_*): pre_open and evening" in ses["missing"]
+    miss = recs["session"]["missing"]
+    if case == "no_spot_dump":  # no dump is a state with its reason, not a failed input
+        assert miss[f"dump{sd.NOTE_SUFFIX}"] == "no dump: no bar of 09:30-10:00 ET traded beyond the block"
+        assert ses["dump_side"] == "" and ses["perp_dump_side"] == "down"
+    elif case == "spot_failed":
+        assert "rate_limited" in miss["dump"] and "rate_limited" in recs["pre_open"]["missing"]["price"]
+    else:
+        assert ses["dump_side"] == "down" and not [k for k in miss if k != det.SCOPE_KEY]
+    # The USD-M walls closed in 24 h: the store has none, a state with its reason.
+    assert "binanceusdm bid" in recs["pre_open"]["missing"][f"walls_top{sd.NOTE_SUFFIX}"]
+    text = sd.post_text(DAY.isoformat(), recs)
+    assert sd.NOTE_SUFFIX not in text and "not computed in this phase" not in text
+    assert ("dump: 1m bars: rate_limited" in text) == (case == "spot_failed")
+
+
+def test_phase_names_any_empty_factor_without_a_reason() -> None:
+    ph = det.Phase(0)
+    ph.factors.update({"a": None, "c": None, "d": 1.0})
+    ph.fail("g", (f for f in ["b"]), "why")  # a generator is read once
+    ph.note(f"c{sd.NOTE_SUFFIX}", "a state", ["c"])
+    ph.flag_unexplained()
+    assert ph.factors["b"] is None and ph.explained == {"b", "c"}
+    assert ph.missing == {"g": "why", f"c{sd.NOTE_SUFFIX}": "a state", "unexplained": "empty without a recorded reason: a"}
+    assert "unexplained: empty without a recorded reason: a" in sd.post_text(DAY.isoformat(), {"pre_open": ph.as_dict()})

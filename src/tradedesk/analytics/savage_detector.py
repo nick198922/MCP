@@ -532,6 +532,9 @@ STREAM_LIVE_KEY = "liq_stream_60m_live"
 STREAM_LIVE_NOTE = (
     "live: the collector writes rows at the end of its 10 min run; the last ~10 min may be absent (the backfill row has them)"
 )
+# A ``missing`` key ending so explains an empty cell that is a state, not a failed input (a factor its phase does not
+# compute, no dump, no wall): the post leaves it out, the table keeps it (BACKLOG 21.12).
+NOTE_SUFFIX = "_note"
 
 
 def stream_window_gaps(
@@ -658,9 +661,9 @@ def post_text(day: str, phases: Mapping[str, Mapping[str, Any]]) -> str:
         for p, label in (("", "Сесія"), ("perp_", "Перп USD-M")):
             lines.append(_session_line(label, ses, p))
     # Our book reasons (spot rows short of +-0.5 % on a thin day, no row in the last minutes) are the least telling: last.
-    # The live note of our stream is in its line above, not a missing input.
+    # The live note of our stream is in its line above, not a missing input; nor are the ``NOTE_SUFFIX`` states.
     miss = sorted(
-        {f"{k}: {v}" for ph in phases.values() for k, v in ph["missing"].items() if k != STREAM_LIVE_KEY},
+        {f"{k}: {v}" for ph in phases.values() for k, v in ph["missing"].items() if k != STREAM_LIVE_KEY and not k.endswith(NOTE_SUFFIX)},
         key=lambda s: (s.startswith("book_"), s),
     )
     if miss:

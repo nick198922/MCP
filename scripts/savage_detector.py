@@ -25,7 +25,9 @@ Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents 
   evening   asof the NYSE close (16:00 ET): the snapshot factors again (incl. ``liq_stream_*``) and the move since
             the 09:30 open.
 A phase whose asof is still in the future is skipped. Every factor that cannot be computed is an empty cell with a reason
-in the ``missing`` column (never an exception). Network only through the runtime providers (``build_server()``).
+in the ``missing`` column (never an exception); a cell that is empty as a state (no dump, no wall closed) has a reason
+under a key ending ``_note``, and the columns of the other phases (one table for all) are named under
+``not_in_phase_note``. Network only through the runtime providers (``build_server()``).
 
 Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, default $TRADEDESK_COINGLASS_LIVE_DIR,
 else the collector's directory under /home/tradedesk; written by ``scripts/coinglass_live.py`` until the Hobbyist plan
@@ -107,17 +109,32 @@ MINUTE_COLS = ("t", "close", "ext", "new_ext", "against", "with_", "delta", "cvd
 
 
 class Phase:
-    """Factors of one phase: ``factors`` (None = missing) and ``missing`` (group -> reason)."""
+    """Factors of one phase: ``factors`` (None = missing) and ``missing`` (group -> reason). Every None factor is named
+    by ``fail`` / ``note`` (``explained``); ``flag_unexplained`` puts any other one into ``missing``, so an empty cell
+    never comes without a reason (BACKLOG 21.12)."""
 
     def __init__(self, asof: int) -> None:
         self.asof = asof
         self.factors: dict[str, Any] = {}
         self.missing: dict[str, str] = {}
+        self.explained: set[str] = set()
 
     def fail(self, group: str, fields: Iterable[str], reason: str) -> None:
+        fields = list(fields)
         for f in fields:
             self.factors[f] = None
-        self.missing[group] = reason
+        self.note(group, reason, fields)
+
+    def note(self, key: str, reason: str, fields: Iterable[str]) -> None:
+        """``reason`` under ``key`` in ``missing`` for the empty ``fields`` (a key ending in ``sd.NOTE_SUFFIX`` is a
+        state such as 'no dump', not a failed input: the post leaves it out)."""
+        self.missing[key] = reason
+        self.explained.update(fields)
+
+    def flag_unexplained(self) -> None:
+        left = sorted(f for f, v in self.factors.items() if v is None and f not in self.explained)
+        if left:
+            self.missing["unexplained"] = f"empty without a recorded reason: {', '.join(left)}"[:300]
 
     def as_dict(self) -> dict[str, Any]:
         return {"asof": self.asof, "factors": self.factors, "missing": self.missing}
@@ -250,7 +267,7 @@ def depth_factors(ph: Phase, cg: CoinGlass, store: Store) -> None:
             r = sd.depth_delta(t, b, a, asof=asof, window_ms=ms, min_points=MIN_POINTS[w])
             ph.factors[f"{name}_imb_{w}"], ph.factors[f"{name}_delta_usd_{w}"] = r["imb"], r["delta"]
             if r["imb"] is None:
-                ph.missing[f"{name}_{w}"] = f"{r['n']} CoinGlass polls, need {MIN_POINTS[w]}"
+                ph.note(f"{name}_{w}", f"{r['n']} CoinGlass polls, need {MIN_POINTS[w]}", [f"{name}_imb_{w}", f"{name}_delta_usd_{w}"])
     for venue in BOOK_VENUES:
         group = f"book_{venue}"
         bands = BOOK_BANDS[venue]
@@ -275,7 +292,11 @@ def depth_factors(ph: Phase, cg: CoinGlass, store: Store) -> None:
                 r = sd.depth_delta(t, b, a, asof=asof, window_ms=ms, min_points=MIN_POINTS[w])
                 ph.factors[f"{group}_{band}_imb_{w}"], ph.factors[f"{group}_{band}_delta_btc_{w}"] = r["imb"], r["delta"]
                 if r["imb"] is None:
-                    ph.missing[f"{group}_{band}_{w}"] = f"book reaches +-{frac:.1%} in {r['n']} minutes, need {MIN_POINTS[w]}"
+                    ph.note(
+                        f"{group}_{band}_{w}",
+                        f"book reaches +-{frac:.1%} in {r['n']} minutes, need {MIN_POINTS[w]}",
+                        [f"{group}_{band}_imb_{w}", f"{group}_{band}_delta_btc_{w}"],
+                    )
         last = [r for r in rows if asof - 2 * sd.MIN_MS <= int(r[0]) * 1000 < asof]
         if last and last[-1][5] is not None and last[-1][6] is not None:
             ph.factors[f"walls_{venue}_open_bid"], ph.factors[f"walls_{venue}_open_ask"] = int(last[-1][5]), int(last[-1][6])
@@ -295,6 +316,10 @@ def wall_factors(ph: Phase, store: Store) -> None:
         return
     for k, v in sd.walls_summary(rows, asof=ph.asof).items():
         ph.factors[f"walls_{k}"] = v
+    none = [f"{v} {s}" for v in sd.WALL_VENUES for s in ("bid", "ask") if ph.factors[f"walls_{v}_top_{s}_price"] is None]
+    if none:
+        fields = [f"walls_{v.replace(' ', '_top_')}_{m}" for v in none for m in ("price", "usd", "reason")]
+        ph.note(f"walls_top{sd.NOTE_SUFFIX}", f"no wall closed in the last 24 h: {', '.join(none)}", fields)
 
 
 def flow_factors(ph: Phase, cg: CoinGlass, block: tuple[int, int] | None) -> None:
@@ -314,6 +339,8 @@ def flow_factors(ph: Phase, cg: CoinGlass, block: tuple[int, int] | None) -> Non
             buy, sell = w["values"]
             ph.factors[fields[0]] = buy - sell
             ph.factors[fields[1]] = buy / (buy + sell) if buy + sell > 0 else None
+            if ph.factors[fields[1]] is None:
+                ph.note(f"{name}_{span}_share", "no taker volume in the window", fields[1:])
     obs = sd.cg_running_obs(recs, CG_LIQ, LIQ_FIELDS) if not why else {}
     for span, (a, z) in {"60m": (asof - sd.HOUR_MS, asof), "24h": (asof - sd.DAY_MS, asof)}.items():
         fields = [f"cg_liq_long_usd_{span}", f"cg_liq_short_usd_{span}"]
@@ -424,6 +451,8 @@ def block_factors(
         "block_source": source,
     }
     ph.factors.update({prefix + k_: v for k_, v in vals.items()})
+    if b["vwap"] is None:
+        ph.note(f"{prefix}block_vwap", "no volume in the block", [f"{prefix}block_vwap"])
 
 
 def minute_taker_delta(obs: Mapping[int, Any], t: int) -> float | None:
@@ -448,6 +477,39 @@ SESSION_FIELDS = (
     "first_absorbed_ms",
     "price",
 )
+
+# factors.csv is one table for every phase, so a row has empty cells under the other phases' columns. BACKLOG 21.12:
+# the session row's empty POC, CoinGlass, walls and liquidation cells, with ``missing`` empty, read as a silent
+# failure, but the session phase never computes them. Each row names them under ``SCOPE_KEY``: (label, the row that
+# has them, fnmatch patterns of the columns; ``test_every_empty_cell_of_a_row_has_a_reason`` checks the patterns).
+_SESSION_COLS = tuple(p + f for p in ("", "perp_") for f in SESSION_FIELDS)
+_BLOCK_COLS = (*(p + f for p in ("", "perp_") for f in BLOCK_FIELDS), "cg_taker_*_block")
+_DUMP = (
+    "the dump and absorption (block_full_*, price_open, dump_*, final_state, first_absorbed_ms, the same with perp_, perp_price)",
+    "session",
+    _SESSION_COLS,
+)
+_BLOCK = ("the 08:30-09:25 ET block and its taker flow (block_*, perp_block_*, cg_taker_*_block)", "pre_open", _BLOCK_COLS)
+_CHANGE = ("change_from_open", "evening", ("change_from_open",))
+NOT_IN_PHASE: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
+    "pre_open": (_DUMP, _CHANGE),
+    "session": (
+        _BLOCK,
+        (
+            "depth, walls, CoinGlass taker and liquidations, our stream (cg_*, book_*, walls_*, liq_stream_*)",
+            "pre_open and evening",
+            ("cg_*", "book_*", "walls_*", "liq_stream_*"),
+        ),
+        _CHANGE,
+    ),
+    "evening": (_BLOCK, _DUMP),
+}
+SCOPE_KEY = f"not_in_phase{sd.NOTE_SUFFIX}"
+
+
+def scope_note(phase: str) -> str:
+    """Why a ``phase`` row has empty cells under the other phases' columns (``NOT_IN_PHASE``)."""
+    return "not computed in this phase, see the other rows: " + "; ".join(f"{label}: {row}" for label, row, _ in NOT_IN_PHASE[phase])
 
 
 def dump_factors(ph: Phase, ck: sd.SessionClock, k: Mapping[str, Any] | None, k_why: str | None, prefix: str = "") -> list[dict[str, Any]]:
@@ -489,6 +551,23 @@ def dump_factors(ph: Phase, ck: sd.SessionClock, k: Mapping[str, Any] | None, k_
             }
         )
     ph.factors.update({prefix + f: v for f, v in vals.items()})
+    # Empty session cells with their reason (BACKLOG 21.12). No dump, a bar that broke both edges or no absorption is
+    # a state, not a failed input: a ``_note`` key, which the post leaves out (its session line says it).
+    if vals["price"] is None:
+        ph.note(f"{prefix}price", "1m bars: no bar closed in the 5 minutes before asof", [f"{prefix}price"])
+    if vals["price_open"] is None:
+        ph.note(f"{prefix}price_open", "1m bars: no bar at 09:30 ET", [f"{prefix}price_open"])
+    state = ("dump_ms", "dump_ext", "dump_depth_pct", "final_state", "first_absorbed_ms")
+    if side is None:
+        ph.note(
+            f"{prefix}dump{sd.NOTE_SUFFIX}",
+            "no dump: no bar of 09:30-10:00 ET traded beyond the block",
+            [prefix + f for f in ("dump_side", *state)],
+        )
+    elif side == "both":
+        ph.note(f"{prefix}dump{sd.NOTE_SUFFIX}", "the first bar beyond the block broke both edges: no state", [prefix + f for f in state])
+    elif vals["first_absorbed_ms"] is None and vals["final_state"] is not None:
+        ph.note(f"{prefix}absorbed{sd.NOTE_SUFFIX}", "not absorbed by 11:00 ET", [f"{prefix}first_absorbed_ms"])
     return rows
 
 
@@ -606,8 +685,8 @@ async def collect(
             if p == "pre_open":
                 trades, t_why, t_source = await fetch_trades(rt, ck.block_start, ck.pre_open)
                 ph.factors["price"] = sd.price_at(k, ph.asof) if k is not None else None
-                if k is None:
-                    ph.missing["price"] = f"1m bars: {k_why}"
+                if ph.factors["price"] is None:
+                    ph.note("price", f"1m bars: {k_why or 'no bar closed in the 5 minutes before asof'}", ["price"])
                 block_factors(ph, trades, t_why, k, ck.block_start, ck.pre_open, t_source, k_why=k_why)
                 trades, t_why, t_source = await fetch_trades(rt, ck.block_start, ck.pre_open, "um")
                 block_factors(ph, trades, t_why, kp, ck.block_start, ck.pre_open, t_source, prefix="perp_", k_why=kp_why)
@@ -624,11 +703,13 @@ async def collect(
                 ph.factors["price"] = price
                 ph.factors["change_from_open"] = price / p_open - 1 if price is not None and p_open else None
                 if price is None or p_open is None:
-                    ph.missing["price"] = f"1m bars: {k_why or 'no bar at 09:30 ET or at the close'}"
+                    ph.note("price", f"1m bars: {k_why or 'no bar at 09:30 ET or at the close'}", ["price", "change_from_open"])
                 depth_factors(ph, cg, store)
                 wall_factors(ph, store)
                 flow_factors(ph, cg, None)
                 stream_liq_factors(ph, store, now, run_kind(ph.asof, now) == "live")
+            ph.note(SCOPE_KEY, scope_note(p), ())
+            ph.flag_unexplained()
             out[p] = {**ph.as_dict(), "run_kind": run_kind(ph.asof, now)}
     finally:
         store.close()

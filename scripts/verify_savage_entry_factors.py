@@ -5,7 +5,9 @@ dedup as registered, minute coverage (1m USD-M, aggTrades day files of USD-M and
 warm-up on every minute t0-31 .. t0-1, wall-event files over [t0-30, t0]), candidates per 30-minute ET bucket and part,
 controls M (side + price state, 0.5 SD caliper), C1 (breakout situation) and C2 (same hours, side := trade side), k_i
 histogram, share on the fallback rule, balance |dz|, the control-minute list with its sha256 and the trigger counter
-(test trades with full coverage and k_i >= 1 under M vs N = 34). No factor value and no AUC is computed here.
+(test trades with full coverage and k_i >= 1 under M vs N = 34). Also the M control lists of robustness variants
+(i) 15-min gap, (g) K = 10 and (zh) conservative t0 = entry - precision, in ``controls_robust_<freeze>.tsv`` with
+their own sha256 (the main lists and their sha256 do not change). No factor value and no AUC is computed here.
 
 Mode ``--run`` refuses to work (factors are a later, separate step after the selection is committed and the trigger met).
 
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import logging
 import re
@@ -428,6 +431,48 @@ def run_select(a: argparse.Namespace) -> int:
         f"{'MET' if n_trig >= N_TRIGGER else 'not met'}; fallback date {FALLBACK_DATE}; "
         f"test share k_i < 5: {lt5_share:.0%} ({'> 25 %: recompute power and N before factors' if lt5_share > 0.25 else '<= 25 %'})"
     )
+    # robustness control lists, fixed before any factor (critic B, repeat review, note 1); main lists unchanged
+    print("\nRobustness control lists under M (separate file, not in the main sha256):")
+    by_id = {int(r["id"]): r for r in rows}
+    cons, cons_drop = [], []
+    for t in covered:
+        r = by_id[t.id]
+        c0 = sef.conservative_t0(r.get("entry_ms"), r.get("fill_ms"), t.prec)
+        ok = c0 is not None and sef.in_session_window(c0, HOLIDAYS) and sef.part_of(c0, split_min) == sef.part_of(t.t0, split_min)
+        if ok and all(cov.check(c0).values()):
+            cons.append(dataclasses.replace(t, t0=c0))
+        else:
+            cons_drop.append(t.id)
+    cons.sort(key=lambda t: (t.t0, t.id))
+    variants = {
+        "M_gap15": (covered, {"min_gap": 15}),  # robustness (i)
+        "M_K10": (covered, {"k": 10}),  # robustness (g)
+        "M_t0cons": (cons, {}),  # robustness (zh)
+    }
+    lines_rob = []
+    summary["robust"] = {"t0cons_dropped_ids": cons_drop}
+    for name, (ts, kw) in variants.items():
+        kk = kw.get("k", sef.K)
+        ss = sef.select_controls(ts, split_min, cand, np.random.default_rng(sef.SEED), mode="M", day_of=day_of, close=close, sd=sd, **kw)
+        lines = sef.control_lines(name, ss)
+        lines_rob += lines
+        summary["robust"][name] = {"sha256": sef.sha256_lines(lines), "n_controls": len(lines)}
+        for part in ("train", "test"):
+            ps = [s for s in ss if s.part == part]
+            hist = Counter(s.k for s in ps)
+            h = " ".join(f"{k}:{hist.get(k, 0)}" for k in range(kk + 1))
+            lt = sum(s.k < kk for s in ps)
+            bal = sef.balance(ps, close, sd)
+            print(
+                f"  {name:8s} {part:5s} n {len(ps):3d}  k [{h}]  controls {sum(s.k for s in ps):4d}  k<{kk} {lt}  "
+                f"k>=1 {sum(s.k >= 1 for s in ps)}  |dz15| {bal['abs15']:.2f} |dz60| {bal['abs60']:.2f} SD"
+            )
+            summary["robust"][name][part] = {"n": len(ps), "k_hist": dict(hist), "k_lt": lt, "balance": bal}
+        print(f"     list sha256 {summary['robust'][name]['sha256']}")
+    summary["robust"]["sha256_all"] = sef.sha256_lines(lines_rob)
+    print(f"  t0cons: trades dropped (window, part or coverage at the conservative t0): {len(cons_drop)} {cons_drop}")
+    print(f"  sha256 of the robustness lists: {summary['robust']['sha256_all']}")
+
     summary.update(
         {
             "n_btc": len(rows),
@@ -442,6 +487,7 @@ def run_select(a: argparse.Namespace) -> int:
     )
     tag = f"{freeze}" + (f"-last{a.limit_days}" if a.limit_days else "")
     (cache / f"controls_{tag}.tsv").write_text("\n".join(lines_all) + "\n")
+    (cache / f"controls_robust_{tag}.tsv").write_text("\n".join(lines_rob) + "\n")
     (cache / f"select_{tag}.json").write_text(json.dumps(summary, indent=1, default=str))
     log(f"wrote controls_{tag}.tsv ({len(lines_all)} lines) and select_{tag}.json; {time.time() - t_start:.0f}s")
     return 0

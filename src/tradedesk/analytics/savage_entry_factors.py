@@ -119,6 +119,13 @@ def trade_t0(fill_ms: int | None, entry_ms: int | None) -> int | None:
     return min(ms) if ms else None
 
 
+def conservative_t0(entry_ms: int | None, fill_ms: int | None, prec: int) -> int | None:
+    """Robustness (zh): t0 = entry minute - precision (fill minute - precision if the entry time is missing), so every
+    window ends strictly before the decision."""
+    base = entry_ms if entry_ms is not None else fill_ms
+    return None if base is None else to_minute(base) - int(prec)
+
+
 def eligible(rows: Iterable[Mapping], holidays: frozenset[date], freeze_minute: int) -> list[Trade]:
     """Eligible trades sorted by (t0, id). ``rows``: dicts with ``id``, ``side`` ('long' / 'short'), ``fill_ms``,
     ``entry_ms`` (epoch ms or None), ``prec`` (minutes or None), ``live``, ``ann``. Only t0 < ``freeze_minute``."""

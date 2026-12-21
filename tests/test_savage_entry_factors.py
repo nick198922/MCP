@@ -47,6 +47,14 @@ def test_trade_t0_is_min_of_fill_and_entry():
     assert sef.trade_t0(None, None) is None
 
 
+def test_conservative_t0_is_entry_minus_precision():
+    # entry 10:07:30 with precision 5 -> 10:02; fill ignored when the entry exists
+    e = mnt(2026, 11, 10, 15, 7) * 60_000 + 30_000
+    assert sef.conservative_t0(e, mnt(2026, 11, 10, 15, 1) * 60_000, 5) == mnt(2026, 11, 10, 15, 2)
+    assert sef.conservative_t0(None, mnt(2026, 11, 10, 15, 1) * 60_000, 3) == mnt(2026, 11, 10, 14, 58)
+    assert sef.conservative_t0(None, None, 5) is None
+
+
 def test_eligible_and_dedup():
     base = mnt(2026, 11, 10, 14, 0)
     rows = [

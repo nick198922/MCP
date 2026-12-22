@@ -1,0 +1,3 @@
+- Розробник: `binance_aggtrades.windows(..., skip_missing=True)` — виправлено `evidence.cached` ([рев'ю](../reviews/2026-12-22-aggtrades-small-defects.md) №1, п. 617 постійних покращень):
+  - коли всі потрібні дні відсутні в архіві (404 → `data_unavailable` на кожен день), `Evidence` тепер має `cached=False`: запити до data.binance.vision були, з кешу нічого не взято. `cached=True` лишається лише тоді, коли виклик не робив жодного запиту (усі блоки з кешу).
+  - Новий тест `test_skip_missing_all_days_absent_is_not_cached` (MockTransport з 404 на всі дні); на старому коді він падав (`cached=True`), наявні тести кешу без змін і зелені.

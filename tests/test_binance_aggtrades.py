@@ -216,6 +216,24 @@ async def test_skip_missing_keeps_the_rest_of_the_batch(tmp_path):
     await p.aclose()
 
 
+async def test_skip_missing_all_days_absent_is_not_cached(tmp_path):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(404, text="Not Found")
+
+    p = _provider(handler, tmp_path)
+    wins = [(DAY0, DAY0 + 60_000), (DAY0 + agg.DAY_MS, DAY0 + agg.DAY_MS + 60_000)]
+    f = await p.windows("um", "BTCUSDT", wins, skip_missing=True)
+    assert sorted(seen) == sorted([UM_PATH, UM_PATH.replace("2026-12-17", "2026-12-18")])
+    assert [w["missing"] for w in f.data] == [["2026-12-17"], ["2026-12-18"]]
+    # requests were made and nothing came from the cache: the evidence must not claim a cache hit
+    assert f.evidence.cached is False and f.evidence.args == {"market": "um", "symbol": "BTCUSDT", "windows": 2}
+    assert (f.data[0]["blocks_downloaded"], f.data[0]["blocks_cached"]) == (0, 0)
+    await p.aclose()
+
+
 async def test_skip_missing_still_raises_other_failures(tmp_path):
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(503, text="Service Unavailable")

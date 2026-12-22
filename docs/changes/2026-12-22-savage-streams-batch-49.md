@@ -1,0 +1,1 @@
+- Savage, п. A, партія 49: розібрано стрім №318 (рядок 95, `PWj9fma3Nqg`): 2 шорти наживо (ETH на Texaris — БУ; марж-шорт FF на Bybit і Texaris — part fix ≈1.2R і ціль), нотатка в `docs/library/savage-streams/`.

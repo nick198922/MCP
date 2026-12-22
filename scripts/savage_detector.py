@@ -37,7 +37,8 @@ Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date, pha
 ``run_kind`` is ``live`` when the run comes within ``LIVE_LAG_MS`` of the phase's asof, else ``backfill``: the next-morning
 backfill (aggTrades POC) does not overwrite the live snapshot the post showed. A rerun of the same date and kind replaces
 its rows; ``minutes.csv`` keeps the latest session run of the day that has minute rows (a backfill without any, or
-whose 1m bars failed for spot or the perp, leaves the file alone; match their ``run_id`` to the session row). On a
+whose 1m bars failed for spot or the perp, leaves the day's rows alone when the file has any, else writes the minutes it
+has; match their ``run_id`` to the session row). On a
 live run the 60 min ``liq_stream_*`` figure may lack the collector's last ~10 min of rows: ``missing`` says so. An
 unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
 The minute ``cg_taker_*_delta_usd`` lags its bar by the poll offset (about 45 s, see ``minute_taker_delta``). The
@@ -776,6 +777,16 @@ def merge_csv(
     cmn.replace_text(path, buf.getvalue(), encoding="utf-8")
 
 
+def has_rows_of(path: Path, day: str) -> bool:
+    """Whether the CSV at ``path`` has a row whose ``date`` is ``day``. A missing or unreadable file has none: in the
+    second case ``merge_csv`` moves it aside whole, so writing new rows loses nothing."""
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            return any(r.get("date") == day for r in csv.DictReader(fh))
+    except (OSError, csv.Error, ValueError):
+        return False
+
+
 def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, Any]], minutes: Sequence[Mapping[str, Any]]) -> None:
     """``minutes.csv`` first, then ``factors.csv``: the phase row is the commit marker. Every row carries ``run_utc``
     (the wall clock of this write, with seconds; not ``--now``, which a backfill repeats) and ``run_id`` (random per
@@ -802,9 +813,14 @@ def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, A
         # day's rows when it has no minute rows (no dump found) or when either market's 1m bars failed (``dump`` /
         # ``perp_dump`` in missing): the merged rows would then carry that market's columns empty, and the live ones
         # cannot be rebuilt (reviews 2026-12-20: slice 2 item 1, slice 4 item 1). It then writes no row, so the rows
-        # stay as they are (an unreadable file is still moved aside).
+        # stay as they are (an unreadable file is still moved aside). With no row of the day in the file there is nothing
+        # to keep, so the answering market's minutes are written (review 2026-12-20 slice 4, item 10).
         miss = phases["session"].get("missing", {})
-        keep = phases["session"].get("run_kind") == "backfill" and (not mrows or "dump" in miss or "perp_dump" in miss)
+        keep = (
+            phases["session"].get("run_kind") == "backfill"
+            and (not mrows or "dump" in miss or "perp_dump" in miss)
+            and has_rows_of(table_dir / "minutes.csv", day.isoformat())
+        )
         merge_csv(table_dir / "minutes.csv", [] if keep else mrows, ("date", "t_utc"), tag=tag, drop_date=None if keep else day.isoformat())
     rows = []
     for p, rec in phases.items():

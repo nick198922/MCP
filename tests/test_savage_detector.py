@@ -1179,6 +1179,45 @@ def test_backfill_with_one_market_failed_leaves_the_minutes_file_alone(tmp_path:
     assert len(after) == 90 and after[0]["run_id"] != live[0]["run_id"] and after[0]["state"] == "push"
 
 
+@pytest.mark.parametrize("failed", ["spot", "perp"])
+def test_backfill_with_one_market_failed_writes_the_other_market_when_the_day_has_no_rows(tmp_path: Path, failed: str) -> None:
+    """Review 2026-12-20 slice 4, item 10: with no live row of the day (the live run did not happen) the backfill writes
+    the answering market's minutes; other days' rows stay."""
+    table = tmp_path / "t"
+    other = {"date": "2026-12-17", "t_utc": "2026-12-17T14:30", "state": "push", "perp_state": "push"}
+    det.merge_csv(table / "minutes.csv", [other], ("date", "t_utc"), tag="seed")
+    err = ProviderError("binance", "rate_limited", "HTTP 429")
+    rt = two_markets(spot_err=err) if failed == "spot" else two_markets(perp_err=err)
+    recs, m = asyncio.run(det.collect(DAY, ["session"], CK.evening + 12 * sd.HOUR_MS, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["session"]["run_kind"] == "backfill" and len(m) == 90
+    assert ("dump" if failed == "spot" else "perp_dump") in recs["session"]["missing"]
+    det.write_tables(table, DAY, recs, m)
+    rows = read_csv(table / "minutes.csv")
+    assert [r for r in rows if r["date"] == "2026-12-17"] == [{**{c: "" for c in rows[0]}, **other}]
+    day = [r for r in rows if r["date"] == DAY.isoformat()]
+    assert len(day) == 90
+    answered, blank = ("perp_state", "state") if failed == "spot" else ("state", "perp_state")
+    assert day[0][answered] == "push" and all(r[blank] == "" for r in day)
+
+
+@pytest.mark.parametrize("failed", ["spot", "perp"])
+def test_backfill_with_one_market_failed_keeps_a_file_with_rows_of_the_day(tmp_path: Path, failed: str) -> None:
+    """Item 10: the file holds a row of the day (and of another day); a partial backfill leaves it byte for byte."""
+    table = tmp_path / "t"
+    rows = [
+        {"date": "2026-12-17", "t_utc": "2026-12-17T14:30", "state": "push", "perp_state": "push"},
+        {"date": DAY.isoformat(), "t_utc": "2026-12-18T14:30", "state": "push", "perp_state": "push"},
+    ]
+    det.merge_csv(table / "minutes.csv", rows, ("date", "t_utc"), tag="seed")
+    before = (table / "minutes.csv").read_bytes()
+    err = ProviderError("binance", "rate_limited", "HTTP 429")
+    rt = two_markets(spot_err=err) if failed == "spot" else two_markets(perp_err=err)
+    recs, m = asyncio.run(det.collect(DAY, ["session"], CK.evening + 12 * sd.HOUR_MS, rt, tmp_path / "none.sqlite", tmp_path / "cg"))
+    assert recs["session"]["run_kind"] == "backfill" and len(m) == 90
+    det.write_tables(table, DAY, recs, m)
+    assert (table / "minutes.csv").read_bytes() == before
+
+
 EXCHANGES = ("binance", "bybit", "okx")
 JOURNAL_FROM = CK.pre_open // 1000 // 3600 * 3600 - 3 * 86400
 

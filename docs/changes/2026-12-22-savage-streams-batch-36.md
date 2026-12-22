@@ -1,0 +1,1 @@
+- Savage п. A, партія 36: розібрано стріми №336 (`25iQ_Qy_pqc`, 11.08) і №335 (`ytjHDmbEmmc`, 10.08); нотатки в `docs/library/savage-streams/`. Далі — з рядка 80.

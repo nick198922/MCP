@@ -102,6 +102,7 @@ BODIES: dict[str, Any] = {
     "binance_vision": _kline_zip(),
     "binance_vision:s3": S3_LISTING,
     "bybit_history": _book_zip(),
+    "bybit_public": b'<li><a href="BTCUSDT/">BTCUSDT/</a></li>',
     "cryptohftdata": b"PAR1" + bytes(4) + b"PAR1",  # the shape check only reads the magic at both ends
     "binance_aggtrades": _agg_zip(),
     "alternative_me": {"data": []},
@@ -146,6 +147,7 @@ CALLS: dict[str, list[Call]] = {
         lambda rt: rt.binance_vision.um_klines_daily("BTCUSDT", "1h", "2026-10-10"),
     ],
     "bybit_history": [lambda rt: rt.bybit_history.orderbook_day("linear", "BTCUSDT", "2026-10-10", every_ms=3_600_000, levels=5)],
+    "bybit_public": [lambda rt: rt.bybit_public.trading_symbols()],
     "cryptohftdata": [lambda rt: rt.cryptohftdata.orderbook_hour("binance_spot", "BTCUSDT", "2026-10-10", 0, _DEST[0])],
     "binance_aggtrades": [_agg_call],
     "alternative_me": [lambda rt: rt.alternative_me.fear_greed(1)],
@@ -244,6 +246,7 @@ async def test_every_provider_survives_runtime_aclose(tmp_path):
         rt = Runtime(settings, transports=_Routes(hits), exchange_factory=lambda ex_id: ClosableEx(ex_id, made))
         _ = rt.bybit_history  # built lazily (see Runtime.bybit_history); inside the patch so it gets the fast bucket
         _ = rt.cryptohftdata  # built lazily too
+        _ = rt.bybit_public  # built lazily too
         _ = rt.binance_aggtrades  # built lazily too
     rt.now = lambda: NOW
     provs = providers(rt)

@@ -10,11 +10,65 @@ import pytest
 from tradedesk.analytics.listing_drift import DAY_MS, DailyBars
 from tradedesk.analytics.post_listing_midage import (
     Gate,
+    bybit_kline_rows,
+    bybit_only,
+    is_tradfi_base,
     median_turnover,
     power_gate,
+    projected_mde,
     relative_short,
     window_days,
 )
+
+
+def test_bybit_kline_rows_ascending_and_skips_bad_rows():
+    raw = [
+        ["172800000", "3", "4", "2", "3.5", "10", "35"],
+        ["86400000", "1", "2", "0.5", "1.5", "20", "30"],
+        ["x", "1", "1", "1", "1", "1", "1"],
+        ["259200000", "nan", "1", "1", "1", "1", "1"],
+        ["0", "1"],
+    ]
+    rows = bybit_kline_rows(raw)
+    assert [r[0] for r in rows] == [86_400_000.0, 172_800_000.0]
+    b = DailyBars.from_rows(rows)
+    assert b.first == 1 and b.close[2] == 3.5 and b.qv[1] == 30.0  # turnover is the quote volume
+
+
+def test_bybit_only_drops_assets_ever_on_binance():
+    assert bybit_only({"AUSDT": "A", "BUSDT": "B", "SHIB1000USDT": "SHIB"}, {"A", "SHIB"}) == {"BUSDT": "B"}
+
+
+def test_is_tradfi_base():
+    for b in ("AAL", "MA", "BA", "AMDSTOCK", "4STOCK", "AAPLXSTOCK", "EURUSD", "ETHBTC", "XAUT", "XCU", "xlk"):
+        assert is_tradfi_base(b), b
+    for b in ("BTC", "BP", "CP", "DNA", "FB", "J", "STOCK", "STONK", "1000PEPE"):
+        assert not is_tradfi_base(b), b
+
+
+def test_bybit_only_aliases_catch_reticked_assets():
+    by = {"PUMPFUNUSDT": "PUMPFUN", "1000NEIROCTOUSDT": "NEIROCTO", "BEAMUSDT": "BEAM", "NEWUSDT": "NEW"}
+    # default map: PUMPFUN=PUMP, NEIROCTO=NEIROETH; BEAM stays because BEAMX is not on "Binance" here
+    assert bybit_only(by, {"PUMP", "NEIROETH"}) == {"BEAMUSDT": "BEAM", "NEWUSDT": "NEW"}
+    assert bybit_only(by, {"BEAMX"}) == {"PUMPFUNUSDT": "PUMPFUN", "1000NEIROCTOUSDT": "NEIROCTO", "NEWUSDT": "NEW"}
+    # an empty map is plain ticker matching (re-ticked assets are not caught)
+    assert bybit_only(by, {"PUMP"}, aliases={}) == by
+
+
+def test_projected_mde_analytic():
+    # 4 months x 25 events: size-weighted mean cluster size 25, deff = 1 + 24 * 0.051
+    months = [m for m in "abcd" for _ in range(25)]
+    want = 2.8 * 0.498 * math.sqrt((1 + 24 * 0.051) / 100)
+    assert projected_mde(months) == pytest.approx(want, rel=1e-12)
+    # adding events to the same months raises deff, so the MDE falls slower than 1/sqrt(n)
+    more = projected_mde(months * 2)
+    assert want / math.sqrt(2) < more < want
+
+
+def test_bybit_kline_rows_past_unchanged_by_future_rows():
+    past = [["86400000", "1", "2", "0.5", "1.5", "20", "30"]]
+    fut = [["172800000", "9", "9", "9", "9", "9", "9"]]
+    assert bybit_kline_rows(past + fut)[0] == bybit_kline_rows(past)[0]
 
 
 def bars(days: dict[int, tuple[float, float, float]], qv: float = 1e6) -> DailyBars:

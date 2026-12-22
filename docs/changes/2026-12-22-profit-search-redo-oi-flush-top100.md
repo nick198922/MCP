@@ -1,0 +1,2 @@
+- Profit-search п. 2, партія 25: передреєстрація `oi-confirmed-liquidation-flush` на top-100 монет (було top-50); P&L не рахувався.
+- Скрипти `verify_oi_flush_top100.py` (стадії plan / fetch / stage0 / report) і `verify_oi_flush_universe_count.py` (лише лічба потужності).

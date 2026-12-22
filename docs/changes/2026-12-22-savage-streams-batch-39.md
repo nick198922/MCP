@@ -1,0 +1,1 @@
+- Savage п. A, партія 39: розібрано стрім №331 `ryIWPAkCdlk` (04.08), нотатка в `docs/library/savage-streams/`.

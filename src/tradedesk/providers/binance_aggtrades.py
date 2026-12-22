@@ -350,6 +350,7 @@ class BinanceAggTrades:
         cached = len(loaded)
         downloaded = 0
         ev: Evidence | None = None
+        requested = False  # a download was attempted: the evidence must not claim a cache hit even if every day 404s
         if missing:
             async with self._lock:
                 fd = self._acquire_file_lock()
@@ -361,6 +362,7 @@ class BinanceAggTrades:
                     for b in missing:
                         by_day.setdefault(_day(b), []).append(b)
                     for day, blocks in by_day.items():
+                        requested = True
                         try:
                             f = await self.http.get_bytes(day_path(market, symbol, day), tool="agg_trades_daily", expect_404=True)
                         except ProviderError as e:
@@ -384,7 +386,7 @@ class BinanceAggTrades:
             out.append({"start_ms": a, "end_ms": z, **t, "missing": gone})
         meta = {"market": market, "symbol": symbol, "windows": len(wins)}
         if ev is None:
-            ev = Evidence(provider=_NAME, tool="agg_trades_daily", args=meta, cached=True)
+            ev = Evidence(provider=_NAME, tool="agg_trades_daily", args=meta, cached=not requested)
         else:
             ev = ev.model_copy(update={"args": meta})
         for w in out:

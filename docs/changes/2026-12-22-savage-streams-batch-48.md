@@ -1,0 +1,1 @@
+- Savage, п. A, партія 48: розбір стріму №319 (рядок 94, `EdyDaa_wFUg`), нотатка в `docs/library/savage-streams/`, журнал архіву й таблиця інструментів у картці (Margin Monitor, Kiyotaka).

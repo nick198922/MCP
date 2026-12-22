@@ -1,0 +1,3 @@
+- profit-search п. 2 (партія 25): `oi-confirmed-liquidation-flush` на топ-100 — ворота потужності не пройдено (MDE(A) 0.91 проти 0.80), P&L не рахувався, картка лишається `inconclusive`.
+- Знайдено: Binance `metrics` перевипущено (OI зсунуто на +5 хв); `archive_obs_times` на нових файлах зсуває вдруге. Нотатка в `docs/knowledge/data-sources.md`, пункт у BACKLOG.
+- `scripts/verify_oi_flush_top100.py`: описові рядки в `report`, виправлені часи спостережень.

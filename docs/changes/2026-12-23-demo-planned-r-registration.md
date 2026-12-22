@@ -1,0 +1,2 @@
+- Демо: облік R у планових одиницях стопа (картка `IDEA-20261030-demo-setups-depth`): 629 закритих угод зіставлено з сигналами, k < 0.5 у 2 %, S12 без найкращої угоди +0.065R у планових одиницях.
+- Нові: `analytics/planned_r.py`, `scripts/verify_demo_planned_r.py`, тести, звіт `docs/verification/2026-12-22-demo-planned-r-units.md`, рев'ю критика.

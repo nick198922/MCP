@@ -1,0 +1,1 @@
+- Savage, п. A, партія 47: розібрано стрім №320 (рядок 93, `HrMD0ORNaQA`): 4 лонги BTC наживо (Bybit і Texaris), нотатка в `docs/library/savage-streams/`.

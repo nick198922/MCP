@@ -683,6 +683,7 @@ def make_transports(state: State) -> dict:
         "clevelandfed": httpx.MockTransport(not_mocked),
         # order book history files for research scripts (tests/test_bybit_history.py builds its own transports)
         "bybit_history": httpx.MockTransport(not_mocked),
+        "bybit_public": httpx.MockTransport(not_mocked),  # tests/test_bybit_public.py builds its own transports
         "cryptohftdata": httpx.MockTransport(not_mocked),  # tests/test_cryptohftdata.py builds its own transports
         "binance_aggtrades": httpx.MockTransport(not_mocked),  # tests/test_binance_aggtrades.py builds its own transports
         "forexfactory": httpx.MockTransport(forexfactory),

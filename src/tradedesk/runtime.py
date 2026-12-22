@@ -120,6 +120,7 @@ class Runtime:
         )
         self._tr = tr
         self._bybit_history: Any = None
+        self._bybit_public: Any = None
         self._cryptohftdata: Any = None
         self._binance_aggtrades: Any = None
         self.alternative_me = AlternativeMe(http("alternative_me", altme_mod.BASE_URL, rate=2, burst=4))
@@ -296,6 +297,31 @@ class Runtime:
         return self._bybit_history
 
     @property
+    def bybit_public(self) -> Any:
+        """Bybit public trade archive listing (research scripts, not tools): the survivorship-free list of USDT linear
+        contracts and their trading days. Lazy with a local import, like ``bybit_history``."""
+        if self._bybit_public is None:
+            from .providers import bybit_public as mod
+
+            s = self.settings
+            self._bybit_public = mod.BybitPublic(
+                Http(
+                    "bybit_public",
+                    mod.BASE_URL,
+                    rate=mod.RATE_PER_SECOND,
+                    burst=mod.BURST,
+                    timeout=max(s.http_timeout, mod.TIMEOUT_S),
+                    retries=s.http_retries,
+                    backoff_base=s.http_retry_backoff,
+                    cache=self.cache,
+                    cache_scale=s.cache_scale,
+                    health=self.health,
+                    transport=self._tr.get("bybit_public"),
+                )
+            )
+        return self._bybit_public
+
+    @property
     def cryptohftdata(self) -> Any:
         """CryptoHFTData order-book history, one Parquet file per hour (research scripts, not tools; card
         IDEA-20261208-spot-book-history). Built lazily with a local import, like ``bybit_history``: the MCP server path
@@ -359,6 +385,8 @@ class Runtime:
         await self.binance_vision.aclose()
         if self._bybit_history is not None:
             await self._bybit_history.aclose()
+        if self._bybit_public is not None:
+            await self._bybit_public.aclose()
         if self._cryptohftdata is not None:
             await self._cryptohftdata.aclose()
         if self._binance_aggtrades is not None:

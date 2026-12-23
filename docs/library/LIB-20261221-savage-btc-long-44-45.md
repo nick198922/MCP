@@ -46,3 +46,9 @@
 ## Що з цього взяли
 - Рядок у `docs/calls/calls.csv` (`SAV-BTC-LONG-44-45-1221`), запис у журнал його угод `~/private/savage/live.jsonl` (Claude, 21.12).
 - Звірка 21.12 — у картці savage-system п. 7.
+
+## Розв'язка й налаштування хітмапи (LTC chat, 23.12; власник переслав, дані)
+- [2312-walls-cause.jpg](img/LIB-20261221-savage-btc-long-44-45/2312-walls-cause.jpg): учасник клубу розмітив той самий рух — кластери бідів біля 44 468 і вище («ПРИЧИНА») → пам угору; питає, які обсяги лімітних пулів у CoinGlass брати, бо з більшим фільтром «чекав ціну нижче й пропустив кілька якісних ситуацій».
+- [2312-heatmap-settings.jpg](img/LIB-20261221-savage-btc-long-44-45/2312-heatmap-settings.jpg), відповідь автора «у меня всегда в бтс, но периодически нужно подстраивать, так как кол-во ликвидности не постоянное»: CoinGlass Liquidity Heatmap, BTCUSDT спот Binance 15m, Exchanges **Single**, Unit **COIN**, Threshold **22.045 BTC**, Ceiling **90.184 BTC** (вище — найяскравіший колір, не фільтр), шкала даних 0–200 BTC, Show Heatmap+Profile; поруч Session Volume Profile, Footprint, Taker Buy/Sell Volume Delta. Ціна на скріні 47 130.60 (+4.23 %).
+- Наші дані (Binance спот 1h): лоу 44 468 21.12 19:00Z у зоні 44–45k, хай 47 497 23.12 07:00Z (+5.5 % від 45 000), 23.12 13:00Z ≈ 46 840.
+- Розбіжність з нашим колектором і що з нею робити — картка savage-system, правка 23.12 (5).

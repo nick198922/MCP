@@ -1,0 +1,2 @@
+- S16: зареєстровано аналіз незалежних ставок (одночасні позиції одного боку, кластери, ефективне n) у картці demo-setups-depth.
+- Додано `analytics/concurrent_bets.py`, `scripts/verify_s16_independent_bets.py` і тести; прогін на даних — наступним кроком.

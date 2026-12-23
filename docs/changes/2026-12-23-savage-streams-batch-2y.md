@@ -1,0 +1,1 @@
+- Savage, п. A (друга партія, крок 2y): розібрано стріми №222 (`puFXIxlx3DY`) і №220 (`p1ybjTQFrb8`); нотатки в `docs/library/savage-streams/`, рядки в «Журналі архіву».

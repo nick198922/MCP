@@ -1,0 +1,1 @@
+- Savage, архів стрімів, крок 2ad: розібрано стріми 2026-02-02 і 2026-02-04 (`docs/library/savage-streams/`), рядок у картці `IDEA-20261219-savage-system`.

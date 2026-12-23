@@ -1,0 +1,3 @@
+- Savage, п. A другої партії (крок 2aa): розібрано стріми №217 `uZSyExAfPnA` (13.02) і №215 `qVFLpJDHVoc` (10.02), нотатки в `docs/library/savage-streams/`.
+- Угод наживо: №217 — 0, №215 — 2 марж-шорти (BERA, AXS) і одна невизначена (ETH).
+- Оновлено «Журнал архіву» й пастки в `docs/agents/expertise/quant.md`.

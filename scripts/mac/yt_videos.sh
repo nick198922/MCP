@@ -25,7 +25,8 @@ done < <(srv 'cat ~/private/yt-inbox/video-queue.txt 2>/dev/null' || true)
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-ytdlp() { uvx --quiet --with deno --from 'yt-dlp[default]' yt-dlp --no-playlist --no-warnings "$@"; }
+# --throttled-rate: below 100 KB/s YouTube is throttling this link; yt-dlp fetches a fresh one instead of crawling.
+ytdlp() { uvx --quiet --with deno --from 'yt-dlp[default]' yt-dlp --no-playlist --no-warnings --throttled-rate 100K "$@"; }
 ok=0
 i=0
 for id in "${list[@]}"; do
@@ -45,8 +46,14 @@ for id in "${list[@]}"; do
   fi
   # Copied under a temporary name and renamed at the end, so the server never takes a half-copied video.
   scp -q ./"$id".title ./"$id".description "tradedesk@$SERVER:private/yt-inbox/" </dev/null 2>/dev/null || true
-  scp -q ./"$id".part.mp4 "tradedesk@$SERVER:private/yt-inbox/$id.part.mp4" </dev/null
-  srv "mv ~/private/yt-inbox/$id.part.mp4 ~/private/yt-inbox/$id.mp4"
+  # A dropped connection must not lose a download that took hours: retry the copy for about 30 minutes.
+  sent=0
+  for try in 1 2 3 4 5 6; do
+    if scp -q ./"$id".part.mp4 "tradedesk@$SERVER:private/yt-inbox/$id.part.mp4" </dev/null &&
+      srv "mv ~/private/yt-inbox/$id.part.mp4 ~/private/yt-inbox/$id.mp4"; then sent=1; break; fi
+    echo "  copy to the server failed (try $try of 6), retrying in 5 min…"; sleep 300
+  done
+  [[ $sent == 1 ]] || { echo "  failed: $id (no connection to the server; run the same line again later)"; rm -f ./"$id".*; continue; }
   rm -f ./"$id".*
   ok=$((ok + 1))
   sleep 5

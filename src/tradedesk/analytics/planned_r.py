@@ -14,6 +14,7 @@ import json
 import math
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 FEE = 0.00055  # Bybit USDT-perp taker fee per side, decimal: the demo's own risk formula (execution.guard.TAKER_FEE)
@@ -290,3 +291,50 @@ def stop_limit(signal_rows: Iterable[Mapping[str, Any]], trades: Iterable[Mappin
         "through_closed": sum(1 for x in through if x["closed"]),
         "reverse": reverse,
     }
+
+
+def _r3(x: float | None) -> str:
+    return "—" if x is None else f"{round(x, 3) + 0.0:+.3f}"  # + 0.0: no "-0.000"
+
+
+def _ymd(ms: Any) -> str:
+    v = _num(ms)
+    return "—" if v is None else datetime.fromtimestamp(v / 1000, UTC).strftime("%Y-%m-%d")
+
+
+def checkpoint_note(closed: Sequence[Mapping[str, Any]], signal_rows: Iterable[Mapping[str, Any]] | None, now_ms: int) -> str | None:
+    """The two rows the audit of 22.12 asked next to every mean demo R (registered in IDEA-20261030-demo-setups-depth,
+    «Попередня реєстрація: R у планових одиницях»): the mean without the best trade (as is, on the row's own sample
+    ``closed``) and the mean in units of the planned stop (``restate`` over the ``exec_audit`` signal rows, matched trades
+    only) with and without its best trade, the median ratio k and the share k < 0.5. ``signal_rows`` None = exec_audit
+    not read: only the «as is» part. Descriptive: it changes neither the sample, n, the mean nor any label. None when
+    ``closed`` is empty."""
+    if not closed:
+        return None
+    idx = signal_index(signal_rows or [], now_ms)
+    rows = [restate(t, idx) for t in closed if _num(t.get("r_multiple")) is not None]
+    if not rows:
+        return None
+    s = summary(rows)
+    best = max(rows, key=lambda r: float(r["r"]))
+    head = (
+        f"R у планових одиницях стопа (облік, аудит 22.12): середній R як є {_r3(s['mean_r_all'])}, без найкращої угоди "
+        f"{_r3(s['mean_r_all_wo_best'])} (найкраща — {best['coin']}, сигнал {_ymd(best['signal_ts'])}, {_r3(best['r'])}R"
+    )
+    if signal_rows is None:
+        return head + "); планові одиниці — exec_audit не прочитано; лише облік: вибірку, n, середній R і вердикт не змінено"
+    if best["matched"]:
+        head += f", k {best['k']:.2f}, у планових {_r3(best['r_plan'])}R"
+    text = head + f"); зіставлено з сигналом {s['matched']} з {s['n']}"
+    if s["matched"]:
+        assert s["k_q"] is not None
+        text += (
+            f": у планових одиницях {_r3(s['mean_r_plan'])}, без найкращої {_r3(s['mean_r_plan_wo_best'])} (як є на них же "
+            f"{_r3(s['mean_r'])}, без найкращої {_r3(s['mean_r_wo_best'])}); k = |вхід − стоп| / |вхід сигналу − стоп сигналу|: "
+            f"медіана {s['k_q'][0.5]:.2f}, мін {s['k_q'][0.0]:.2f}, k < {RATIO_LOW} — {s['k_low']} ({100 * s['k_low_share']:.0f} %)"
+        )
+        if s["approx"]:
+            text += f"; без pnl_usd / qty (R · k, без комісій) {s['approx']}"
+        if s["flag"]:
+            text += "; без найкращої угоди в планових одиницях знак інший, ніж як є: середнє тримається на стиснутому знаменнику"
+    return text + "; лише облік: вибірку, n, середній R і вердикт не змінено"

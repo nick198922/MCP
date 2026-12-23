@@ -172,3 +172,42 @@ def test_bad_payloads_and_non_closed_trades_are_skipped():
     nan = trade(link="n")
     nan["r_multiple"] = math.nan
     assert pr.rows_for([nan, trade(link="o", status="open")], [sig_row()], NOW) == []
+
+
+def _pair():
+    """PEPE-like short (k 0.43, R +17.87, no pnl/qty: R · k) and a BTC short filled at the planned entry (k 1, R -1)."""
+    btc = dict(symbol="BTC/USDT:USDT", sts=T0 + 86_400_000, link="L2")
+    trades = [trade(r=17.87), trade(**btc, fill=100.0, stop=110.0, r=-1.0)]
+    sigs = [sig_row(), sig_row(**btc, entry=100.0, stop=110.0)]
+    return trades, sigs
+
+
+def test_checkpoint_note_without_best_and_in_planned_units():
+    trades, sigs = _pair()
+    note = pr.checkpoint_note(trades, sigs, NOW)
+    # as is: (17.87 - 1) / 2 = +8.435, without the best -1.000; planned: (17.87 * 0.43 - 1) / 2 = +3.342, without -1.000
+    assert "середній R як є +8.435, без найкращої угоди -1.000" in note
+    assert "найкраща — 1000PEPE, сигнал 2025-12-03, +17.870R, k 0.43, у планових +7.684R" in note
+    assert "зіставлено з сигналом 2 з 2: у планових одиницях +3.342, без найкращої -1.000" in note
+    assert "мін 0.43, k < 0.5 — 1 (50 %)" in note  # median (0.43 + 1) / 2 sits on a rounding edge: not pinned
+    assert "без pnl_usd / qty (R · k, без комісій) 2" in note
+    assert "тримається на стиснутому знаменнику" in note  # as is +8.435 > 0, planned without the best -1.000 < 0
+    assert note.endswith("вибірку, n, середній R і вердикт не змінено")
+
+
+def test_checkpoint_note_without_exec_audit_and_empty():
+    trades, _ = _pair()
+    note = pr.checkpoint_note(trades, None, NOW)
+    assert "без найкращої угоди -1.000" in note and "exec_audit не прочитано" in note and "зіставлено" not in note
+    unmatched = pr.checkpoint_note(trades, [], NOW)  # read, but no signal row: nothing in planned units
+    assert "зіставлено з сигналом 0 з 2;" in unmatched and "у планових одиницях" not in unmatched.split("зіставлено")[1]
+    assert pr.checkpoint_note([], [], NOW) is None
+    one = pr.checkpoint_note(trades[:1], [sig_row()], NOW)  # one trade: no mean without the best
+    assert "без найкращої угоди —" in one and "без найкращої —" in one and "знаменнику" not in one
+
+
+def test_checkpoint_note_ignores_signal_rows_after_now():
+    trades, sigs = _pair()
+    before = pr.checkpoint_note(trades, sigs, NOW)
+    late = sigs + [sig_row(entry=5.0, stop=6.0, ts=NOW + 1), sig_row(symbol="ETH/USDT:USDT", ts=NOW + 1)]
+    assert pr.checkpoint_note(trades, late, NOW) == before

@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from . import signal_days
+from . import planned_r, signal_days
 from .assistant import PAPER_MAX_AGE_HOURS
 from .carry_bench import band_check, realized_funding_apr
 from .carry_report import cost_realism
@@ -288,9 +288,13 @@ def signal_day_note(closed: Sequence[Mapping[str, Any]], now_ms: int) -> str:
     return text
 
 
-def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
+def demo_forward(
+    spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int, signals: Sequence[Mapping[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """Rows of one demo setup: mean demo R (``r_multiple``: venue P&L with fees / risk from the fill) of the closed
     trades of its current version against the band of the largest n' <= n; for a limit setup also the fill share.
+    ``signals``: the ``exec_audit`` rows of kind 'signal' for the note «R у планових одиницях» (``planned_r.
+    checkpoint_note``, audit 22.12); None = not read, the note then has the «without the best trade» part only.
     With ``signal_from`` (S28) the sample is the current version's trades whose signal is from that moment; earlier ones
     and ones without ``signal_ts`` stay out of every number of both rows and are named in a note (item 507).
     The ``orphaned`` trades of the current version (filled by ``now_ms``, no R) stay out of the sample; a note shows
@@ -364,6 +368,8 @@ def demo_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: in
         )
     if n:
         notes.append(signal_day_note(closed, now_ms))
+    if planned := planned_r.checkpoint_note(closed, signals, now_ms):
+        notes.append(planned)
     # dated by the fill, a row without it by its signal bar (as the report's orphan note)
     at = [
         next((v for k in ("opened_ts", "signal_ts") if (v := _num(t.get(k))) is not None), None)
@@ -1789,7 +1795,7 @@ def build(inputs: Mapping[str, Any], now_ms: int) -> dict[str, Any]:
     ``plans`` (trade_plan rows without R / outcome, ``tags`` parsed), ``ladder`` (dated Bybit ladder snapshots for
     carry (ye), see ``carry_capacity``), ``errors`` (strings from the loader)."""
     trades = inputs.get("demo_trades") or []
-    out = demo_forwards(trades, now_ms)
+    out = demo_forwards(trades, now_ms, inputs.get("demo_signals"))
     carry = inputs.get("carry") or {}
     for s in ("A", "B"):
         c = carry.get(s) or {}
@@ -1817,12 +1823,14 @@ def build(inputs: Mapping[str, Any], now_ms: int) -> dict[str, Any]:
     return {"now_ms": now_ms, "forwards": out, "notes": notes, "s12_stop_rule": s12_stop_rule(trades, now_ms)}
 
 
-def demo_forwards(trades: Sequence[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
+def demo_forwards(
+    trades: Sequence[Mapping[str, Any]], now_ms: int, signals: Sequence[Mapping[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """The demo rows of the report: ``demo_forward`` of every setup of ``DEMO``, in that order (limit setups add their
-    fill-share row after their R row)."""
+    fill-share row after their R row); ``signals`` as in ``demo_forward``."""
     out: list[dict[str, Any]] = []
     for spec in DEMO:
-        out += demo_forward(spec, trades, now_ms)
+        out += demo_forward(spec, trades, now_ms, signals)
     return out
 
 

@@ -169,6 +169,44 @@ def test_demo_row_notes_one_signal_day_one_bet():
     assert not any(x.startswith("один день") for x in cp.demo_forward(s38, [], NOW)[0]["notes"])
 
 
+def test_demo_row_notes_r_in_planned_stop_units():
+    """Audit 22.12 (registration in IDEA-20261030-demo-setups-depth): mean R without the best trade and in units of the
+    planned stop (exec_audit signal rows) next to the mean; n, mean and label do not change; no signals -> said so."""
+    s38 = next(s for s in cp.DEMO if s.setup == "S38")
+    # 30 shorts: planned 1.0 -> 1.1 (risk 0.1); trade 0 filled at 1.04 (k 0.6), R +10; the rest at 1.0 (k 1), R -0.2
+    rows = [
+        _trade(
+            i, "S38", 10.0 if i == 0 else -0.2, version="v5", side="short", symbol=f"C{i}/USDT:USDT", fill=1.04 if i == 0 else 1.0, stop=1.1
+        )
+        for i in range(30)
+    ]
+    sigs = []
+    for t in rows:
+        sig = {"setup": "S38", "side": "short", "timeframe": "4h", "signal_ts": t["signal_ts"], "entry": 1.0, "stop": 1.1}
+        payload = json.dumps({"signal": sig, "proposal": {"entry": 1.0, "stop": 1.1}})
+        sigs.append(
+            {
+                "ts": t["signal_ts"] + 4 * H,
+                "kind": "signal",
+                "link_id": t["link_id"],
+                "symbol": t["symbol"],
+                "setup": "S38",
+                "payload": payload,
+            }
+        )
+    with_sig = cp.demo_forward(s38, rows, NOW, sigs)[0]
+    note = next(x for x in with_sig["notes"] if x.startswith("R у планових одиницях стопа"))
+    # as is (10 - 29 * 0.2) / 30 = +0.140, without the best -0.200; planned: trade 0 at k 0.6 -> +6.0: (6 - 5.8) / 30
+    assert "середній R як є +0.140, без найкращої угоди -0.200 (найкраща — C0" in note
+    assert "зіставлено з сигналом 30 з 30: у планових одиницях +0.007, без найкращої -0.200" in note
+    assert "k < 0.5 — 0 (0 %)" in note and "стиснутому знаменнику" in note
+    plain = cp.demo_forward(s38, rows, NOW)[0]
+    pnote = next(x for x in plain["notes"] if x.startswith("R у планових одиницях стопа"))
+    assert "exec_audit не прочитано" in pnote and "без найкращої угоди -0.200" in pnote
+    assert (with_sig["n"], with_sig["metric"], with_sig["verdict"]) == (plain["n"], plain["metric"], plain["verdict"])
+    assert not any(x.startswith("R у планових") for x in cp.demo_forward(s38, [], NOW, sigs)[0]["notes"])
+
+
 def test_demo_row_ci_note_counts_trades_without_signal_ts():
     """Review of item 343, remark 1: ``_r_ci`` gives a row without ``signal_ts`` its own «day», which narrows the CI;
     the note says how many such rows there are. n, the mean, the label and the sample stay as they were."""
@@ -1421,6 +1459,22 @@ def _db(tmp_path: Path) -> str:
     con.commit()
     con.close()
     return db
+
+
+def test_script_loads_exec_audit_signals_for_the_planned_units_note(tmp_path):
+    db = _db(tmp_path)
+    assert script.load_inputs(db, NOW)["demo_signals"] == []  # the table exists, no rows
+    con = sqlite3.connect(db)
+    sig = {"setup": "S3", "side": "long", "timeframe": "4h", "signal_ts": V9 - 8 * H, "entry": 1.0, "stop": 0.9}
+    row = (V9 - 4 * H, "bybit-demo", "signal", "s3-0", "X/USDT:USDT", "S3", json.dumps({"signal": sig, "proposal": {}}))
+    con.execute("INSERT INTO exec_audit (ts, venue, kind, link_id, symbol, setup, payload) VALUES (?,?,?,?,?,?,?)", row)
+    con.execute("INSERT INTO exec_audit (ts, venue, kind, link_id, symbol, setup, payload) VALUES (?,?,?,?,?,?,?)", (NOW + 1, *row[1:]))
+    con.commit()
+    con.close()
+    inp = script.load_inputs(db, NOW)
+    assert len(inp["demo_signals"]) == 1  # the row after NOW is not read
+    text = cp.render(cp.build(inp, NOW))
+    assert "зіставлено з сигналом 1 з 31" in text  # s3-0 filled at the planned entry: k 1
 
 
 def test_script_reads_the_fixture_read_only_and_writes_out(tmp_path):

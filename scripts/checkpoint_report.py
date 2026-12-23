@@ -32,6 +32,8 @@ was funding for the holding time (docs/verification/2026-11-26-demo-pnl-mismatch
 Each demo setup row with known fees notes the demo's fees against the backtest fee model (mean ``fee_gap_r``, taker
 entries; ``tradedesk.analytics.checkpoint.demo_fee_note``, item 341), descriptive only. Each demo setup row with n >= 30
 also notes the 95 % CI of its mean R clustered by the signal's UTC day, descriptive as CHECKPOINT registers it (item 343).
+Each demo setup row with closed trades notes its mean R without the best trade and in units of the planned stop (the
+``exec_audit`` signal rows' entry / stop; ``tradedesk.analytics.planned_r.checkpoint_note``, audit 22.12), descriptive.
 The section «S12: правило зняття» applies the owner's rule Q-20261109-1 to the closed S12 demo trades (v9: n >= 30 and
 mean R below -0.827 -> stop and review the execution; v4 entry, v4 + v9: n >= 100 and below -0.524R -> drop; else
 «рано» or «тримати»), with n, mean R and a 95 % CI (``tradedesk.analytics.checkpoint.s12_stop_rule``, item 313).
@@ -340,6 +342,15 @@ def load_demo(con: sqlite3.Connection) -> list[dict[str, Any]]:
     if "demo_trade" not in _tables(con):
         return []
     return [dict(r) for r in con.execute("SELECT * FROM demo_trade ORDER BY signal_ts")]
+
+
+def load_demo_signals(con: sqlite3.Connection, now_ms: int) -> list[dict[str, Any]] | None:
+    """The ``exec_audit`` rows of kind 'signal' up to ``now_ms`` (planned entry / stop of each signal) for the note «R у
+    планових одиницях» (audit 22.12, ``planned_r.checkpoint_note``); None without the table (the note then says so)."""
+    if "exec_audit" not in _tables(con):
+        return None
+    q = "SELECT ts, kind, link_id, symbol, setup, payload FROM exec_audit WHERE kind = 'signal' AND ts <= ? ORDER BY ts"
+    return [dict(r) for r in con.execute(q, (now_ms,))]
 
 
 def load_carry(con: sqlite3.Connection, strategy: str) -> dict[str, Any]:
@@ -656,6 +667,7 @@ def load_inputs(db: str, now_ms: int) -> dict[str, Any]:
     try:
         loaders = (
             ("demo_trade", "demo_trades", lambda: load_demo(con)),
+            ("exec_audit", "demo_signals", lambda: load_demo_signals(con, now_ms)),
             ("carry", "carry", lambda: {s: load_carry(con, s) for s in ("A", "B")}),
             ("rec_paper", "rec_paper", lambda: load_rec_paper(con)),
             ("trade_plan", "plans", lambda: load_plans(con)),

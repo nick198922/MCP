@@ -1,0 +1,2 @@
+- Savage, п. A, друга партія, крок 2f: розібрано стріми №270–275 (рядки 136–141 `ids.txt`), шість нотаток у `docs/library/savage-streams/`, рядки в «Журналі архіву».
+- Угод наживо 4 (KITE, EIGEN ×2, JTO); пастки травня додано в `docs/agents/expertise/quant.md`.

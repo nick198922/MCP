@@ -17,9 +17,17 @@ mkdir -p "$DONE"
 exec 9>"$IN/.stream-frames.lock"
 flock -n 9 || { echo "another run is working"; exit 0; }
 cd "$REPO"
+# A run takes no new video after BUDGET seconds (default 10 h; a video takes up to ~25 min) and ends cleanly: the timer
+# starts the next run in 10 min. Without it a long batch ran into the unit's TimeoutStartSec=12h and was killed mid-video
+# (23.12).
+BUDGET="${STREAM_FRAMES_BUDGET:-36000}"
 n=0
 while read -r id; do
   [[ -n "$id" && -f "$IN/$id.mp4" && ! -e "$DONE/$id" ]] || continue
+  if ((SECONDS >= BUDGET)); then
+    echo "$(date '+%F %T') time budget ${BUDGET}s used; the rest waits for the next run"
+    break
+  fi
   out="$DEST/$id"
   mkdir -p "$out"
   url="https://www.youtube.com/watch?v=$id"

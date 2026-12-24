@@ -84,6 +84,17 @@ def test_oi_day_summary_semantics():
     assert oi_day_summary([[d_new, 1.0, 0.0]], d_new) is None
 
 
+def test_oi_day_summary_reissued_file_lag():
+    """A reissued file (2026-12) is observed at the stamp: with lag_ms=0 the last row 23:55 closes 5 min before the day
+    end; the default keeps the first-version rule."""
+    d_new = SEMANTICS_SWITCH_MS + 10 * DAY_MS
+    rows = [[d_new + i * 300_000, 10.0, 2000.0 + i] for i in range(288)]
+    assert oi_day_summary(rows, d_new)["close_lag_min"] == pytest.approx(0.0)
+    s = oi_day_summary(rows, d_new, lag_ms=0)
+    assert s["n_rows"] == 288 and s["oi_open"] == 2000.0 and s["oi_close"] == 2287.0
+    assert s["close_lag_min"] == pytest.approx(5.0)
+
+
 def test_oi_day_summary_ignores_rows_after_day_end():
     d = SEMANTICS_SWITCH_MS + DAY_MS
     rows = [[d + i * 300_000, 1.0, 100.0] for i in range(288)]

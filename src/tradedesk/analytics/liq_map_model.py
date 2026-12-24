@@ -63,15 +63,17 @@ def liq_price(entry: float, leverage: float, side: str, mmr: float = MAINT_MARGI
     raise ValueError("side must be 'long' or 'short'")
 
 
-def series_from_metrics(rows: Sequence[Sequence[float]]) -> tuple[list[float], list[float], list[float]]:
+def series_from_metrics(rows: Sequence[Sequence[float]], *, lag_ms: int | None = None) -> tuple[list[float], list[float], list[float]]:
     """(observation unix seconds, open interest in coins, price) from ``providers.binance_vision.parse_metrics_zip`` rows
     ``[create_time_ms, sum_open_interest, sum_open_interest_value]``. Price = OI value / OI (USDT per coin, about the
-    mark price at the snapshot); the observation time follows ``analytics.oi_flush.archive_obs_times``. Rows with a
-    non-finite or non-positive OI or value are dropped; duplicate times keep the last row. Sorted by time."""
+    mark price at the snapshot); the observation time follows ``analytics.oi_flush.archive_obs_times`` (``lag_ms``:
+    the measured stamp lag shared by every file the rows come from, ``oi_flush.stamp_lag``; None keeps the
+    first-version two-regime rule). Rows with a non-finite or non-positive OI or value are dropped; duplicate times
+    keep the last row. Sorted by time."""
     good = [r for r in rows if len(r) >= 3 and all(math.isfinite(float(x)) for x in r[:3]) and r[1] > 0 and r[2] > 0]
     if not good:
         return [], [], []
-    obs = archive_obs_times(np.array([r[0] for r in good], dtype=np.float64))
+    obs = archive_obs_times(np.array([r[0] for r in good], dtype=np.float64), lag_ms=lag_ms)
     by_ts: dict[float, tuple[float, float]] = {}
     for t, r in zip(obs.tolist(), good, strict=True):
         by_ts[t / 1000.0] = (float(r[1]), float(r[2]) / float(r[1]))

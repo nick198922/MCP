@@ -26,16 +26,22 @@ OI_COL = 1
 
 
 def oi_value_snapshot(
-    rows: Sequence[Sequence[float]], day: int, *, margin_ms: int = 5 * MIN_MS, switch_ms: int = SEMANTICS_SWITCH_MS
+    rows: Sequence[Sequence[float]],
+    day: int,
+    *,
+    margin_ms: int = 5 * MIN_MS,
+    switch_ms: int = SEMANTICS_SWITCH_MS,
+    lag_ms: int | None = None,
 ) -> dict[str, float] | None:
     """Last row of UTC ``day`` observed in ``[day 00:00; day end - margin_ms]`` with a finite positive OI value.
 
-    Observation times follow ``oi_flush.archive_obs_times`` (create_time, +5 min after the 2024-03-04 switch).
+    Observation times follow ``oi_flush.archive_obs_times`` (create_time, +5 min after the 2024-03-04 switch in the
+    first archive version; ``lag_ms``: the file's measured stamp lag, ``oi_flush.stamp_lag``, 0 for a reissued file).
     Returns {"obs_ms", "oi", "oi_value"} (contracts in coins, USD) or None."""
     if not rows:
         return None
     lo, cutoff = day * DAY_MS, (day + 1) * DAY_MS - margin_ms
-    obs = archive_obs_times(np.array([r[0] for r in rows], dtype=np.int64), switch_ms=switch_ms)
+    obs = archive_obs_times(np.array([r[0] for r in rows], dtype=np.int64), switch_ms=switch_ms, lag_ms=lag_ms)
     for i in np.argsort(obs, kind="stable")[::-1]:
         if obs[i] > cutoff or obs[i] < lo:
             continue

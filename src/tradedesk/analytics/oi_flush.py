@@ -10,12 +10,19 @@ boundary) is an ASSUMPTION inside that window, not checked on raw rows; verify i
 2024-03-03. The pre-switch rule is pinned by a synthetic test only (no real pre-2024-03 archive sample in fixtures).
 Before the switch the row stamped ``create_time`` is a snapshot taken AT ``create_time``; from the switch on it is
 taken at ``create_time + 5 min``. Every function here works on OBSERVATION times (``archive_obs_times``) so a caller
-cannot use a snapshot before it existed."""
+cannot use a snapshot before it existed.
+
+Binance then REISSUED the daily files file by file in 2026-12 (a cache downloaded 2026-12-06 holds both versions;
+one downloaded 2026-12-22 has only reissued files through 2026-09): in a reissued file rows from the switch on are
+stamped 5 min later, so every row is a snapshot AT ``create_time``. Stamps and download dates cannot tell the two
+versions apart; ``stamp_lag`` measures the lag of one file from its own rows against 1m closes and
+``archive_obs_times(..., lag_ms=...)`` applies it."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Hashable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -31,13 +38,75 @@ def observation_times(create_ms: Sequence[float] | np.ndarray, lag_ms: int = OBS
     return np.asarray(create_ms, dtype=np.int64) + int(lag_ms)
 
 
-def archive_obs_times(create_ms: Sequence[float] | np.ndarray, *, switch_ms: int = SEMANTICS_SWITCH_MS) -> np.ndarray:
+def archive_obs_times(
+    create_ms: Sequence[float] | np.ndarray, *, switch_ms: int = SEMANTICS_SWITCH_MS, lag_ms: int | None = None
+) -> np.ndarray:
     """Observation time of archive ``metrics`` rows: ``create_time`` before ``switch_ms``, ``create_time + 5 min`` after.
 
-    The result stays sorted (rows before the switch end at 23:55 of the last old day, observed then; the first new row
-    00:00 is observed at 00:05)."""
+    That two-regime rule is the FIRST archive version. ``lag_ms``: the stamp lag measured for the file the rows come
+    from (``stamp_lag``; 0 for a reissued file); every row is then observed at ``create_time + lag_ms`` and
+    ``switch_ms`` is ignored. Rows of files with different lags need separate calls. The result stays sorted (rows
+    before the switch end at 23:55 of the last old day, observed then; the first new row 00:00 is observed at 00:05)."""
+    if lag_ms is not None:
+        return observation_times(create_ms, lag_ms)
     c = np.asarray(create_ms, dtype=np.int64)
     return c + np.where(c >= switch_ms, OBS_LAG_MS, 0).astype(np.int64)
+
+
+def stamp_lag(
+    create_ms: Sequence[float] | np.ndarray,
+    oi: Sequence[float] | np.ndarray,
+    oi_value: Sequence[float] | np.ndarray,
+    k1m_open_ms: Sequence[float] | np.ndarray,
+    k1m_close: Sequence[float] | np.ndarray,
+    *,
+    lags_ms: Sequence[int] = (0, OBS_LAG_MS),
+    min_votes: int = 50,
+    min_share: float = 0.6,
+) -> dict[str, Any]:
+    """Stamp lag of ONE daily archive ``metrics`` file, measured from its rows: when the snapshot was taken after
+    ``create_time``.
+
+    Each row's implied price ``oi_value / oi`` (about the mark price at the snapshot) is compared with the 1m close at
+    ``create_time + lag`` (close of the 1m kline opening at ``create_time + lag - 1 min``) for every lag in
+    ``lags_ms``; the row votes for the lag with the smallest relative error (ties and rows without a positive OI, value
+    or close do not vote). ``k1m_open_ms`` / ``k1m_close``: 1m klines of the same symbol covering the file's day.
+
+    Returns ``{"lag_ms", "votes" {lag: rows}, "n_votes", "share"}``: ``lag_ms`` is the winner when at least
+    ``min_votes`` rows voted and its share is at least ``min_share``, else None (undecided: do not guess, skip the
+    file or check it by hand). Measured 2026-12-24 on 10 750 cached files (5 375 days downloaded both 2026-10-24
+    and 2026-12-22, 2021-12 .. 2026-09): first-version files after 2024-03-04 gave a lag-0 share 0.02-0.15 (1st-99th
+    percentile), reissued files 0.85-0.99, files before 2024-03-04 0.83-0.98; at least 85 votes per file, none
+    undecided or misclassified at the defaults. A day without price moves gives few decisive votes."""
+    if not lags_ms:
+        raise ValueError("lags_ms must not be empty")
+    c = np.asarray(create_ms, dtype=np.int64)
+    o, v = np.asarray(oi, dtype=float), np.asarray(oi_value, dtype=float)
+    ko, kc = np.asarray(k1m_open_ms, dtype=np.int64), np.asarray(k1m_close, dtype=float)
+    order = np.argsort(ko, kind="stable")
+    ko, kc = ko[order], kc[order]
+    good = np.isfinite(o) & np.isfinite(v) & (o > 0) & (v > 0)
+    implied = np.where(good, v / np.where(good, o, 1.0), np.nan)
+    errs = np.full((len(lags_ms), c.size), np.nan)
+    if ko.size:
+        for j, lag in enumerate(lags_ms):
+            t = c + int(lag) - MIN_MS
+            i = np.minimum(np.searchsorted(ko, t), ko.size - 1)
+            px = np.where((ko[i] == t) & (kc[i] > 0), kc[i], np.nan)
+            errs[j] = np.abs(implied / px - 1.0)
+    ok = np.all(np.isfinite(errs), axis=0)
+    e = errs[:, ok]
+    best = np.argmin(e, axis=0) if e.size else np.empty(0, dtype=np.int64)
+    decisive = (e == e.min(axis=0)).sum(axis=0) == 1 if e.size else np.empty(0, dtype=bool)
+    counts = np.bincount(best[decisive], minlength=len(lags_ms))
+    votes = {int(lag): int(counts[j]) for j, lag in enumerate(lags_ms)}
+    n = int(counts.sum())
+    if n == 0:
+        return {"lag_ms": None, "votes": votes, "n_votes": 0, "share": None}
+    top = int(np.argmax(counts))
+    share = float(counts[top]) / n
+    lag = int(lags_ms[top]) if n >= min_votes and share >= min_share else None
+    return {"lag_ms": lag, "votes": votes, "n_votes": n, "share": share}
 
 
 def oi_at(obs_ts: np.ndarray, oi: np.ndarray, t: int, *, asof: int) -> float | None:

@@ -6,7 +6,8 @@ The archive ratio ``sum_taker_long_short_vol_ratio`` is taker buy volume / taker
 interval. Checked against 1m kline taker volumes of BTCUSDT (2024-03-02..05, 2026-09-20): before 2024-03-04 the row
 stamped ``ct`` covers ``[ct - 5 min, ct)``; from 2024-03-04 it covers ``[ct, ct + 5 min)``. In both regimes the
 interval ends at the observation time of ``analytics.oi_flush.archive_obs_times``, so "rows observed <= t" never use
-trades at or after ``t``.
+trades at or after ``t``. Those checks are on the first archive version; files Binance reissued in 2026-12 are
+stamped 5 min later from 2024-03-04 on: pass the file's lag from ``oi_flush.stamp_lag`` as ``lag_ms``.
 """
 
 from __future__ import annotations

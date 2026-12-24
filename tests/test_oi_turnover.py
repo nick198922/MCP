@@ -51,6 +51,9 @@ def test_snapshot_new_semantics_shifts_by_five_minutes():
     s = oi_value_snapshot(rows, day)
     # create 23:55 -> observed 00:00 next day (excluded); create 23:50 -> observed 23:55 (kept)
     assert s is not None and s["oi_value"] == pytest.approx(100.0 + 286)
+    # a reissued file (2026-12, oi_flush.stamp_lag = 0) is observed at its stamps: 23:55 is kept
+    s0 = oi_value_snapshot(rows, day, lag_ms=0)
+    assert s0 is not None and s0["oi_value"] == pytest.approx(100.0 + 287) and s0["obs_ms"] == t0 + 287 * 5 * MIN_MS
 
 
 def test_snapshot_skips_bad_values_and_empty():

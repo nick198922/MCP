@@ -2,7 +2,8 @@
 
 Pure functions, no I/O; time is a parameter. Every factor of a trade uses only values KNOWN strictly before ``t``, the
 open of the entry bar (``known < t``). A value's known time is the moment it could be read: the close of a 5m kline,
-the observation time of a ``metrics`` row (``oi_flush.archive_obs_times``), the last millisecond of a depth bucket.
+the observation time of a ``metrics`` row (``oi_flush.archive_obs_times``, with the file's ``oi_flush.stamp_lag`` for
+files Binance reissued in 2026-12), the last millisecond of a depth bucket.
 
 - F1 ``taker_shift``: taker-buy share of quote volume in the impulse (09:30 .. close of the sweep bar) minus the share
   in the block (08:30 .. 09:30). "Price rises on weaker market buys" = a negative value before a short.

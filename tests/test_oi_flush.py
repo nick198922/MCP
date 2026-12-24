@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import json
 import math
 import zipfile
 from datetime import UTC, datetime
@@ -26,6 +27,7 @@ from tradedesk.analytics.oi_flush import (
     observation_times,
     oi_at,
     oi_change,
+    stamp_lag,
     units_consistent,
 )
 from tradedesk.core.errors import ProviderError
@@ -33,6 +35,7 @@ from tradedesk.core.http import Http
 from tradedesk.providers.binance_vision import BinanceVision, parse_metrics_zip
 
 FIX = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2025-10-10_2100-2135_2026-10-24.zip"
+REISSUE_FIX = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2025-10-10_18-24_old-vs-reissued_2026-12-24.json"
 MIN = 60_000
 
 
@@ -145,6 +148,76 @@ def test_archive_obs_times_switch() -> None:
     # before the switch the snapshot at the bar end T is the row stamped T itself
     old = archive_obs_times([sw - 20 * MIN, sw - 15 * MIN, sw - 10 * MIN])
     assert oi_change(old, np.array([100.0, 90.0, 80.0]), sw - 10 * MIN, lookback_ms=10 * MIN, asof=sw - 10 * MIN) == pytest.approx(-0.2)
+    # without a measured lag the first-version rule is unchanged
+    assert archive_obs_times(create, lag_ms=None).tolist() == obs.tolist()
+
+
+# ---------------------------------------------------------------- reissued archive (2026-12): per-file stamp lag
+
+
+def _reissue() -> dict:
+    return json.loads(REISSUE_FIX.read_text())
+
+
+def _lag(rows: list[list[float]], k1m: list[list[float]], **kw) -> dict:
+    a, k = np.array(rows, dtype=float), np.array(k1m, dtype=float)
+    return stamp_lag(a[:, 0], a[:, 1], a[:, 2], k[:, 0], k[:, 1], **kw)
+
+
+def test_reissued_rows_are_old_rows_stamped_five_minutes_later() -> None:
+    fx = _reissue()
+    old = {int(r[0]): r[1:] for r in fx["metrics_old"]}
+    new = {int(r[0]): r[1:] for r in fx["metrics_reissued"]}
+    shifted = [t for t in old if t + OBS_LAG_MS in new]
+    assert len(shifted) >= 70
+    assert sum(old[t] == new[t + OBS_LAG_MS] for t in shifted) / len(shifted) > 0.95
+
+
+def test_stamp_lag_tells_the_two_versions_apart() -> None:
+    fx = _reissue()
+    old = _lag(fx["metrics_old"], fx["k1m"])
+    new = _lag(fx["metrics_reissued"], fx["k1m"])
+    assert old["lag_ms"] == OBS_LAG_MS and old["share"] > 0.8 and old["n_votes"] >= 60
+    assert new["lag_ms"] == 0 and new["share"] > 0.8 and new["n_votes"] >= 60
+    assert sum(old["votes"].values()) == old["n_votes"]
+
+
+def test_measured_lag_gives_the_same_series_for_both_versions() -> None:
+    """With each file's measured lag the cascade ΔOI is the same on both versions; the first-version rule applied to a
+    reissued file (the bug) shifts it five minutes earlier, before the event bar."""
+    fx = _reissue()
+    t = _ms(21, 25)  # end of the 21:20 cascade bar
+
+    def d_oi(rows: list[list[float]], lag_ms: int | None) -> float | None:
+        a = np.array(rows, dtype=float)
+        return oi_change(archive_obs_times(a[:, 0], lag_ms=lag_ms), a[:, 1], t, lookback_ms=10 * MIN, asof=t)
+
+    lag_old = _lag(fx["metrics_old"], fx["k1m"])["lag_ms"]
+    lag_new = _lag(fx["metrics_reissued"], fx["k1m"])["lag_ms"]
+    ref = d_oi(fx["metrics_old"], None)  # first version, first-version rule
+    assert ref is not None and ref == pytest.approx(89433.254 / 90545.522 - 1)
+    assert d_oi(fx["metrics_old"], lag_old) == pytest.approx(ref)
+    assert d_oi(fx["metrics_reissued"], lag_new) == pytest.approx(ref)
+    assert d_oi(fx["metrics_reissued"], None) != pytest.approx(ref)
+
+
+def test_stamp_lag_undecided_and_edge_rows() -> None:
+    fx = _reissue()
+    few = _lag(fx["metrics_reissued"][:10], fx["k1m"])
+    assert few["lag_ms"] is None and 0 < few["n_votes"] < 50  # too few votes: no guess
+    assert _lag(fx["metrics_reissued"][:10], fx["k1m"], min_votes=5)["lag_ms"] == 0
+    none = stamp_lag([_ms(21, 0)], [1.0], [100.0], [], [])
+    assert none == {"lag_ms": None, "votes": {0: 0, OBS_LAG_MS: 0}, "n_votes": 0, "share": None}
+    c = [_ms(21, 0), _ms(21, 5), _ms(21, 10), _ms(21, 15)]
+    ko = [_ms(20, 59), _ms(21, 4), _ms(21, 9), _ms(21, 14), _ms(21, 19)]
+    kc = [100.0, 101.0, 102.0, 103.0, 103.0]
+    # rows: at stamp, zero OI (skipped), NaN value (skipped), tie (close equidistant: no vote)
+    r = stamp_lag(c, [1.0, 0.0, 1.0, 1.0], [100.0, 101.0, float("nan"), 103.5], ko, kc, min_votes=1)
+    assert r["votes"] == {0: 1, OBS_LAG_MS: 0} and r["lag_ms"] == 0 and r["share"] == 1.0
+    split = stamp_lag(c[:2], [1.0, 1.0], [100.0, 102.0], ko, kc, min_votes=1)
+    assert split["votes"] == {0: 1, OBS_LAG_MS: 1} and split["lag_ms"] is None  # 50 % < min_share
+    with pytest.raises(ValueError):
+        stamp_lag(c, [1.0] * 4, [1.0] * 4, ko, kc, lags_ms=())
 
 
 def test_basket_boundaries() -> None:

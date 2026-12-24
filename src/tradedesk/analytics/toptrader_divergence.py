@@ -28,19 +28,25 @@ COL = {"oi": 1, "oi_value": 2, "top_acc": 3, "top_pos": 4, "crowd": 5, "taker": 
 
 
 def day_snapshot(
-    rows: Sequence[Sequence[float]], day: int, *, margin_ms: int = 5 * MIN_MS, switch_ms: int = SEMANTICS_SWITCH_MS
+    rows: Sequence[Sequence[float]],
+    day: int,
+    *,
+    margin_ms: int = 5 * MIN_MS,
+    switch_ms: int = SEMANTICS_SWITCH_MS,
+    lag_ms: int | None = None,
 ) -> dict[str, float] | None:
     """Ratios of the last row of UTC ``day`` observed no later than ``day`` end minus ``margin_ms``.
 
     ``rows``: ``[create_time_ms, oi, oi_value, top_acc, top_pos, crowd, taker]`` of the day's archive file. Rows with
-    a non-positive or NaN ratio among top_acc / top_pos / crowd are skipped. Returns {"obs_ms", "top_acc", "top_pos",
-    "crowd"} or None."""
+    a non-positive or NaN ratio among top_acc / top_pos / crowd are skipped. Observation times follow
+    ``oi_flush.archive_obs_times`` (``lag_ms``: the file's measured stamp lag, ``oi_flush.stamp_lag``; None keeps the
+    first-version two-regime rule). Returns {"obs_ms", "top_acc", "top_pos", "crowd"} or None."""
     if not rows:
         return None
     cutoff = (day + 1) * DAY_MS - margin_ms
     lo = day * DAY_MS
     create = np.array([r[0] for r in rows], dtype=np.int64)
-    obs = archive_obs_times(create, switch_ms=switch_ms)
+    obs = archive_obs_times(create, switch_ms=switch_ms, lag_ms=lag_ms)
     for i in np.argsort(obs, kind="stable")[::-1]:
         if obs[i] > cutoff or obs[i] < lo:
             continue

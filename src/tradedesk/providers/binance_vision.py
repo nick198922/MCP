@@ -106,8 +106,11 @@ def parse_metrics_zip(blob: bytes) -> list[list[float]]:
     events via value / OI vs the 1m price, docs/verification/2026-10-24-oi-confirmed-liquidation-flush.md); the switch
     is ASSUMED at 2024-03-04 00:00 UTC (file boundary), not checked on raw rows. Before, the snapshot is taken AT
     ``create_time``; from then on, ``create_time`` is the interval start and the snapshot is taken 5 min later (e.g.
-    BTCUSDT 2025-10-10 cascade). Use
-    ``analytics.oi_flush.archive_obs_times`` for observation times. Header optional; sorted by time."""
+    BTCUSDT 2025-10-10 cascade). That is the FIRST archive version: Binance reissued the files one by one in 2026-12,
+    and in a reissued file rows from 2024-03-04 on are stamped 5 min later (snapshot AT ``create_time`` everywhere).
+    Neither the stamps nor the download date tell the versions apart: measure each file with
+    ``analytics.oi_flush.stamp_lag`` (value / OI vs 1m closes) and pass the lag to
+    ``analytics.oi_flush.archive_obs_times``. Header optional; sorted by time."""
     text = _csv_text(blob)
     out: list[list[float]] = []
     for row in csv.reader(io.StringIO(text)):
@@ -313,8 +316,9 @@ class BinanceVision:
     async def um_metrics_daily(self, symbol: str, day: str, *, expect_404: bool = False) -> Fetched:
         """One UTC day of USDT-M ``metrics`` (5-min open interest, see ``parse_metrics_zip``); 404 -> ``data_unavailable``.
 
-        Rows are observed at ``create_time`` before 2024-03-04 (assumed switch, see ``parse_metrics_zip``) and at
-        ``create_time + 5 min`` after. Most alts start 2021-12. ``expect_404``: a missing day is an expected answer
+        In the first archive version rows are observed at ``create_time`` before 2024-03-04 (assumed switch) and at
+        ``create_time + 5 min`` after; reissued files (2026-12) are observed at ``create_time`` throughout. The version
+        is per file: see ``parse_metrics_zip``. Most alts start 2021-12. ``expect_404``: a missing day is an expected answer
         (lookbacks reaching before the series starts, yesterday not published yet), not a health failure."""
         _check(symbol, "1d")
         _check_day(day)

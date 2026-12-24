@@ -111,6 +111,16 @@ def test_snapshot_respects_semantics_switch() -> None:
         assert s["obs_ms"] <= (day + 1) * DAY_MS - 5 * 60_000
 
 
+def test_snapshot_reissued_file_lag() -> None:
+    """A reissued file (2026-12, oi_flush.stamp_lag = 0) is observed at its stamps: 23:55 is the last row kept."""
+    day = SEMANTICS_SWITCH_MS // DAY_MS + 10
+    base = day * DAY_MS
+    rows = [_row(base + m * 60_000, top_pos=float(m)) for m in range(0, 24 * 60, 5)]
+    s = day_snapshot(rows, day, lag_ms=0)
+    assert s is not None and s["top_pos"] == float(23 * 60 + 55)
+    assert s["obs_ms"] == base + (23 * 60 + 55) * 60_000
+
+
 def test_snapshot_skips_bad_ratios() -> None:
     day = SEMANTICS_SWITCH_MS // DAY_MS - 10
     base = day * DAY_MS

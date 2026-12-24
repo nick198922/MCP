@@ -160,3 +160,6 @@ def test_series_from_metrics_drops_bad_rows_and_duplicates():
     ts, oi, px = lm.series_from_metrics(rows)
     assert ts == [1_760_000_300.0] and oi == [20.0] and px == [110.0]
     assert lm.series_from_metrics([]) == ([], [], [])
+    # a reissued file (2026-12) is observed at its stamp; the default is the first-version rule (+5 min after 2024-03-04)
+    ts0, oi0, px0 = lm.series_from_metrics(rows, lag_ms=0)
+    assert ts0 == [1_760_000_000.0] and oi0 == [20.0] and px0 == [110.0]

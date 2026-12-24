@@ -90,10 +90,11 @@ def day_features(high: np.ndarray, low: np.ndarray, close: np.ndarray, qv: np.nd
     return out
 
 
-def oi_day_summary(rows: Sequence[Sequence[float]], day_start_ms: int) -> dict[str, float] | None:
+def oi_day_summary(rows: Sequence[Sequence[float]], day_start_ms: int, *, lag_ms: int | None = None) -> dict[str, float] | None:
     """End-of-day OI of one daily ``metrics`` file (rows ``[create_time_ms, oi_coins, oi_value_usdt]``).
 
-    Observation times follow ``archive_obs_times``. Returns ``n_rows`` (positive snapshots observed inside the day;
+    Observation times follow ``archive_obs_times`` (``lag_ms``: the file's measured stamp lag, ``oi_flush.stamp_lag``;
+    None keeps the first-version two-regime rule). Returns ``n_rows`` (positive snapshots observed inside the day;
     288 = complete), ``oi_close`` (USDT value of the last snapshot
     observed <= the day end), ``oi_open`` (first snapshot observed >= the day start), ``oi_close_coins``, ``oi_min``
     (lowest value in the day) and ``close_lag_min`` (minutes between the last snapshot and the day end); None without a
@@ -101,7 +102,7 @@ def oi_day_summary(rows: Sequence[Sequence[float]], day_start_ms: int) -> dict[s
     if not rows:
         return None
     a = np.asarray(rows, dtype=float)
-    obs = archive_obs_times(a[:, 0].astype(np.int64))
+    obs = archive_obs_times(a[:, 0].astype(np.int64), lag_ms=lag_ms)
     end = day_start_ms + DAY_MS
     m = (obs >= day_start_ms) & (obs <= end) & (a[:, 2] > 0)
     if not m.any():

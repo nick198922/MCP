@@ -36,7 +36,7 @@ from typing import Any
 import common_helpers as cmn  # scripts/common_helpers.py (the script's directory is on sys.path)
 import demo_vs_backtest as dvb  # scripts/demo_vs_backtest.py: read-only loaders, paged venue fetch, turnover
 
-from tradedesk.analytics import demo_shadow, signal_days
+from tradedesk.analytics import demo_shadow, planned_r, signal_days
 from tradedesk.analytics import s12_demo_audit as audit
 from tradedesk.analytics.demo_vs_backtest import LIVE_WINDOW, DemoTrade, Replay, replay
 from tradedesk.analytics.gold_tokens import is_gold
@@ -83,6 +83,32 @@ def load_s12(db: str, cutoff_ms: int, setup: str = SETUP) -> dict[str, list[dict
         elif int(r["signal_ts"]) < cutoff_ms:
             out["other"].append(r)
     return out
+
+
+def load_signals(db: str, now_ms: int) -> list[dict[str, Any]] | None:
+    """The ``exec_audit`` rows of kind 'signal' with ``ts <= now_ms`` (planned entry / stop of each signal) over a
+    read-only connection, as ``checkpoint_report.load_demo_signals``; None without the table."""
+    con = cmn.connect_ro(db)
+    try:
+        con.row_factory = sqlite3.Row
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_audit'").fetchone() is None:
+            return None
+        q = "SELECT ts, kind, link_id, symbol, setup, payload FROM exec_audit WHERE kind = 'signal' AND ts <= ? ORDER BY ts"
+        return [dict(r) for r in con.execute(q, (now_ms,))]
+    finally:
+        con.close()
+
+
+def plan_stop_lines(
+    sub: list[dict[str, Any]], raw: dict[str, dict[str, Any]], signals: list[dict[str, Any]] | None, now_ms: int
+) -> list[str]:
+    """The rows «без найкращої угоди» and «у планових одиницях стопа» under a main row of a reconciliation (audit 22.12,
+    IDEA-20261030-demo-setups-depth, registration «R у планових одиницях», items (3)-(4) and (6)): ``planned_r
+    .checkpoint_note`` on the raw ``demo_trade`` rows (``raw`` by ``link_id``) of the group ``sub``. Descriptive: it
+    changes neither the sample, n, the mean nor the band reading."""
+    trades = [raw[str(r["link_id"])] for r in sub if str(r.get("link_id")) in raw]
+    note = planned_r.checkpoint_note(trades, signals, now_ms)
+    return [] if note is None else [f"    {note}"]
 
 
 def review_sample(closed: list[dict[str, Any]], n: int, cutoff_ms: int) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
@@ -511,6 +537,8 @@ def run(  # noqa: PLR0915 - one linear report
         return out
 
     rows = asyncio.run(go())
+    raw = {str(r["link_id"]): r for r in closed}
+    signals = load_signals(db, cutoff_ms)  # planned levels known by the cutoff (audit 22.12 rows, descriptive)
     L: list[str] = []
     p = L.append
     p(
@@ -556,6 +584,7 @@ def run(  # noqa: PLR0915 - one linear report
             )
         if name in (MAIN_ROW, all_name):  # registered 09.12: under the main rows only
             L.extend(signal_day_lines(sub, placebo_rows))
+            L.extend(plan_stop_lines(sub, raw, signals, cutoff_ms))  # audit 22.12: next to every mean demo R
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»
     # as in the checkpoint report (docs/changes/2026-11-12-checkpoint-orphan-stop-scenario.md), descriptive only
     orph = classify(g["orphaned"], cutoff_ms)

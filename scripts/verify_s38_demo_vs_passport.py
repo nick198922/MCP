@@ -854,6 +854,8 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
         d.update(audit.exec_costs(r))
         rows.append(d)
     stat, fmt = v12.stat, v12.fmt
+    raw = {str(r["link_id"]): r for r in closed}
+    signals = v12.load_signals(db, cutoff_ms)  # planned levels known by the cutoff (audit 22.12 rows, descriptive)
     L: list[str] = []
     p = L.append
     p(
@@ -908,6 +910,7 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
                     "    CI тут — кластер «день сигналу»; нижня межа для вердикту — за ширшим з CI день / свічка (розділ «S14: гілка 1d», A.1)"
                 )
             L.extend(v12.signal_day_lines(sub, placebo_rows))
+            L.extend(v12.plan_stop_lines(sub, raw, signals, cutoff_ms))  # audit 22.12: next to every mean demo R
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»,
     # as in docs/changes/2026-11-12-checkpoint-orphan-stop-scenario.md, descriptive only
     for name, f in groups.items():

@@ -141,6 +141,48 @@ def test_groups_by_version_tag_against_the_s38_passport(tmp_path, migrated_db, o
     assert "## Пункт 6" in capsys.readouterr().out
 
 
+def _signal(path: Path, i: int, base: str, stop: float, ts_shift: int = 60_000) -> None:
+    """One ``exec_audit`` row of kind 'signal' for the tagged trade ``i`` (planned entry 100, planned stop ``stop``)."""
+    sig = T0 + i * DAY
+    payload = {"signal": {"setup": "S38", "side": "short", "timeframe": "4h", "signal_ts": sig, "entry": 100.0, "stop": stop}}
+    con = sqlite3.connect(path)
+    con.execute(
+        "INSERT INTO exec_audit (ts, venue, kind, link_id, symbol, setup, payload) VALUES (?,?,?,?,?,?,?)",
+        (sig + ts_shift, "bybit-demo", "signal", f"L{i}-{base}", f"{base}/USDT:USDT", "S38", json.dumps(payload)),
+    )
+    con.commit()
+    con.close()
+
+
+def test_planned_stop_units_under_the_main_row(tmp_path, migrated_db, offline):
+    """Audit 22.12: under «усі N» the reconciliation prints the mean without the best trade and the mean in planned-stop
+    units; signal rows logged after the cutoff are not read; the group's own lines do not change."""
+    db = _store(migrated_db)
+    _signal(db, 0, "MID1", 107.5)  # fill-risk 3 vs planned 7.5: k 0.4
+    _signal(db, 1, "A1", 106.0, ts_shift=CUTOFF - T0)  # logged after the cutoff (ts > cutoff): not matched
+    lines = _run(tmp_path, db)
+    i = next(i for i, x in enumerate(lines) if x.startswith("- усі 15"))
+    note = next(x for x in lines[i:] if x.startswith("    R у планових одиницях стопа"))
+    allr = TAGGED_R + UNTAGGED_R
+    wo = sorted(allr)[:-1]
+    assert f"як є {statistics.fmean(allr):+.3f}, без найкращої угоди {statistics.fmean(wo):+.3f}" in note
+    assert "зіставлено з сигналом 1 з 15" in note and "k < 0.5 — 1 (100 %)" in note
+    assert "вибірку, n, середній R і вердикт не змінено" in note
+    assert "n 15," in lines[i]
+
+
+def test_planned_stop_units_without_exec_audit_table(tmp_path, migrated_db, offline):
+    db = _store(migrated_db)
+    con = sqlite3.connect(db)
+    con.execute("DROP TRIGGER IF EXISTS exec_audit_no_delete")
+    con.execute("DROP TABLE exec_audit")
+    con.commit()
+    con.close()
+    lines = _run(tmp_path, db)
+    note = next(x for x in lines if x.startswith("    R у планових одиницях стопа"))
+    assert "exec_audit не прочитано" in note
+
+
 def test_orphaned_trades_closed_at_the_stop_as_a_scenario(tmp_path, migrated_db, offline):
     lines = _run(tmp_path, _store(migrated_db, orphaned=2))
     assert "orphaned 2" in lines[1]

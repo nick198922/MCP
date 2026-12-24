@@ -25,7 +25,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+import numpy as np
+
 from tradedesk.analytics.book_walls import GRACE_MS, NEAR_DIST
+from tradedesk.analytics.sfp_backtest import simulate_bracket
 
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
@@ -102,12 +105,13 @@ def dedup_exact(rows: Iterable[Mapping[str, Any]]) -> tuple[list[dict[str, Any]]
     return list(seen.values()), len(extra), sum(extra.values())
 
 
-def h1_group(row: Mapping[str, Any]) -> str | None:
+def h1_group(row: Mapping[str, Any], born_dist: float = NEAR_DIST) -> str | None:
     """'born' / 'approached' for a ``pulled_near`` bid wall, 'ask_born' / 'ask_approached' for an ask one (exploratory
-    mirror), None otherwise. Born = ``dist_open`` <= ``NEAR_DIST`` (opened already at the touch)."""
+    mirror), None otherwise. Born = ``dist_open`` <= ``born_dist`` (registered: ``NEAR_DIST``; 5 / 20 bp are
+    sensitivities)."""
     if row.get("reason") != "pulled_near":
         return None
-    born = float(row["dist_open"]) <= NEAR_DIST
+    born = float(row["dist_open"]) <= born_dist
     g = "born" if born else "approached"
     return g if row.get("side") == "bid" else f"ask_{g}"
 
@@ -266,7 +270,7 @@ def in_zone(price: float, sw: Mapping[str, Any], tol: float = ZONE_TOL) -> bool:
     return lv * (1 - tol) <= price <= ex * (1 + tol)
 
 
-def classify_sweep(sw: Mapping[str, Any], walls: Iterable[Mapping[str, Any]], bar_ms: int = BAR_MS) -> str:
+def classify_sweep(sw: Mapping[str, Any], walls: Iterable[Mapping[str, Any]], bar_ms: int = BAR_MS, tol: float = ZONE_TOL) -> str:
     """'absorbed' / 'spoof' / 'control' / 'other' for a sweep, from the walls of its venue / symbol. Only what is known
     at the sweep bar's close t1 is used: a wall's close time and reason only when it closed by t1 (+ ``GRACE_MS`` for
     'consumed', whose trades may arrive up to 1 s late), otherwise only that it was still open at t1.
@@ -279,7 +283,7 @@ def classify_sweep(sw: Mapping[str, Any], walls: Iterable[Mapping[str, Any]], ba
     t0 = int(sw["ts"])
     t1 = t0 + bar_ms
     side = "bid" if sw["dir"] == "long" else "ask"
-    near = [w for w in walls if w["side"] == side and in_zone(float(w["price"]), sw) and int(w["open_ms"]) <= t1]
+    near = [w for w in walls if w["side"] == side and in_zone(float(w["price"]), sw, tol) and int(w["open_ms"]) <= t1]
     in_bar = [w for w in near if int(w["close_ms"]) >= t0]
     for w in in_bar:
         closed_by = int(w["close_ms"]) <= t1
@@ -339,3 +343,266 @@ def n_for_mde(sd: float, target: float, alpha: float = 0.05, m: int = 1) -> int:
     """Independent observations needed for ``mde(sd / sqrt(n)) <= target``."""
     k = z_one_sided(alpha / m) + Z_POWER
     return math.ceil((k * sd / target) ** 2)
+
+
+# ---- outcome stage (pnl; written after the registration commit, definitions unchanged) -------------------------------
+
+
+def dd_bins(mids: Mapping[int, float], lo_ms: int, hi_ms: int, bins: int = DD_BINS) -> tuple[dict[int, int], list[float]]:
+    """Drawdown-from-60-min-high bin of every minute in [lo, hi) with a defined ``drawdown_60``, and the quintile edges
+    (over all those minutes of the key, as registered)."""
+    dd = {t: drawdown_60(mids, t) for t in mids if lo_ms <= t < hi_ms}
+    vals = [v for v in dd.values() if v is not None]
+    edges = quantile_edges(vals, bins)
+    return {t: bin_of(v, edges) for t, v in dd.items() if v is not None}, edges
+
+
+def control_candidates(mids: Mapping[int, float], lo_ms: int, hi_ms: int, horizon_min: int) -> dict[int, list[int]]:
+    """Minutes in [lo, hi) with a mid at t and t + horizon, grouped by minute of day (input of ``control_minutes``)."""
+    hm = horizon_min * MINUTE_MS
+    return by_minute_of_day(t for t in mids if lo_ms <= t < hi_ms and (t + hm) in mids)
+
+
+def h1_outcomes(
+    entries: Iterable[int],
+    venue: str,
+    horizon_min: int,
+    mids: Mapping[int, float],
+    spreads: Mapping[int, float],
+    candidates_by_mod: Mapping[int, Sequence[int]],
+    excl_times_sorted: Sequence[int],
+    bins: Mapping[int, int] | None,
+    *,
+    excl_min: int | None = CTRL_EXCL_MIN,
+    cost_mult: float = 1.0,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Registered H1 outcome rows of one key / group / horizon. Events (entry minutes) without a mid at entry or at
+    entry + h are dropped; the rest are thinned greedily to non-overlapping ones (window = horizon); then an event
+    without a drawdown bin (when ``bins`` is given) or with fewer than ``MIN_CONTROLS`` controls is dropped. Each row:
+    ``t``, ``day``, ``r`` (mid return), ``ctrl`` (mean control return), ``n_ctrl``, ``excess`` = r - ctrl, and
+    ``short_net`` = -r - side cost at entry - side cost at exit (fee + half the minute spread; x ``cost_mult``)."""
+    hm = horizon_min * MINUTE_MS
+    drops = {"no_price": 0, "no_bin": 0, "few_controls": 0}
+    ok: list[int] = []
+    for t in sorted(entries):
+        if fwd_return(mids, t, horizon_min) is None:
+            drops["no_price"] += 1
+        else:
+            ok.append(t)
+    rows: list[dict[str, Any]] = []
+    for t in (ok[i] for i in nonoverlap(ok, hm)):
+        b = None
+        if bins is not None:
+            b = bins.get(t)
+            if b is None:
+                drops["no_bin"] += 1
+                continue
+        ctrl = control_minutes(t, horizon_min, candidates_by_mod, excl_times_sorted, dd_bin=b, bins=bins, excl_min=excl_min)
+        if len(ctrl) < MIN_CONTROLS:
+            drops["few_controls"] += 1
+            continue
+        r = fwd_return(mids, t, horizon_min)
+        assert r is not None
+        rc = math.fsum(fwd_return(mids, c, horizon_min) or 0.0 for c in ctrl) / len(ctrl)
+        cost = cost_mult * (side_cost(venue, spreads.get(t)) + side_cost(venue, spreads.get(t + hm)))
+        rows.append({"t": t, "day": t // DAY_MS, "r": r, "ctrl": rc, "n_ctrl": len(ctrl), "excess": r - rc, "short_net": -r - cost})
+    return rows, drops
+
+
+def grid_returns(mids: Mapping[int, float], lo_ms: int, hi_ms: int, horizon_min: int) -> list[float]:
+    """Unconditional mid returns on the non-overlapping grid lo, lo + h, ... (< hi), where both mids exist."""
+    hm = horizon_min * MINUTE_MS
+    start = -(-lo_ms // MINUTE_MS) * MINUTE_MS
+    return [r for t in range(start, hi_ms, hm) if (r := fwd_return(mids, t, horizon_min)) is not None]
+
+
+def sample_sd(xs: Sequence[float]) -> float:
+    n = len(xs)
+    if n < 2:
+        return math.nan
+    m = math.fsum(xs) / n
+    return math.sqrt(math.fsum((x - m) ** 2 for x in xs) / (n - 1))
+
+
+def pooled_se(parts: Iterable[tuple[int, float]]) -> float:
+    """SE of a pooled mean over keys with ``n_k`` observations of SD ``sd_k``: sqrt(sum n_k sd_k^2) / N (registered)."""
+    ps = [(n, sd) for n, sd in parts if n > 0]
+    big_n = sum(n for n, _ in ps)
+    if big_n == 0:
+        return math.inf
+    return math.sqrt(math.fsum(n * sd * sd for n, sd in ps)) / big_n
+
+
+def split_halves(rows: Iterable[Mapping[str, Any]], split_ms: int = SPLIT, key: str = "t") -> tuple[list[Any], list[Any]]:
+    first, second = [], []
+    for r in rows:
+        (first if int(r[key]) < split_ms else second).append(r)
+    return first, second
+
+
+def h1_family_verdict(horizons: Sequence[Mapping[str, Any]]) -> str:
+    """Registered H1 verdict of one family from per-horizon dicts with ``gate`` (MDE <= fee), ``n`` (non-overlapping
+    events), ``days``, ``p_holm`` (one-sided, excess < 0), ``net_lo`` (95 % CI lower bound of the net short) and
+    ``halves`` (excess < 0 in both halves). A horizon that misses the gate, has n < 30 or < 14 days is inconclusive and
+    does not vote. Significant but not all of CI-net > 0 and both halves -> '≈' (registered for the CI; the halves
+    case is the same label, stated in the report)."""
+    elig = [h for h in horizons if h["gate"] and h["n"] >= MIN_EFF_EVENTS and h["days"] >= MIN_DAYS]
+    if not elig:
+        return "◯"
+    sig = [h for h in elig if h["p_holm"] is not None and h["p_holm"] < 0.05]
+    if any(h["net_lo"] is not None and h["net_lo"] > 0 and h["halves"] for h in sig):
+        return "✓"
+    if sig:
+        return "≈"
+    return "✗"
+
+
+def h1_horizon_label(h: Mapping[str, Any]) -> str:
+    """Per-horizon label with the same rules (a horizon outside the gate is '◯')."""
+    return h1_family_verdict([h])
+
+
+def _strat_arrays(
+    values: Sequence[float], treated: Sequence[bool], strata: Sequence[Any]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    v = np.asarray(values, dtype=float)
+    t = np.asarray(treated, dtype=float)
+    keys = sorted(set(strata), key=str)
+    idx = {k: i for i, k in enumerate(keys)}
+    s = np.array([idx[x] for x in strata], dtype=int)
+    return v, t, s, len(keys)
+
+
+def _strat_delta_np(v: np.ndarray, t: np.ndarray, s: np.ndarray, k: int) -> float:
+    n_t = np.bincount(s, weights=t, minlength=k)
+    n_c = np.bincount(s, weights=1.0 - t, minlength=k)
+    s_t = np.bincount(s, weights=v * t, minlength=k)
+    s_c = np.bincount(s, weights=v * (1.0 - t), minlength=k)
+    both = (n_t > 0) & (n_c > 0)
+    if not both.any():
+        return math.nan
+    w = np.where(both, n_t * n_c / np.where(both, n_t + n_c, 1.0), 0.0)
+    d = np.where(both, s_t / np.where(n_t > 0, n_t, 1.0) - s_c / np.where(n_c > 0, n_c, 1.0), 0.0)
+    return float(np.sum(w * d) / np.sum(w))
+
+
+def stratified_delta(values: Sequence[float], treated: Sequence[bool], strata: Sequence[Any]) -> float:
+    """Treatment - control difference of means, stratified: sum_k w_k (mT_k - mC_k) / sum_k w_k with
+    w_k = nT_k nC_k / (nT_k + nC_k), over strata that have both groups (NaN if none)."""
+    if not len(values):
+        return math.nan
+    return _strat_delta_np(*_strat_arrays(values, treated, strata))
+
+
+def stratified_delta_boot(
+    values: Sequence[float],
+    treated: Sequence[bool],
+    strata: Sequence[Any],
+    days: Sequence[Any],
+    *,
+    n_boot: int = 10_000,
+    seed: int = 20261224,
+) -> np.ndarray:
+    """Bootstrap distribution of ``stratified_delta`` resampling whole UTC days with replacement."""
+    v, t, s, k = _strat_arrays(values, treated, strata)
+    dkeys = sorted(set(days), key=str)
+    if len(dkeys) < 2:
+        return np.array([])
+    di = {d: i for i, d in enumerate(dkeys)}
+    dd = np.array([di[d] for d in days], dtype=int)
+    nd = len(dkeys)
+    cell = dd * k + s
+    size = nd * k
+    agg = [np.bincount(cell, weights=w, minlength=size).reshape(nd, k) for w in (t, 1.0 - t, v * t, v * (1.0 - t))]
+    rng = np.random.default_rng(seed)
+    out = np.empty(n_boot)
+    chunk = max(1, 2_000_000 // max(1, nd * k))
+    for lo in range(0, n_boot, chunk):
+        hi = min(n_boot, lo + chunk)
+        idx = rng.integers(0, nd, size=(hi - lo, nd))
+        n_t, n_c, s_t, s_c = (a[idx].sum(axis=1) for a in agg)
+        both = (n_t > 0) & (n_c > 0)
+        w = np.where(both, n_t * n_c / np.where(both, n_t + n_c, 1.0), 0.0)
+        d = np.where(both, s_t / np.where(n_t > 0, n_t, 1.0) - s_c / np.where(n_c > 0, n_c, 1.0), 0.0)
+        sw = w.sum(axis=1)
+        out[lo:hi] = np.where(sw > 0, (w * d).sum(axis=1) / np.where(sw > 0, sw, 1.0), np.nan)
+    return out[~np.isnan(out)]
+
+
+def permutation_sd_delta(
+    values: Sequence[float],
+    treated: Sequence[bool],
+    strata: Sequence[Any],
+    cells: Sequence[Any],
+    *,
+    n_perm: int = 2000,
+    seed: int = 20261224,
+) -> float:
+    """SD of ``stratified_delta`` when treatment labels are shuffled within cells (key x day): the registered, sign-blind
+    SE of the difference for the H2 power gate."""
+    v, t, s, k = _strat_arrays(values, treated, strata)
+    ckeys = sorted(set(cells), key=str)
+    ci = {c: i for i, c in enumerate(ckeys)}
+    cl = np.array([ci[c] for c in cells], dtype=int)
+    base = np.argsort(cl, kind="stable")
+    rng = np.random.default_rng(seed)
+    out = np.empty(n_perm)
+    for i in range(n_perm):
+        perm = np.lexsort((rng.random(cl.size), cl))
+        tp = np.empty_like(t)
+        tp[perm] = t[base]
+        out[i] = _strat_delta_np(v, tp, s, k)
+    return float(np.nanstd(out, ddof=1))
+
+
+def h2_trade(
+    bars: Sequence[Mapping[str, Any]],
+    sw: Mapping[str, Any],
+    *,
+    target_r: float = TARGET_R,
+    max_hold: int = MAX_HOLD_BARS,
+    cost_side: float = 0.0,
+) -> dict[str, Any] | None:
+    """Registered bracket of a sweep: entry at the sweep close, stop at the sweep extreme, target ``target_r`` R, time
+    exit after ``max_hold`` bars (stop first when both hit in one bar), from the bar after the sweep. ``net`` = R minus
+    two sides of ``cost_side`` in R units."""
+    entry, stop = float(sw["entry"]), float(sw["extreme"])
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return None
+    sign = 1.0 if sw["dir"] == "long" else -1.0
+    res = simulate_bracket(list(bars), int(sw["idx"]) + 1, sw["dir"], entry, stop, entry + sign * target_r * risk, max_hold)
+    if res is None:
+        return None
+    return {"r": res["r"], "net": res["r"] - cost_in_r(entry, stop, 2.0 * cost_side), "outcome": res["outcome"]}
+
+
+def absorbed_kind(sw: Mapping[str, Any], walls: Iterable[Mapping[str, Any]], bar_ms: int = BAR_MS, tol: float = ZONE_TOL) -> str | None:
+    """Which absorbed rule a sweep meets (for the exploratory split): 'consumed', 'long' (long-lived, still open at
+    t1), 'both', or None. Same information set as ``classify_sweep``."""
+    t0 = int(sw["ts"])
+    t1 = t0 + bar_ms
+    side = "bid" if sw["dir"] == "long" else "ask"
+    kinds: set[str] = set()
+    for w in walls:
+        if w["side"] != side or not in_zone(float(w["price"]), sw, tol) or int(w["open_ms"]) > t1 or int(w["close_ms"]) < t0:
+            continue
+        if w["reason"] == "consumed" and int(w["close_ms"]) <= t1 + GRACE_MS:
+            kinds.add("consumed")
+        if int(w["close_ms"]) > t1 and int(w["open_ms"]) <= t1 - LONG_LIFE_MS:
+            kinds.add("long")
+    if not kinds:
+        return None
+    return "both" if len(kinds) == 2 else kinds.pop()
+
+
+def h2_verdict(gate: bool, delta_lo: float | None, abs_net_lo: float | None, halves_pos: bool) -> str:
+    """Registered H2 verdict. CI of the difference above zero but not all of (absorbed net CI > 0, both halves > 0) ->
+    '≈' (registered for the net; the halves case gets the same label, stated in the report)."""
+    if not gate:
+        return "◯"
+    if delta_lo is not None and delta_lo > 0:
+        if abs_net_lo is not None and abs_net_lo > 0 and halves_pos:
+            return "✓"
+        return "≈"
+    return "✗"

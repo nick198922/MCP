@@ -189,6 +189,171 @@ def test_costs_and_power():
     assert p2.horizon_sd(0.5, 15) == pytest.approx(0.5 * math.sqrt(15 / 525600))
 
 
+# ---- outcome stage --------------------------------------------------------------------------------------------------
+
+
+def _flat_mids(days: int, value: float = 100.0) -> dict[int, float]:
+    return {t: value for t in range(0, days * D, M)}
+
+
+def test_h1_outcomes_excess_and_net_short():
+    mids = _flat_mids(10)
+    t = 5 * D + 600 * M
+    mids[t + 60 * M] = 99.0  # event: -1 % over 60 min; every control minute: 0
+    spreads = {t: 0.0002, t + 60 * M: 0.0002}
+    cands = p2.control_candidates(mids, 0, 10 * D - 60 * M, 60)
+    rows, drops = p2.h1_outcomes([t], "binanceusdm", 60, mids, spreads, cands, [t], None)
+    assert drops == {"no_price": 0, "no_bin": 0, "few_controls": 0}
+    (r,) = rows
+    assert r["r"] == pytest.approx(-0.01)
+    assert r["ctrl"] == pytest.approx(0.0)
+    assert r["excess"] == pytest.approx(-0.01)
+    assert r["short_net"] == pytest.approx(0.01 - 2 * 0.00065)
+    # 9 other days x 61 minutes of day (+-30 min); the event's own day is never a control
+    assert r["n_ctrl"] == 9 * 61
+    assert r["day"] == 5
+
+
+def test_h1_outcomes_drops_and_nonoverlap():
+    mids = _flat_mids(10)
+    t = 5 * D + 600 * M
+    del mids[t + 3 * M + 15 * M]
+    cands = p2.control_candidates(mids, 0, 10 * D, 15)
+    entries = [t, t + 3 * M, t + 10 * M, t + 20 * M]  # t+3: no exit price; t+10 overlaps t; t+20 kept
+    rows, drops = p2.h1_outcomes(entries, "binance", 15, mids, {}, cands, sorted(entries), None)
+    assert drops["no_price"] == 1
+    assert [r["t"] for r in rows] == [t, t + 20 * M]
+    assert rows[0]["short_net"] == pytest.approx(-2 * 0.001)  # no spread rows: fee only
+    # no other-day minute in the event's drawdown bin -> fewer than 5 controls
+    bins = {c: 0 for c in mids}
+    bins[t] = 1
+    rows, drops = p2.h1_outcomes([t], "binance", 15, mids, {}, cands, [t], bins)
+    assert rows == [] and drops["few_controls"] == 1
+    rows, drops = p2.h1_outcomes([t], "binance", 15, mids, {}, cands, [t], {})
+    assert rows == [] and drops["no_bin"] == 1
+
+
+def test_h1_outcome_of_an_event_ignores_prices_after_its_exit_on_its_day():
+    mids = _flat_mids(10)
+    t = 5 * D + 600 * M
+    cands = p2.control_candidates(mids, 0, 10 * D - 60 * M, 60)
+    a, _ = p2.h1_outcomes([t], "binance", 60, mids, {}, cands, [t], None)
+    mids2 = dict(mids)
+    for k in range(t + 61 * M, t + 61 * M + 30 * M, M):
+        mids2[k] = 50.0  # the event's own day after its exit: no control minute there (same day), event exit before
+    b, _ = p2.h1_outcomes([t], "binance", 60, mids2, {}, cands, [t], None)
+    assert a[0]["r"] == b[0]["r"] and a[0]["ctrl"] == b[0]["ctrl"]
+
+
+def test_dd_bins_quintiles():
+    mids = {i * M: 100.0 - i for i in range(100)}  # falling: drawdown grows with t
+    bins, edges = p2.dd_bins(mids, 50 * M, 100 * M)
+    assert len(edges) == 4
+    assert bins[50 * M] == 4 and bins[99 * M] == 0  # least negative drawdown -> top bin
+    assert set(bins.values()) == {0, 1, 2, 3, 4}
+
+
+def test_grid_returns_sd_and_pooled_se():
+    mids = {0: 100.0, 15 * M: 101.0, 30 * M: 99.99}
+    assert p2.grid_returns(mids, 0, 30 * M, 15) == pytest.approx([0.01, -0.01])
+    assert p2.sample_sd([1.0, 3.0]) == pytest.approx(math.sqrt(2.0))
+    assert math.isnan(p2.sample_sd([1.0]))
+    assert p2.pooled_se([(4, 0.02), (16, 0.01)]) == pytest.approx(math.sqrt(0.0032) / 20)
+    assert p2.pooled_se([]) == math.inf
+
+
+def test_stratified_delta_analytic():
+    v = [1.0, 3.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+    t = [True, True, False, True, False, False, False]
+    s = ["A", "A", "A", "B", "B", "B", "B"]
+    # A: w = 2/3, d = 2; B: w = 3/4, d = 0 -> (4/3) / (17/12) = 16/17
+    assert p2.stratified_delta(v, t, s) == pytest.approx(16 / 17)
+    assert math.isnan(p2.stratified_delta([1.0], [True], ["A"]))
+
+
+def test_stratified_delta_boot_degenerate_and_ci_contains_estimate():
+    v, t, s, d = [], [], [], []
+    for day in range(6):
+        v += [1.0, 0.0]
+        t += [True, False]
+        s += ["A", "A"]
+        d += [day, day]
+    b = p2.stratified_delta_boot(v, t, s, d, n_boot=500)
+    assert b.size == 500 and float(b.min()) == pytest.approx(1.0) and float(b.max()) == pytest.approx(1.0)
+    assert p2.stratified_delta_boot([1.0, 0.0], [True, False], ["A", "A"], [0, 0]).size == 0
+
+
+def test_permutation_sd_delta_zero_cases():
+    v = [1.0, 1.0, 1.0, 1.0]
+    t = [True, False, True, False]
+    s = ["A"] * 4
+    assert p2.permutation_sd_delta(v, t, s, [0, 0, 1, 1], n_perm=200) == pytest.approx(0.0)
+    # labels cannot move: each cell holds one group only
+    v2 = [2.0, 0.0, 2.0, 0.0]
+    assert p2.permutation_sd_delta(v2, t, s, [0, 1, 2, 3], n_perm=200) == pytest.approx(0.0)
+    # a mixed cell -> positive spread
+    assert p2.permutation_sd_delta(v2, t, s, [0, 0, 0, 0], n_perm=500) > 0.5
+
+
+def _bar(ts, o, h, lo, c):
+    return {"ts": ts, "open": o, "high": h, "low": lo, "close": c}
+
+
+def test_h2_trade_target_stop_first_and_cost():
+    sw = {"idx": 0, "dir": "long", "entry": 100.0, "extreme": 99.0, "ts": 0, "level": 99.5}
+    bars = [_bar(0, 99.8, 100.1, 98.9, 100.0), _bar(1, 100.0, 102.1, 99.5, 102.0)]
+    got = p2.h2_trade(bars, sw, cost_side=0.001)
+    assert got["outcome"] == "target" and got["r"] == pytest.approx(2.0)
+    assert got["net"] == pytest.approx(2.0 - 0.2)
+    both = [bars[0], _bar(1, 100.0, 102.5, 98.5, 101.0)]
+    assert p2.h2_trade(both, sw)["r"] == pytest.approx(-1.0)  # stop first when both in one bar
+    assert p2.h2_trade(bars[:1], sw) is None
+    # later bars do not change a trade that exited earlier (no look-ahead)
+    more = [*bars, _bar(2, 102.0, 150.0, 50.0, 60.0)]
+    assert p2.h2_trade(more, sw, cost_side=0.001) == got
+
+
+def test_absorbed_kind_and_future_reason_blind():
+    c = wall(price=99.8, open_ms=T0 - M, close_ms=T0 + 2 * M, reason="consumed")
+    lg = wall(price=99.8, open_ms=T1 - 20 * M, close_ms=T1 + 30 * M, reason="withdrawn")
+    assert p2.absorbed_kind(SW, [c]) == "consumed"
+    assert p2.absorbed_kind(SW, [lg]) == "long"
+    assert p2.absorbed_kind(SW, [c, lg]) == "both"
+    assert p2.absorbed_kind(SW, [wall(price=99.8, open_ms=T0, close_ms=T0 + M, reason="withdrawn")]) is None
+    # the eventual reason of a wall still open at t1 is not used
+    assert p2.absorbed_kind(SW, [lg | {"reason": "consumed"}]) == "long"
+    assert p2.classify_sweep(SW, [lg], tol=0.0002) == p2.classify_sweep(SW, [lg | {"reason": "pulled_near"}], tol=0.0002)
+
+
+def test_h1_family_verdict_rules():
+    ok = {"gate": True, "n": 100, "days": 20, "p_holm": 0.01, "net_lo": 0.0001, "halves": True}
+    assert p2.h1_family_verdict([ok]) == "✓"
+    assert p2.h1_family_verdict([ok | {"net_lo": -0.001}]) == "≈"
+    assert p2.h1_family_verdict([ok | {"halves": False}]) == "≈"
+    assert p2.h1_family_verdict([ok | {"p_holm": 0.2}]) == "✗"
+    assert p2.h1_family_verdict([ok | {"gate": False}]) == "◯"
+    assert p2.h1_family_verdict([ok | {"n": 29}]) == "◯"
+    assert p2.h1_family_verdict([ok | {"days": 13}]) == "◯"
+    # a horizon outside the gate does not vote: one gated non-significant horizon -> ✗
+    assert p2.h1_family_verdict([ok | {"gate": False}, ok | {"p_holm": 0.3}]) == "✗"
+
+
+def test_h2_verdict_rules():
+    assert p2.h2_verdict(False, 0.1, 0.1, True) == "◯"
+    assert p2.h2_verdict(True, 0.1, 0.1, True) == "✓"
+    assert p2.h2_verdict(True, 0.1, -0.1, True) == "≈"
+    assert p2.h2_verdict(True, 0.1, 0.1, False) == "≈"
+    assert p2.h2_verdict(True, -0.1, 0.1, True) == "✗"
+    assert p2.h2_verdict(True, None, None, True) == "✗"
+
+
+def test_h1_group_born_threshold_sensitivity():
+    w = wall(dist_open=0.0015)
+    assert p2.h1_group(w) == "approached"
+    assert p2.h1_group(w, born_dist=0.0020) == "born"
+    assert p2.h1_group(w, born_dist=0.0005) == "approached"
+
+
 def test_windows():
     assert p2.START_OF[("binance", "ETHUSDT")] - p2.REGIME_START == D
     assert (p2.EVENT_END - p2.REGIME_START) / D == pytest.approx(28 + (12 * 60 + 39) / 1440)

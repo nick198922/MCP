@@ -206,6 +206,22 @@ def test_review_takes_the_first_100_and_applies_the_frozen_floor():
     assert lines3 == lines
 
 
+def test_load_signals_reads_signal_rows_up_to_now_only(migrated_db, tmp_path):
+    con = sqlite3.connect(migrated_db)
+    for ts, kind in ((CUTOFF - HOUR, "signal"), (CUTOFF, "signal"), (CUTOFF + 1, "signal"), (CUTOFF - HOUR, "sent")):
+        con.execute(
+            "INSERT INTO exec_audit (ts, venue, kind, link_id, symbol, setup, payload) VALUES (?, 'bybit-demo', ?, 'x', 'A/USDT:USDT', 'S12', '{}')",
+            (ts, kind),
+        )
+    con.commit()
+    con.close()
+    assert [r["ts"] for r in mod.load_signals(str(migrated_db), CUTOFF)] == [CUTOFF - HOUR, CUTOFF]
+    bare = tmp_path / "bare.sqlite"
+    sqlite3.connect(bare).close()
+    assert mod.load_signals(str(bare), CUTOFF) is None
+    assert mod.plan_stop_lines([], {}, None, CUTOFF) == []
+
+
 def test_review_stops_with_fewer_than_100_trades():
     with pytest.raises(SystemExit):
         _review([0.1] * 99)
@@ -239,6 +255,12 @@ def test_signal_day_rows_only_under_the_main_rows_and_placebo_rows_reach_them(tm
     assert [_owner(lines, i).split("  ")[0] for i in at] == ["- v9 без PAXG / XAUT", "- усі 4 (змішує два паспорти)"]
     assert all(lines[i + 1].startswith("    Δ до плацебо") and "тут без Δ" in lines[i + 1] for i in at)
     assert "днів сигналу 1" in lines[at[0]] and "n 3" in lines[at[0]]  # the main row's own sample (no PAXG)
+    # audit 22.12: «без найкращої угоди» / «у планових одиницях» under the same two rows, on each row's own sample
+    pn = [i for i, x in enumerate(lines) if x.startswith("    R у планових одиницях стопа")]
+    assert [_owner(lines, i).split("  ")[0] for i in pn] == ["- v9 без PAXG / XAUT", "- усі 4 (змішує два паспорти)"]
+    assert "як є +0.667, без найкращої угоди +0.000" in lines[pn[0]]  # [1, -1, 2] without the 2.0
+    assert "як є +0.750, без найкращої угоди +0.333" in lines[pn[1]]  # + PAXG 1.0
+    assert all("зіставлено з сигналом 0 з" in lines[i] for i in pn)  # no exec_audit signal rows in this store
 
     ps = [{"1.0": {"r": 0.5, "status": "ok"}} for _ in range(10)]
     pl = {"link_id": "td-S12-000", "setup": "S12", "symbol": "C0/USDT:USDT", "status": "ok", "r_demo": 1.0, "day": 0}

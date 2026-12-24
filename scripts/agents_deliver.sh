@@ -44,9 +44,18 @@ deliver() {
     NOTE="гілка $br уже є на GitHub"
     return 1
   fi
+  # On a work branch the step may already sit in the commits of earlier runs: a last run that only checks the branch
+  # and writes `owner` stages nothing (24.12: four runs committed savage-archive-2bi, run 5 was refused and the
+  # finished work went to the owner as "stuck"). Such a branch is delivered as it is; lint and tests still gate it.
+  local committed=0
   if git diff --cached --quiet; then
-    NOTE="нічого не проіндексовано"
-    return 1
+    if [[ -n "$work" && "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" == "$work" ]] &&
+      [[ -n "$(git rev-list --no-merges origin/main..HEAD 2>/dev/null)" ]]; then
+      committed=1
+    else
+      NOTE="нічого не проіндексовано"
+      return 1
+    fi
   fi
   if ! git diff --quiet; then
     NOTE="є непроіндексовані зміни у відстежуваних файлах"
@@ -71,7 +80,10 @@ $(tail -40 <<<"$checks")"
   # errexit is off inside a function called from `if` or `||`, so every step is checked explicitly.
   # -C: a local branch of this name can only be left by an earlier attempt that failed before pushing.
   git switch -C "$br" || return 1
-  git commit -q -F .agent/commit-msg.txt || return 1
+  # fix_run_links.py may have staged a repair even on an already committed branch.
+  if ((committed == 0)) || ! git diff --cached --quiet; then
+    git commit -q -F .agent/commit-msg.txt || return 1
+  fi
   catch_up_with_main
   git push -q -u origin "$br" || return 1
   DELIVERED="$br"

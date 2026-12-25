@@ -294,7 +294,10 @@ def stop_limit(signal_rows: Iterable[Mapping[str, Any]], trades: Iterable[Mappin
 
 
 def _r3(x: float | None) -> str:
-    return "—" if x is None else f"{round(x, 3) + 0.0:+.3f}"  # + 0.0: no "-0.000"
+    """Signed, 3 decimals; the sign comes from the unrounded value, so -0.0003 prints «-0.000», not «+0.000»."""
+    if x is None:
+        return "—"
+    return ("-" if x < 0 else "+") + f"{abs(round(x, 3)):.3f}"
 
 
 def _ymd(ms: Any) -> str:
@@ -302,16 +305,23 @@ def _ymd(ms: Any) -> str:
     return "—" if v is None else datetime.fromtimestamp(v / 1000, UTC).strftime("%Y-%m-%d")
 
 
-def checkpoint_note(closed: Sequence[Mapping[str, Any]], signal_rows: Iterable[Mapping[str, Any]] | None, now_ms: int) -> str | None:
+def checkpoint_note(
+    closed: Sequence[Mapping[str, Any]],
+    signal_rows: Iterable[Mapping[str, Any]] | None,
+    now_ms: int,
+    *,
+    index: Mapping[Key, Sequence[dict[str, Any]]] | None = None,
+) -> str | None:
     """The two rows the audit of 22.12 asked next to every mean demo R (registered in IDEA-20261030-demo-setups-depth,
     «Попередня реєстрація: R у планових одиницях»): the mean without the best trade (as is, on the row's own sample
     ``closed``) and the mean in units of the planned stop (``restate`` over the ``exec_audit`` signal rows, matched trades
     only) with and without its best trade, the median ratio k and the share k < 0.5. ``signal_rows`` None = exec_audit
-    not read: only the «as is» part. Descriptive: it changes neither the sample, n, the mean nor any label. None when
-    ``closed`` is empty."""
+    not read: only the «as is» part. ``index``: ``signal_index(signal_rows, now_ms)`` built once by a caller that writes
+    many notes from the same rows (None = build it here). Descriptive: it changes neither the sample, n, the mean nor
+    any label. None when ``closed`` is empty."""
     if not closed:
         return None
-    idx = signal_index(signal_rows or [], now_ms)
+    idx = index if index is not None else signal_index(signal_rows or [], now_ms)
     rows = [restate(t, idx) for t in closed if _num(t.get("r_multiple")) is not None]
     if not rows:
         return None
@@ -330,7 +340,8 @@ def checkpoint_note(closed: Sequence[Mapping[str, Any]], signal_rows: Iterable[M
         assert s["k_q"] is not None
         text += (
             f": у планових одиницях {_r3(s['mean_r_plan'])}, без найкращої {_r3(s['mean_r_plan_wo_best'])} (як є на них же "
-            f"{_r3(s['mean_r'])}, без найкращої {_r3(s['mean_r_wo_best'])}); k = |вхід − стоп| / |вхід сигналу − стоп сигналу|: "
+            f"{_r3(s['mean_r'])}, без найкращої {_r3(s['mean_r_wo_best'])}; «без найкращої» відкидає найкращу угоду у своєму "
+            "вимірі, тож у планових і як є це можуть бути різні угоди); k = |вхід − стоп| / |вхід сигналу − стоп сигналу|: "
             f"медіана {s['k_q'][0.5]:.2f}, мін {s['k_q'][0.0]:.2f}, k < {RATIO_LOW} — {s['k_low']} ({100 * s['k_low_share']:.0f} %)"
         )
         if s["approx"]:

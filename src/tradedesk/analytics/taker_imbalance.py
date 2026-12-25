@@ -7,7 +7,8 @@ interval. Checked against 1m kline taker volumes of BTCUSDT (2024-03-02..05, 202
 stamped ``ct`` covers ``[ct - 5 min, ct)``; from 2024-03-04 it covers ``[ct, ct + 5 min)``. In both regimes the
 interval ends at the observation time of ``analytics.oi_flush.archive_obs_times``, so "rows observed <= t" never use
 trades at or after ``t``. Those checks are on the first archive version; files Binance reissued in 2026-12 are
-stamped 5 min later from 2024-03-04 on: pass the file's lag from ``oi_flush.stamp_lag`` as ``lag_ms``.
+stamped 5 min later from 2024-03-04 on: functions here take observation times ``obs_ms``, so compute them per file
+with ``oi_flush.archive_obs_times(ct, lag_ms=...)`` using the lag from ``oi_flush.stamp_lag`` (skip an undecided file).
 """
 
 from __future__ import annotations

@@ -1,0 +1,1 @@
+- Savage, архів стрімів, друга партія, крок 2cq: розібрано `a9JCjVDj2ik` (11.04.2025, 3 угоди наживо), `aStXMxfca40` (10.04, 0), `WMSTgHuEifk` (09.04, 5 входів) і `YwQPLXrWGCE` (08.04, 2); нотатки в `docs/library/savage-streams/`, рядки в «Журналі архіву».

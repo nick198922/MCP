@@ -1,0 +1,2 @@
+- Savage, архів стрімів (друга партія), крок 2cy: розібрано стрім `hzGGwcnKLtQ` (05.03.2025), нотатка в `docs/library/savage-streams/`.
+- Пастки кроку дописано до `docs/agents/expertise/quant.md`.

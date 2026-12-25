@@ -1,0 +1,2 @@
+- Savage: архів стрімів, крок 2dh — розібрано №352 (`xoDMg44F99A`, 12.05.2025) і №353 (`w1l3tukvb00`, 09.05.2025); нотатки в `docs/library/savage-streams/`.
+- У `docs/agents/expertise/quant.md` додано `gaps_2dh.py` (пошук пропусків за наявністю нотатки) і пастку з відліком свічок для t0.

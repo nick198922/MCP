@@ -100,6 +100,54 @@ def test_signal_decisions_causal():
     assert x == y == {"a": "score_low", "b": "no_decision"}
 
 
+def _srow(ts, kind, lid, viol, score):
+    return {"ts": ts, "kind": kind, "link_id": lid, "payload": {"violations": viol, "score": score}}
+
+
+def test_score_decisions_rules():
+    rows = [
+        _row(1, "signal", "early"),  # before since_ms: excluded
+        _srow(2, "skipped", "early", ["score 1 < 2"], 1),
+        _row(10, "signal", "a"),
+        _row(11, "sent", "a"),
+        _row(10, "signal", "b"),
+        _srow(11, "skipped", "b", ["score 1 < 2"], 1),  # passed the structural checks, failed on the score only
+        _row(10, "signal", "c"),
+        _srow(11, "refused", "c", ["stop 20.7% from the entry > 10%"], 1),  # structural refusal, score 1 recorded
+        _row(10, "signal", "d"),
+        _srow(11, "skipped", "d", ["already in D (S3)"], 2),
+        _row(10, "signal", "e"),
+        _srow(11, "skipped", "e", ["score 0 < 2"], 0),
+        _row(9, "signal", "f"),  # a repeat signal row inside the window does not move its first time
+        _row(12, "signal", "f"),
+    ]
+    out = sp.score_decisions(rows, 5, 20)
+    assert out == {
+        "a": {"decision": "entered", "score": None, "score_only": False},
+        "b": {"decision": "score_low", "score": 1, "score_only": True},
+        "c": {"decision": "stop_wide", "score": 1, "score_only": False},
+        "d": {"decision": "already_in", "score": 2, "score_only": False},
+        "e": {"decision": "score_low", "score": 0, "score_only": True},
+        "f": {"decision": "no_decision", "score": None, "score_only": False},
+    }
+    assert "f" not in sp.score_decisions(rows, 10, 20)  # first signal row of f is at 9
+
+
+def test_score_decisions_causal():
+    """The result as of t does not change when rows at or after t change."""
+    early = [_row(1, "signal", "a"), _srow(2, "skipped", "a", ["score 1 < 2"], 1), _row(3, "signal", "b")]
+    x = sp.score_decisions(early + [_row(5, "sent", "a"), _row(6, "signal", "z")], 0, 5)
+    y = sp.score_decisions(early + [_srow(7, "refused", "b", ["already in X"], 2)], 0, 5)
+    assert (
+        x
+        == y
+        == {
+            "a": {"decision": "score_low", "score": 1, "score_only": True},
+            "b": {"decision": "no_decision", "score": None, "score_only": False},
+        }
+    )
+
+
 def test_days_to_reach_and_prob_reach():
     assert sp.days_to_reach(30, 6, 0.5) == pytest.approx(48.0)
     assert sp.days_to_reach(30, 31, 0.5) == 0.0

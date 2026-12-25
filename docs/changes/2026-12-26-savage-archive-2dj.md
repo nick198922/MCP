@@ -1,0 +1,2 @@
+- Savage: архів стрімів, крок 2dj — розібрано рядок 203 (`BzZBGPkUnu4`, №208, 30.01.2026): угод наживо 0, чотири позиції до запису, в ефірі лише БУ залишку BTC; нотатка `docs/library/savage-streams/2026-01-30-BzZBGPkUnu4.md`, рядок у «Журналі архіву».
+- У `docs/agents/expertise/quant.md` додано пастки кроку: CoinGlass Legend як якір t0 (OHLC 5m-бару перпа + відлік), ліміт Instagram «час времени», віджет PnL Binance, що не сходиться з міткою входу.

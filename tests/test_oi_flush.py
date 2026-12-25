@@ -23,6 +23,7 @@ from tradedesk.analytics.oi_flush import (
     cluster_se_diff,
     cluster_se_mean,
     effective_cluster_sd,
+    file_obs_times,
     mde,
     observation_times,
     oi_at,
@@ -218,6 +219,23 @@ def test_stamp_lag_undecided_and_edge_rows() -> None:
     assert split["votes"] == {0: 1, OBS_LAG_MS: 1} and split["lag_ms"] is None  # 50 % < min_share
     with pytest.raises(ValueError):
         stamp_lag(c, [1.0] * 4, [1.0] * 4, ko, kc, lags_ms=())
+
+
+def test_file_obs_times_skips_an_undecided_file() -> None:
+    """Review 24.12, remark 1: an undecided ``stamp_lag`` passed as ``archive_obs_times(lag_ms=None)`` silently applies
+    the first-version rule (5 min late on a reissued file); ``file_obs_times`` returns None for it instead."""
+    fx = _reissue()
+    a = np.array(fx["metrics_reissued"], dtype=float)
+    few = _lag(fx["metrics_reissued"][:10], fx["k1m"])
+    assert few["lag_ms"] is None
+    assert file_obs_times(a[:, 0], few) is None
+    # the trap this guards against: the same None into archive_obs_times shifts post-switch rows by 5 min
+    assert archive_obs_times(a[:, 0], lag_ms=few["lag_ms"]).tolist() == (a[:, 0].astype(np.int64) + OBS_LAG_MS).tolist()
+    decided = _lag(fx["metrics_reissued"], fx["k1m"])
+    assert file_obs_times(a[:, 0], decided).tolist() == archive_obs_times(a[:, 0], lag_ms=0).tolist()
+    old = _lag(fx["metrics_old"], fx["k1m"])
+    b = np.array(fx["metrics_old"], dtype=float)
+    assert file_obs_times(b[:, 0], old).tolist() == archive_obs_times(b[:, 0], lag_ms=OBS_LAG_MS).tolist()
 
 
 def test_basket_boundaries() -> None:

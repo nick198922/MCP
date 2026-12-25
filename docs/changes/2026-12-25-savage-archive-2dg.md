@@ -1,0 +1,1 @@
+- Savage, архів стрімів, крок 2dg: розібрано стрім `qDplKPRmT6w` (19.02.2025), 6 угод наживо; нотатка в `docs/library/savage-streams/`.

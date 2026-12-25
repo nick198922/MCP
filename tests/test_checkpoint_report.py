@@ -205,6 +205,22 @@ def test_demo_row_notes_r_in_planned_stop_units():
     assert "exec_audit не прочитано" in pnote and "без найкращої угоди -0.200" in pnote
     assert (with_sig["n"], with_sig["metric"], with_sig["verdict"]) == (plain["n"], plain["metric"], plain["verdict"])
     assert not any(x.startswith("R у планових") for x in cp.demo_forward(s38, [], NOW, sigs)[0]["notes"])
+    assert "у своєму вимірі" in note  # review 23.12, remark 3: «без найкращої» drops the best of its own measure
+    # review 23.12, remark 2: demo_forwards parses the signal rows once for all setups, with the same rows out
+    calls = []
+    real = cp.planned_r.signal_index
+
+    def counting(rows_, now_ms):
+        calls.append(now_ms)
+        return real(rows_, now_ms)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cp.planned_r, "signal_index", counting)
+        once = cp.demo_forwards(rows, NOW, sigs)
+    assert len(calls) == 1
+    per_setup = [r for spec in cp.DEMO for r in cp.demo_forward(spec, rows, NOW, sigs)]
+    assert once == per_setup
+    assert cp.demo_forwards(rows, NOW) == [r for spec in cp.DEMO for r in cp.demo_forward(spec, rows, NOW)]
 
 
 def test_demo_row_ci_note_counts_trades_without_signal_ts():
@@ -1475,6 +1491,20 @@ def test_script_loads_exec_audit_signals_for_the_planned_units_note(tmp_path):
     assert len(inp["demo_signals"]) == 1  # the row after NOW is not read
     text = cp.render(cp.build(inp, NOW))
     assert "зіставлено з сигналом 1 з 31" in text  # s3-0 filled at the planned entry: k 1
+
+
+def test_script_without_exec_audit_table_says_the_planned_units_were_not_read(tmp_path):
+    """Review 23.12, remark 1: a database without ``exec_audit`` gives ``demo_signals`` None and the note says so."""
+    db = _db(tmp_path)
+    con = sqlite3.connect(db)
+    con.execute("DROP TRIGGER IF EXISTS exec_audit_no_delete")
+    con.execute("DROP TABLE exec_audit")
+    con.commit()
+    con.close()
+    inp = script.load_inputs(db, NOW)
+    assert inp["demo_signals"] is None
+    text = cp.render(cp.build(inp, NOW))
+    assert "exec_audit не прочитано" in text and "зіставлено з сигналом" not in text
 
 
 def test_script_reads_the_fixture_read_only_and_writes_out(tmp_path):

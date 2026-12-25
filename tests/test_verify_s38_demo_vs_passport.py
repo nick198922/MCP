@@ -167,6 +167,8 @@ def test_planned_stop_units_under_the_main_row(tmp_path, migrated_db, offline):
     wo = sorted(allr)[:-1]
     assert f"як є {statistics.fmean(allr):+.3f}, без найкращої угоди {statistics.fmean(wo):+.3f}" in note
     assert "зіставлено з сигналом 1 з 15" in note and "k < 0.5 — 1 (100 %)" in note
+    # MID1: pnl 20 / (qty 1 · (7.5 + 0.00055 · 207.5)) ≈ 2.627 from pnl_usd / qty, not the R · k fallback
+    assert ": у планових одиницях +2.627," in note and "без pnl_usd" not in note
     assert "вибірку, n, середній R і вердикт не змінено" in note
     assert "n 15," in lines[i]
 

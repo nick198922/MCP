@@ -289,13 +289,18 @@ def signal_day_note(closed: Sequence[Mapping[str, Any]], now_ms: int) -> str:
 
 
 def demo_forward(
-    spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int, signals: Sequence[Mapping[str, Any]] | None = None
+    spec: DemoSpec,
+    trades: Sequence[Mapping[str, Any]],
+    now_ms: int,
+    signals: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    signal_idx: Mapping[planned_r.Key, Sequence[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Rows of one demo setup: mean demo R (``r_multiple``: venue P&L with fees / risk from the fill) of the closed
     trades of its current version against the band of the largest n' <= n; for a limit setup also the fill share.
     ``signals``: the ``exec_audit`` rows of kind 'signal' for the note «R у планових одиницях» (``planned_r.
     checkpoint_note``, audit 22.12); None = not read, the note then has the «without the best trade» part only.
-    With ``signal_from`` (S28) the sample is the current version's trades whose signal is from that moment; earlier ones
+    ``signal_idx``: ``planned_r.signal_index(signals, now_ms)`` prebuilt by ``demo_forwards`` (None = built here). With ``signal_from`` (S28) the sample is the current version's trades whose signal is from that moment; earlier ones
     and ones without ``signal_ts`` stay out of every number of both rows and are named in a note (item 507).
     The ``orphaned`` trades of the current version (filled by ``now_ms``, no R) stay out of the sample; a note shows
     the mean and the label with each of them closed at its stop (``ORPHAN_STOP_R``), so an «узгоджується» resting on them
@@ -368,7 +373,7 @@ def demo_forward(
         )
     if n:
         notes.append(signal_day_note(closed, now_ms))
-    if planned := planned_r.checkpoint_note(closed, signals, now_ms):
+    if planned := planned_r.checkpoint_note(closed, signals, now_ms, index=signal_idx):
         notes.append(planned)
     # dated by the fill, a row without it by its signal bar (as the report's orphan note)
     at = [
@@ -1827,10 +1832,11 @@ def demo_forwards(
     trades: Sequence[Mapping[str, Any]], now_ms: int, signals: Sequence[Mapping[str, Any]] | None = None
 ) -> list[dict[str, Any]]:
     """The demo rows of the report: ``demo_forward`` of every setup of ``DEMO``, in that order (limit setups add their
-    fill-share row after their R row); ``signals`` as in ``demo_forward``."""
+    fill-share row after their R row); ``signals`` as in ``demo_forward``, indexed once for all setups."""
+    idx = None if signals is None else planned_r.signal_index(signals, now_ms)
     out: list[dict[str, Any]] = []
     for spec in DEMO:
-        out += demo_forward(spec, trades, now_ms, signals)
+        out += demo_forward(spec, trades, now_ms, signals, signal_idx=idx)
     return out
 
 

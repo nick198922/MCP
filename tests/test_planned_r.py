@@ -211,3 +211,12 @@ def test_checkpoint_note_ignores_signal_rows_after_now():
     before = pr.checkpoint_note(trades, sigs, NOW)
     late = sigs + [sig_row(entry=5.0, stop=6.0, ts=NOW + 1), sig_row(symbol="ETH/USDT:USDT", ts=NOW + 1)]
     assert pr.checkpoint_note(trades, late, NOW) == before
+
+
+def test_r3_keeps_the_sign_of_small_negatives():
+    """Review 24.12 (S12 / S38 reconciliations), remark 2: the sign comes from the unrounded value."""
+    assert pr._r3(-0.0003) == "-0.000"
+    assert pr._r3(0.0003) == "+0.000"
+    assert pr._r3(0.0) == "+0.000" and pr._r3(-0.0) == "+0.000"
+    assert pr._r3(-1.2346) == "-1.235"
+    assert pr._r3(2.6274) == "+2.627" and pr._r3(-0.2) == "-0.200" and pr._r3(None) == "—"

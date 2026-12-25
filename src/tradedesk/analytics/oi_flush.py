@@ -21,7 +21,7 @@ versions apart; ``stamp_lag`` measures the lag of one file from its own rows aga
 from __future__ import annotations
 
 import math
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -46,11 +46,23 @@ def archive_obs_times(
     That two-regime rule is the FIRST archive version. ``lag_ms``: the stamp lag measured for the file the rows come
     from (``stamp_lag``; 0 for a reissued file); every row is then observed at ``create_time + lag_ms`` and
     ``switch_ms`` is ignored. Rows of files with different lags need separate calls. The result stays sorted (rows
-    before the switch end at 23:55 of the last old day, observed then; the first new row 00:00 is observed at 00:05)."""
+    before the switch end at 23:55 of the last old day, observed then; the first new row 00:00 is observed at 00:05).
+
+    WARNING: ``lag_ms=None`` means "first archive version", not "lag unknown". An undecided ``stamp_lag`` result
+    (``lag_ms`` None) passed here silently applies the first-version rule, which on a reissued file observes every row
+    from the switch on 5 min late. Use ``file_obs_times`` with the ``stamp_lag`` result instead: it returns None then."""
     if lag_ms is not None:
         return observation_times(create_ms, lag_ms)
     c = np.asarray(create_ms, dtype=np.int64)
     return c + np.where(c >= switch_ms, OBS_LAG_MS, 0).astype(np.int64)
+
+
+def file_obs_times(create_ms: Sequence[float] | np.ndarray, lag: Mapping[str, Any]) -> np.ndarray | None:
+    """Observation times of the rows of ONE archive ``metrics`` file from that file's own ``stamp_lag`` result:
+    ``create_time + lag["lag_ms"]``; None when the lag is undecided (skip the file or check it by hand). Unlike
+    ``archive_obs_times(lag_ms=None)`` it never falls back to the first-version rule."""
+    lag_ms = lag.get("lag_ms")
+    return None if lag_ms is None else observation_times(create_ms, int(lag_ms))
 
 
 def stamp_lag(
@@ -74,7 +86,8 @@ def stamp_lag(
 
     Returns ``{"lag_ms", "votes" {lag: rows}, "n_votes", "share"}``: ``lag_ms`` is the winner when at least
     ``min_votes`` rows voted and its share is at least ``min_share``, else None (undecided: do not guess, skip the
-    file or check it by hand). Measured 2026-12-24 on 10 750 cached files (5 375 days downloaded both 2026-10-24
+    file or check it by hand; never pass that None on as ``archive_obs_times(lag_ms=None)``, which means "first
+    version", use ``file_obs_times``). Measured 2026-12-24 on 10 750 cached files (5 375 days downloaded both 2026-10-24
     and 2026-12-22, 2021-12 .. 2026-09): first-version files after 2024-03-04 gave a lag-0 share 0.02-0.15 (1st-99th
     percentile), reissued files 0.85-0.99, files before 2024-03-04 0.83-0.98; at least 85 votes per file, none
     undecided or misclassified at the defaults. A day without price moves gives few decisive votes."""

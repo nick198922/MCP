@@ -1,0 +1,2 @@
+- Savage: архів стрімів, крок 2ci — розібрано №341–343, нотатки в `docs/library/savage-streams/`, рядки журналу архіву.
+- `docs/agents/expertise/quant.md`: нові пастки кроку 2ci.

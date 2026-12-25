@@ -27,6 +27,7 @@ __all__ = [
     "prob_reach",
     "reason_category",
     "signal_decisions",
+    "score_decisions",
 ]
 
 # (category, regex on one guard / demo violation string), first match wins; texts of ``execution/guard.py`` and
@@ -83,6 +84,36 @@ def signal_decisions(rows: Sequence[dict], until_ms: int) -> dict[str, str]:
             keep = [c for c in cats if c != "decided"] or cats or ["other"]
             first[lid] = keep[0]
     return {lid: "entered" if lid in sent else first.get(lid, "no_decision") for lid in seen}
+
+
+def score_decisions(rows: Sequence[dict], since_ms: int, until_ms: int) -> dict[str, dict]:
+    """Per evaluated signal whose first ``signal`` row has ``since_ms <= ts < until_ms``: its decision
+    (``signal_decisions`` on rows with ``ts < until_ms``), the ``score`` of its first ``refused`` / ``skipped`` row
+    (``None`` when absent, e.g. an entered signal) and ``score_only``: True when that first row is ``skipped`` and every
+    violation is a score floor (``score k < m``), i.e. the signal passed the structural checks and failed on the score
+    alone. Rows at or after ``until_ms`` are ignored, so the result as of a time does not depend on later rows."""
+    dec = signal_decisions(rows, until_ms)
+    first_sig: dict[str, int] = {}
+    first_dec: dict[str, dict] = {}
+    for r in sorted((r for r in rows if int(r["ts"]) < until_ms), key=lambda r: int(r["ts"])):
+        lid, kind = r.get("link_id"), r.get("kind")
+        if not lid:
+            continue
+        if kind == "signal":
+            first_sig.setdefault(lid, int(r["ts"]))
+        elif kind in ("refused", "skipped"):
+            first_dec.setdefault(lid, r)
+    out: dict[str, dict] = {}
+    for lid, cat in dec.items():
+        if not since_ms <= first_sig[lid] < until_ms:
+            continue
+        r = first_dec.get(lid)
+        p = (r.get("payload") or {}) if r else {}
+        sc = p.get("score")
+        vs = [str(v) for v in p.get("violations") or []]
+        score_only = bool(r) and r.get("kind") == "skipped" and bool(vs) and all(reason_category(v) == "score_low" for v in vs)
+        out[lid] = {"decision": cat, "score": None if sc is None else int(sc), "score_only": score_only}
+    return out
 
 
 def weekly_counts(t_ms: Sequence[int], start_ms: int, n_weeks: int) -> list[int]:

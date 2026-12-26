@@ -28,8 +28,8 @@ uGfHhgzlCqU,1,be_partfix,applied,,,,"red axis label 42,855.5 (entry + 13) - the 
 uGfHhgzlCqU,1,nyse_window,violated,,148,156,entry 16:58-17:06 UTC; NYSE 14:30 UTC (+148 min)
 uGfHhgzlCqU,0,direction,applied,before,,,'Таргет там на midnight' [11:30] - said for the long plan early in the stream
 uGfHhgzlCqU,0,zone_pd,unknown,,,,
-uGfHhgzlCqU,0,level_block,violated,before,,,"his levels 42.5k / 42k named before; entry 42,786.4 at 16:49 with neither touched (Binance 16:49 low 42,746.5) - a price fact before the fill; his own words '...не коснулись 500... очень смущает' [2:19:10 = 16:50:19] are after"
-uGfHhgzlCqU,0,trigger,violated,before,,,"stated rule: break of the block + hold above 43k or tap 42.5k/42k; neither before the 16:49 entry (Binance 16:49 range 42,746.5-42,968.0) - a price fact before the fill"
+uGfHhgzlCqU,0,level_block,violated,after,,,"his levels 42.5k / 42k named before; entry 42,786.4 at 16:49 with neither touched (Binance 16:49 low 42,746.5); his own words about it '...не коснулись 500... очень смущает' [2:19:10 = 16:50:19] are after the fill, so said=after (the price fact before the fill counts only in the post hoc PRICE_FACT_SAID_POST_HOC variant)"
+uGfHhgzlCqU,0,trigger,violated,after,,,"stated rule: break of the block + hold above 43k or tap 42.5k/42k; neither before the 16:49 entry (Binance 16:49 range 42,746.5-42,968.0); his words about the miss '...не коснулись 500... очень смущает' [2:19:10 = 16:50:19] are after the fill, so said=after (price fact before the fill: post hoc variant only)"
 uGfHhgzlCqU,0,stop_size,applied,,0.0066,0.0066,"42,502.6 = 19.4 under the session low 42,522.0; risk 283.8 = 0.66 %"
 uGfHhgzlCqU,0,stop_place,applied,,,,"42,502.6 = 19.4 under the session low 42,522.0; risk 283.8 = 0.66 %"
 uGfHhgzlCqU,0,target_rr,unknown,,,,only 'midnight' named (main target); first target not read

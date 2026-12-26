@@ -1138,13 +1138,25 @@ LABEL_VALUES = ("applied", "violated", "unknown")
 # 'after' = told after the fill (self-report); an applied label said after counts as unknown in the
 # strict shares, any label said after counts as unknown in the symmetric shares.
 # at_entry = said within the entry's one-minute candle AND describing the market in the present
-# tense; past tense about his own fill ('I tapped it') = after. For a price fact from our notes
-# (a level not touched, no hold on the 1m) 'said' is the time of that fact. Required for applied
+# tense; past tense about his own fill ('I tapped it') = after. 'said' follows his words only;
+# a price fact from our notes (a level not touched, no hold on the 1m) does not set it (that
+# reading is the post hoc PRICE_FACT_SAID_POST_HOC variant below). Required for applied
 # and (since the batch 2 fix round) violated labels of these rules. The batch 2 registration
 # draft widened at_entry to 'a just finished action on the tape'; that wording was never in this
 # definition and was dropped in the fix round (no label rests on it).
 SAID_VALUES = ("", "before", "at_entry", "after")
 SAID_RULES = ("direction", "level_block", "trigger")
+# Post hoc (chosen after the batch 2 counts, exploratory, never the headline): rows where the rule /
+# level was named before the entry and a price fact before the fill shows whether it held, so
+# 'said' is read as 'before' instead of his words. Partial: the five rows found in the batch 2
+# fix round and review; the other applied/after level_block / trigger rows were not re-read.
+PRICE_FACT_SAID_POST_HOC: dict[tuple[str, int, str], str] = {
+    ("uGfHhgzlCqU", 0, "level_block"): "before",  # 42.5k / 42k untouched by the 16:49 fill
+    ("uGfHhgzlCqU", 0, "trigger"): "before",  # no hold above 43k, no tap before the 16:49 fill
+    ("IesljJ-9rzg", 2, "level_block"): "before",  # 75 000 wall named 19:48-21:50, fill at 75k [32:02]
+    ("o8zSPHDr4Uc", 0, "level_block"): "before",  # 86 500 named [25:28], fill on its break
+    ("a6gwGI6wJL8", 1, "trigger"): "before",  # 'close above' named [07:59], fill ~13:50 on the close
+}
 LABEL_REQUIRED_COLUMNS = ("stream", "i", "rule", "label", "evidence")
 LABEL_RULES: tuple[tuple[str, str], ...] = (
     (
@@ -1340,6 +1352,13 @@ def symmetric_label(r: dict) -> str:
     return r["label"]
 
 
+def price_fact_label(r: dict, overrides: dict[tuple[str, int, str], str] | None = None) -> str:
+    """Post hoc variant of symmetric_label: 'said' replaced from overrides (default PRICE_FACT_SAID_POST_HOC)."""
+    ov = PRICE_FACT_SAID_POST_HOC if overrides is None else overrides
+    said = ov.get((r["stream"], r["i"], r["rule"]), r["said"])
+    return symmetric_label(r | {"said": said})
+
+
 def label_shares(labels: list[dict], outcomes: dict[tuple[str, int], str] | None = None) -> dict:
     """Per rule: applied / violated / unknown counts and the share applied among known labels.
 
@@ -1359,6 +1378,7 @@ def label_shares(labels: list[dict], outcomes: dict[tuple[str, int], str] | None
         if rule in SAID_RULES:
             block["lenient"] = _share_block([(r["stream"], r["label"]) for r in rows])
             block["symmetric"] = _share_block([(r["stream"], symmetric_label(r)) for r in rows])
+            block["symmetric_price_fact_post_hoc"] = _share_block([(r["stream"], price_fact_label(r)) for r in rows])
             block["applied_said_after"] = sum(r["label"] == "applied" and r["said"] == "after" for r in rows)
             block["violated_said_after"] = sum(r["label"] == "violated" and r["said"] == "after" for r in rows)
         if outcomes is not None:
@@ -1631,6 +1651,12 @@ def _print_labels(res: dict) -> None:
                 f"    symmetric (any post-entry words = unknown, {b['violated_said_after']} violated said after): "
                 f"{sy['applied']}/{sy['violated']}/{sy['unknown']}  {sy['share_applied_of_known']}  {sy['wilson95']}  {sy['cluster95']}"
             )
+        if "symmetric_price_fact_post_hoc" in b:
+            pf = b["symmetric_price_fact_post_hoc"]
+            print(
+                f"    POST HOC symmetric + price-fact said (partial, {len(PRICE_FACT_SAID_POST_HOC)} rows): "
+                f"{pf['applied']}/{pf['violated']}/{pf['unknown']}  {pf['share_applied_of_known']}  {pf['wilson95']}  {pf['cluster95']}"
+            )
         if "lenient" in b:
             le = b["lenient"]
             print(
@@ -1650,10 +1676,12 @@ def _print_labels(res: dict) -> None:
     for name, sub in lab.get("by_file", {}).items():
         print(f"  by file {name}: trades={sub['n_trades']} streams={sub['n_streams']}")
         for rule, b in sub["rules"].items():
-            le, sy = b.get("lenient"), b.get("symmetric")
+            le, sy, pf = b.get("lenient"), b.get("symmetric"), b.get("symmetric_price_fact_post_hoc")
             extra = f"  lenient {le['applied']}/{le['violated']}/{le['unknown']} {le['share_applied_of_known']}" if le else ""
             if sy:
                 extra += f"  symmetric {sy['applied']}/{sy['violated']}/{sy['unknown']} {sy['share_applied_of_known']} c{sy['cluster95']}"
+            if pf:
+                extra += f"  post_hoc_price_fact {pf['applied']}/{pf['violated']}/{pf['unknown']} {pf['share_applied_of_known']}"
             print(
                 f"    {rule:12s} {b['applied']:3d}/{b['violated']:2d}/{b['unknown']:2d}  {b['share_applied_of_known']}  "
                 f"w{b['wilson95']}  c{b['cluster95']}{extra}"

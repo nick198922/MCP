@@ -762,9 +762,18 @@ def test_real_labels_batch1_shape():
         "nyse_window": (22, 16, 2),
     }
     assert (res["trigger"]["lenient"]["applied"], res["level_block"]["lenient"]["applied"]) == (12, 13)
-    # 'said' filled in the batch 2 fix round: 2 of the 6 trigger violations rest on post-entry words.
+    # 'said' filled in the batch 2 fix round, by his words only (review B batch 2, Б1 option (б)):
+    # 3 of the 6 trigger violations and the 1 level violation rest on post-entry words.
     sym = {k: (res[k]["symmetric"]["applied"], res[k]["symmetric"]["violated"]) for k in rr.SAID_RULES}
-    assert sym == {"direction": (3, 0), "level_block": (7, 1), "trigger": (5, 4)}
+    assert sym == {"direction": (3, 0), "level_block": (7, 0), "trigger": (5, 3)}
+    by = {(r["stream"], r["i"], r["rule"]): r for r in labels}
+    assert by[("uGfHhgzlCqU", 0, "level_block")]["said"] == by[("uGfHhgzlCqU", 0, "trigger")]["said"] == "after"
+    assert by[("uGfHhgzlCqU", 2, "trigger")]["said"] == "before"  # rule said [2:38:09], trade 3 a minute later
+    # Post hoc price-fact variant (exploratory): uGfHhgzlCqU #0 back to before, IesljJ-9rzg #2 level applied.
+    pf = {
+        k: (res[k]["symmetric_price_fact_post_hoc"]["applied"], res[k]["symmetric_price_fact_post_hoc"]["violated"]) for k in rr.SAID_RULES
+    }
+    assert pf == {"direction": (3, 0), "level_block": (8, 1), "trigger": (5, 4)}
 
 
 def test_real_labels_batch2_shape():
@@ -802,7 +811,24 @@ def test_real_labels_batch2_shape():
     assert by[("vUpUdROpbjU", 0, "level_block")]["said"] == "after"
     pooled_res = rr.label_shares(pooled)["rules"]["trigger"]
     assert (pooled_res["applied"], pooled_res["violated"]) == (6, 12)
-    assert (pooled_res["symmetric"]["applied"], pooled_res["symmetric"]["violated"]) == (6, 5)
+    assert (pooled_res["symmetric"]["applied"], pooled_res["symmetric"]["violated"]) == (6, 4)
+    assert pooled_res["symmetric"]["share_applied_of_known"] == 0.6
+    pf = pooled_res["symmetric_price_fact_post_hoc"]
+    assert (pf["applied"], pf["violated"], pf["share_applied_of_known"]) == (7, 5, 0.583)
+    pooled_lb = rr.label_shares(pooled)["rules"]["level_block"]
+    assert (pooled_lb["symmetric"]["applied"], pooled_lb["symmetric"]["violated"]) == (12, 0)
+    assert (pooled_lb["symmetric_price_fact_post_hoc"]["applied"], pooled_lb["symmetric_price_fact_post_hoc"]["violated"]) == (14, 1)
+    # Every post hoc override points at an existing known label row.
+    keys = {(r["stream"], r["i"], r["rule"]): r for r in pooled}
+    assert all(k in keys and keys[k]["label"] != "unknown" for k in rr.PRICE_FACT_SAID_POST_HOC)
+
+
+def test_price_fact_label_overrides_only_listed_rows():
+    r = {"stream": "s", "i": 0, "rule": "trigger", "label": "violated", "said": "after"}
+    assert rr.symmetric_label(r) == "unknown"
+    assert rr.price_fact_label(r, {("s", 0, "trigger"): "before"}) == "violated"
+    assert rr.price_fact_label(r, {("s", 1, "trigger"): "before"}) == "unknown"
+    assert rr.price_fact_label(r | {"rule": "stop_size"}, {}) == "violated"
 
 
 def test_merge_label_files_rejects_trade_in_two_batches():

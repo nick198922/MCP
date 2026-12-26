@@ -1,0 +1,361 @@
+stream,i,rule,label,said,x_lo,x_hi,evidence
+4GM0DF6NxCI,2,direction,unknown,,,,
+4GM0DF6NxCI,2,zone_pd,unknown,,,,
+4GM0DF6NxCI,2,level_block,unknown,,,,
+4GM0DF6NxCI,2,trigger,unknown,,,,"'Попытка три, попытка четыре' [31:31] - no trigger named"
+4GM0DF6NxCI,2,stop_size,unknown,,,,"stop null in notes (tool box to ≈82,7xx is a reading)"
+4GM0DF6NxCI,2,stop_place,unknown,,,,
+4GM0DF6NxCI,2,target_rr,unknown,,,,
+4GM0DF6NxCI,2,be_partfix,unknown,,,,"'Не, тут я вышел' [47:02] at ≈-0.1R before any impulse"
+4GM0DF6NxCI,2,nyse_window,applied,,35,36,entry ≈14:05-14:06 UTC; NYSE 13:30 UTC (+35 min)
+4GM0DF6NxCI,1,direction,unknown,,,,
+4GM0DF6NxCI,1,zone_pd,unknown,,,,
+4GM0DF6NxCI,1,level_block,unknown,,,,
+4GM0DF6NxCI,1,trigger,unknown,,,,"'Ну, тут можно и перезаходик' [18:28] - no trigger named"
+4GM0DF6NxCI,1,stop_size,applied,,0.0071,0.0072,"entry 83,095.30 (card), stop ≈82,50x (tool bottom), 1R ≈586-595 = 0.71-0.72 %"
+4GM0DF6NxCI,1,stop_place,applied,,,,his annotation 'тут стоп' under the 13:48 low
+4GM0DF6NxCI,1,target_rr,violated,,1.68,1.73,"'Target 1' green axis label ≈84,107 = ≈+1.7R (1R 586-595)"
+4GM0DF6NxCI,1,be_partfix,applied,,,,"'пока эту позицию защитил. Выход в безубыток' [26:42] after MFE ≈+0.44R; BE 83,132.9 = entry + fee"
+4GM0DF6NxCI,1,nyse_window,applied,,20,23,entry ≈13:50-13:53 UTC; NYSE 13:30 UTC (+20..+23 min)
+o8zSPHDr4Uc,0,direction,applied,before,,,"plan before the entry: zones for a short - sweep of yesterday's high, PDH / 87k [25:28]; entry ≈15:19-15:22 UTC (≈33-36 min of the video; [39:07] is only the tool frame)"
+o8zSPHDr4Uc,0,zone_pd,unknown,,,,
+o8zSPHDr4Uc,0,level_block,applied,after,,,"'когда мы пробили этот уровень 86 500, я сразу же в пробой этого уровня и зашёл' [43:43] - said after the fill"
+o8zSPHDr4Uc,0,trigger,violated,after,,,"'я сразу же в пробой этого уровня и зашёл' [43:43] - entry on the break, no hold / retest (said after)"
+o8zSPHDr4Uc,0,stop_size,applied,,0.0021,0.0022,tool 'Стоп 187.8 (0.217%)' (39:07)
+o8zSPHDr4Uc,0,stop_place,unknown,,,,"stop = entry + 187.8 with the entry read from blurry labels ≈86,50x / 86,47x -> 86,658-86,698 vs the day high 86,664.9: the range spans inside / within 0.01 % / outside (fix round, review B batch 2)"
+o8zSPHDr4Uc,0,target_rr,violated,,1.65,1.84,"Target 1 ≈86,15x-86,18x = 310-345 USD / 1R 187.8 = 1.65-1.84R; 75 % fixed there [1:01:00]"
+o8zSPHDr4Uc,0,be_partfix,applied,,,,'Я без убыток. таргет.' [38:44]; 'зафиксировал на первом таргете 75 %' [1:01:00]
+o8zSPHDr4Uc,0,nyse_window,violated,,109,112,entry ≈15:19-15:22 UTC; NYSE 13:30 UTC (+109..+112 min)
+LRLmM9rmcow,1,direction,unknown,,,,
+LRLmM9rmcow,1,zone_pd,unknown,,,,
+LRLmM9rmcow,1,level_block,unknown,,,,plan 'в области этого ФВГ' [3:12:30] ≈16:47:50 vs fill 16:47-16:50: order not resolved
+LRLmM9rmcow,1,trigger,unknown,,,,'добор над закрепом' [3:12:30] is a conditional plan for an add
+LRLmM9rmcow,1,stop_size,applied,,0.0022,0.003,"stop ≈84,93x (±30, tool box edge) vs entry 85,153.6 = 0.22-0.30 % (low confidence)"
+LRLmM9rmcow,1,stop_place,unknown,,,,
+LRLmM9rmcow,1,target_rr,applied,,1.2,1.5,"'partial 85-90 % at 1:1.2-1:1.5' [3:21:14-3:22:15] (said after the fill; tool top ≈85,71x not used)"
+LRLmM9rmcow,1,be_partfix,applied,,,,'комиссия ... 126 ... Безубыток. Это здесь 85179' [3:19:02] ≈16:54
+LRLmM9rmcow,1,nyse_window,violated,,197,200,entry ≈16:47-16:50 UTC; NYSE 13:30 UTC (+197..+200 min)
+LRLmM9rmcow,0,direction,unknown,,,,
+LRLmM9rmcow,0,zone_pd,unknown,,,,
+LRLmM9rmcow,0,level_block,unknown,,,,
+LRLmM9rmcow,0,trigger,unknown,,,,
+LRLmM9rmcow,0,stop_size,applied,,0.0037,0.0039,"entry 86,090.8 (card), stop 85,752.2 (tool 'Стоп 320.9 (0.373%)') = 0.37-0.39 %"
+LRLmM9rmcow,0,stop_place,applied,,,,'Стоп-лосс за манипуляцию' [11:46]
+LRLmM9rmcow,0,target_rr,applied,,1.15,1.21,"tool target 86,442.5 R:R 1.15; spoken partial at 86,500 = 1.21R [21:06-23:11]"
+LRLmM9rmcow,0,be_partfix,applied,,,,"BE 86,116.5 '86 116 плюс 51 доллар ... Безубыток' [13:51]; 'Зафиксируем большую часть позиции' [32:23-33:26]"
+LRLmM9rmcow,0,nyse_window,applied,,17,18,entry ≈13:47:00-13:47:40 UTC; NYSE 13:30 UTC (+17 min)
+O7KejZPX1ws,2,direction,unknown,,,,
+O7KejZPX1ws,2,zone_pd,unknown,,,,
+O7KejZPX1ws,2,level_block,unknown,,,,
+O7KejZPX1ws,2,trigger,unknown,,,,"'биточек я добрал вот здесь ещё по минутки' [54:34] - add, no trigger named"
+O7KejZPX1ws,2,stop_size,unknown,,,,
+O7KejZPX1ws,2,stop_place,unknown,,,,
+O7KejZPX1ws,2,target_rr,unknown,,,,
+O7KejZPX1ws,2,be_partfix,unknown,,,,
+O7KejZPX1ws,2,nyse_window,violated,,130,132,entry ~15:40-15:42 UTC; NYSE 13:30 UTC (+130..+132 min)
+Kui0Ugu_86Y,3,direction,unknown,,,,
+Kui0Ugu_86Y,3,zone_pd,unknown,,,,
+Kui0Ugu_86Y,3,level_block,unknown,,,,"'Тут цеплайчик у нас в виде этих зон' [56:21] - entry time and price null, order vs words not known"
+Kui0Ugu_86Y,3,trigger,unknown,,,,
+Kui0Ugu_86Y,3,stop_size,unknown,,,,
+Kui0Ugu_86Y,3,stop_place,unknown,,,,
+Kui0Ugu_86Y,3,target_rr,unknown,,,,
+Kui0Ugu_86Y,3,be_partfix,unknown,,,,'ещё нет безубытка. Позиция ещё открыта' [1:33:43]
+Kui0Ugu_86Y,3,nyse_window,unknown,,,,entry_time_utc null
+Kui0Ugu_86Y,2,direction,unknown,,,,
+Kui0Ugu_86Y,2,zone_pd,unknown,,,,
+Kui0Ugu_86Y,2,level_block,applied,before,,,"'Перезах от 78' [46:23] ≈15:24:51, before the fill 15:26:41 at 78,208 after the 15:24 low 78,020"
+Kui0Ugu_86Y,2,trigger,unknown,,,,
+Kui0Ugu_86Y,2,stop_size,unknown,,,,stop null (tool red zone not readable)
+Kui0Ugu_86Y,2,stop_place,unknown,,,,
+Kui0Ugu_86Y,2,target_rr,unknown,,,,"only the tool top 'fix 90%' ≈78,699; stop not read"
+Kui0Ugu_86Y,2,be_partfix,applied,,,,"'ещё один безубыточек по байбиту' [1:32:43]; red sell-stop 78,216.4 with a drawn 'be' line"
+Kui0Ugu_86Y,2,nyse_window,violated,,116.7,116.7,entry 15:26:41 UTC (TradeLocker card); NYSE 13:30 UTC (+117 min)
+tPOGDVJDTWY,2,direction,unknown,,,,
+tPOGDVJDTWY,2,zone_pd,unknown,,,,
+tPOGDVJDTWY,2,level_block,unknown,,,,
+tPOGDVJDTWY,2,trigger,unknown,,,,
+tPOGDVJDTWY,2,stop_size,unknown,,,,"stop null on Bybit ('probably the tool stop, not visible')"
+tPOGDVJDTWY,2,stop_place,unknown,,,,
+tPOGDVJDTWY,2,target_rr,unknown,,,,"only the tool target 78,481.6"
+tPOGDVJDTWY,2,be_partfix,unknown,,,,"partial (625.77 USDT realized, ≈0.47 BTC left) - share of the position null; BE null"
+tPOGDVJDTWY,2,nyse_window,applied,,20,33,average entry ≈13:50-14:03 UTC; NYSE 13:30 UTC (+20..+33 min)
+tPOGDVJDTWY,1,direction,unknown,,,,
+tPOGDVJDTWY,1,zone_pd,unknown,,,,
+tPOGDVJDTWY,1,level_block,unknown,,,,
+tPOGDVJDTWY,1,trigger,unknown,,,,
+tPOGDVJDTWY,1,stop_size,unknown,,,,stop null
+tPOGDVJDTWY,1,stop_place,unknown,,,,
+tPOGDVJDTWY,1,target_rr,applied,,1.0,1.0,'926 повыше получилось один к одному' [segment 36:23] - closed at 1:1 by his words
+tPOGDVJDTWY,1,be_partfix,violated,,,,"journal 'вместо парт фикса срезал фул фикс обе'; 'это тоже закрылась, хотел чуть выше' [36:23]"
+tPOGDVJDTWY,1,nyse_window,applied,,30,33,entry ≈14:00-14:03 UTC; NYSE 13:30 UTC (+30..+33 min)
+tPOGDVJDTWY,0,direction,unknown,,,,
+tPOGDVJDTWY,0,zone_pd,unknown,,,,
+tPOGDVJDTWY,0,level_block,unknown,,,,
+tPOGDVJDTWY,0,trigger,unknown,,,,
+tPOGDVJDTWY,0,stop_size,applied,,0.0018,0.0035,"tool stop 77,590.1 (0.18 %) or the earlier tool 'Стоп 273.9 (0.352 %)'; which was live is null"
+tPOGDVJDTWY,0,stop_place,unknown,,,,
+tPOGDVJDTWY,0,target_rr,violated,,1.91,3.73,"full close 78,254.3 vs entry 77,730.5 = 523.8 USD / 1R 140.4-273.9 = 1.91-3.73R"
+tPOGDVJDTWY,0,be_partfix,violated,,,,'полностью закрылась позиция ... хотел частично' [segment 30:02]; journal 'вместо парт фикса срезал фул фикс обе'
+tPOGDVJDTWY,0,nyse_window,applied,,23,24,entry ≈13:54 UTC; NYSE 13:30 UTC (+24 min)
+Ax8aR_qrlLE,1,direction,unknown,,,,
+Ax8aR_qrlLE,1,zone_pd,unknown,,,,
+Ax8aR_qrlLE,1,level_block,applied,before,,,"factor 'round number 79 000' named at [14:08], long before the fill ≈15:20:30 at 79,006.3"
+Ax8aR_qrlLE,1,trigger,unknown,,,,'мне не хватило ни одного триггера для открытия. Просто от свипа побоялся' [33:13] contradicts the open position: not clear which entry the words describe, so neither applied nor violated (not 'violated, after')
+Ax8aR_qrlLE,1,stop_size,applied,,0.0028,0.0028,"stop 78,785.6 vs entry 79,006.3 = 220.7 = 0.28 %"
+Ax8aR_qrlLE,1,stop_place,unknown,,,,"stop 78,785.6 is 3.2 USD (0.004 %) under the sweep low 78,788.8 - within 0.01 %"
+Ax8aR_qrlLE,1,target_rr,unknown,,,,
+Ax8aR_qrlLE,1,be_partfix,applied,,,,'Позицию перекинул в безубыток' [segment 36:21 = 15:25:10]
+Ax8aR_qrlLE,1,nyse_window,violated,,110.5,110.5,entry ≈15:20:30 UTC; NYSE 13:30 UTC (+110 min)
+Ax8aR_qrlLE,0,direction,unknown,,,,
+Ax8aR_qrlLE,0,zone_pd,unknown,,,,
+Ax8aR_qrlLE,0,level_block,unknown,,,,
+Ax8aR_qrlLE,0,trigger,unknown,,,,
+Ax8aR_qrlLE,0,stop_size,applied,,0.0015,0.0028,"tool stop 78,846.5 ('Стоп 221.5 (0.280 %)'); second red label 78,936.3 = 0.15 % from the Bybit entry 79,052.6"
+Ax8aR_qrlLE,0,stop_place,unknown,,,,
+Ax8aR_qrlLE,0,target_rr,unknown,,1.51,1.69,"'Target 1' 79,401.8: 1.51R from the tool entry/stop, 1.69R from the Bybit entry 79,052.6 - straddles 1.6"
+Ax8aR_qrlLE,0,be_partfix,applied,,,,'даже успел его поставить в безубыток' [segment 04:35 = 14:53:24]
+Ax8aR_qrlLE,0,nyse_window,applied,,80,81,entry ≈14:50-14:51 UTC; NYSE 13:30 UTC (+80 min)
+vUpUdROpbjU,1,direction,unknown,,,,
+vUpUdROpbjU,1,zone_pd,unknown,,,,
+vUpUdROpbjU,1,level_block,unknown,,,,
+vUpUdROpbjU,1,trigger,violated,after,,,'Вот не успел я отсюда прожать ... Потом уже в догонку тапнул' [43:56] - chase (said after)
+vUpUdROpbjU,1,stop_size,unknown,,,,stop null
+vUpUdROpbjU,1,stop_place,unknown,,,,
+vUpUdROpbjU,1,target_rr,unknown,,,,
+vUpUdROpbjU,1,be_partfix,applied,,,,'по 90% каждой зафиксировал' [56:45]
+vUpUdROpbjU,1,nyse_window,applied,,34,54,entry after the 14:03-14:04 retest and before 43:56 (≈14:24); NYSE 13:30 UTC (+34..+54 min)
+vUpUdROpbjU,0,direction,unknown,,,,
+vUpUdROpbjU,0,zone_pd,unknown,,,,
+vUpUdROpbjU,0,level_block,applied,after,,,'Как раз ещё и круглое число. Итак. Зашёл в позицию.' [15:35]; 76 999 at 77 000 [1:12:55]
+vUpUdROpbjU,0,trigger,violated,after,,,"he calls it a chase ('догоночку') under the resistance zone, 'не считаю, что точка входа была супер идеально' [1:12:55] (said after)"
+vUpUdROpbjU,0,stop_size,unknown,,,,stop price not said
+vUpUdROpbjU,0,stop_place,unknown,,,,"[10:04] 'если уже рассматривать позицию, то прямо вот так поставил стоп ... за ближайшую манипуляцию' is a hypothetical plan 5 min before the entry; stop price unknown, no frames"
+vUpUdROpbjU,0,target_rr,applied,,1.0,1.0,'Один к одному есть ... таргет' [53:25] - first fix at 1:1
+vUpUdROpbjU,0,be_partfix,applied,,,,"'по 90% каждой зафиксировал' [56:45], '85% скинул позиций' [1:16:12] at ≈1:1"
+vUpUdROpbjU,0,nyse_window,applied,,25,29,entry ≈13:55-13:59 UTC; NYSE 13:30 UTC (+25..+29 min)
+a6gwGI6wJL8,1,direction,applied,before,,,"plan said before the entries: long only, entry on the break / hold above the POC; 'no shorts today' [07:59-10:00]"
+a6gwGI6wJL8,1,zone_pd,unknown,,,,
+a6gwGI6wJL8,1,level_block,unknown,,,,
+a6gwGI6wJL8,1,trigger,applied,after,,,"'у тебя пятиминутка вот закрылась, где я открыл вторую позицию' [43:08] - 5m close confirmation, said after"
+a6gwGI6wJL8,1,stop_size,unknown,,,,"risk 250 USD on 0.75 BTC -> ≈333 USD is our inference, stop not said"
+a6gwGI6wJL8,1,stop_place,unknown,,,,
+a6gwGI6wJL8,1,target_rr,applied,,0.92,1.0,'+250 ≈ практически один к одному' [32:50] with risk 250; partial +230 at ≈1:1 [33:51]
+a6gwGI6wJL8,1,be_partfix,applied,,,,"BE immediately (no commission) [14:25, 16:46]; partial +230 [33:51]"
+a6gwGI6wJL8,1,nyse_window,applied,,19,21,entry ≈13:50 UTC (5m close); NYSE 13:30 UTC (+20 min)
+a6gwGI6wJL8,0,direction,applied,before,,,"plan said before the entries: long only, entry on the break / hold above the POC; 'no shorts today' [07:59-10:00]"
+a6gwGI6wJL8,0,zone_pd,unknown,,,,
+a6gwGI6wJL8,0,level_block,applied,before,,,POC named in the plan before the entry [07:59-10:00]; 'открыл позицию по битку вот на пробитие' [11:03]
+a6gwGI6wJL8,0,trigger,violated,after,,,"'Да, я открыл позицию по битку вот на пробитие' [11:03] - past tense about his own fill, entry on the break without a hold (as o8zSPHDr4Uc #0)"
+a6gwGI6wJL8,0,stop_size,applied,,0.0039,0.0043,"'смотрю, у меня стоп-лос 300 баксов' on 1 BTC [59:34-1:00:35] -> 300-333 USD = 0.39-0.43 %"
+a6gwGI6wJL8,0,stop_place,unknown,,,,
+a6gwGI6wJL8,0,target_rr,unknown,,,,"first fix into the 15m FVG, fix price null ('плюс там 800 + 700 ... + 503' [32:50] is P&L, partial size null)"
+a6gwGI6wJL8,0,be_partfix,applied,,,,'позиции уже переведены в безубыток' [26:38]; manual partial into the 15m FVG [46:14]
+a6gwGI6wJL8,0,nyse_window,applied,,13,17,entry ≈13:43-13:47 UTC; NYSE 13:30 UTC (+13..+17 min)
+voE-zWttOlE,0,direction,applied,before,,,'локальный такой лонг может быть' [17:02] before the entry ~14:19 (tool drawn 17:32 = 14:16:44)
+voE-zWttOlE,0,zone_pd,unknown,,,,
+voE-zWttOlE,0,level_block,unknown,,,,"planned tool entry 64,230.7 (drawn 14:16:44) is not shown in the notes as a named level (round / POC / FVG / wall); 'хотел войти, но не успел', 'по итогу зацепил тут' are after the fill"
+voE-zWttOlE,0,trigger,violated,after,,,"'когда уже пошел импульс, я просто уже вошел, как вошел' [49:08]; 'в пробой' [38:01] - chase (said after)"
+voE-zWttOlE,0,stop_size,applied,,0.0054,0.0054,tool 'Стоп 348.9 (0.542 %)'
+voE-zWttOlE,0,stop_place,unknown,,,,"stop 64,007.9 is 0.3 USD above the Bybit day low 64,007.6 - within 0.01 %"
+voE-zWttOlE,0,target_rr,violated,,1.86,1.86,"tool target 65,006.2, R:R 1.86; 95-98 % closed there '[29:56] бар дошел до цели'"
+voE-zWttOlE,0,be_partfix,applied,,,,"'когда этот импульс пошел уже к ПДХ, я перевел без убыток' [51:17]"
+voE-zWttOlE,0,nyse_window,applied,,48,50,"entry ~14:19 UTC (first Bybit trade >= 64,356.8); NYSE 13:30 UTC (+49 min)"
+gQ--0sgc0DE,3,direction,unknown,,,,
+gQ--0sgc0DE,3,zone_pd,unknown,,,,"'[1:10:22] Возврате в премиум... даёт повторно поработать' - wording unclear for a long, not used"
+gQ--0sgc0DE,3,level_block,unknown,,,,
+gQ--0sgc0DE,3,trigger,unknown,,,,
+gQ--0sgc0DE,3,stop_size,applied,,0.0026,0.0026,"tool 'Стоп 164.9, 0.263 %'"
+gQ--0sgc0DE,3,stop_place,unknown,,,,
+gQ--0sgc0DE,3,target_rr,unknown,,,,"only the tool target 63,030.4 (R:R 2.19)"
+gQ--0sgc0DE,3,be_partfix,unknown,,,,PROFIT $473.64 card - which entry it belongs to is not proven
+gQ--0sgc0DE,3,nyse_window,violated,,110,113,entry ~15:20-15:23 UTC; NYSE 13:30 UTC (+110..+113 min)
+gQ--0sgc0DE,2,direction,unknown,,,,
+gQ--0sgc0DE,2,zone_pd,unknown,,,,
+gQ--0sgc0DE,2,level_block,unknown,,,,"'62 тафнули, 62 500. Ну, не достали' [48:33] ≈ at the fill window; entry 62,599.8 not at 62,500"
+gQ--0sgc0DE,2,trigger,unknown,,,,
+gQ--0sgc0DE,2,stop_size,unknown,,,,stop null
+gQ--0sgc0DE,2,stop_place,unknown,,,,
+gQ--0sgc0DE,2,target_rr,unknown,,,,"'Target 1' line ≈62,914.8 but stop null, R unknown"
+gQ--0sgc0DE,2,be_partfix,unknown,,,,"part fixed before 16:00, 'кропаль оставляю в позициях' [1:56:10] - share and fix price null"
+gQ--0sgc0DE,2,nyse_window,unknown,,86,91,entry ~14:56-15:01 UTC; NYSE 13:30 UTC (+86..+91 min) straddles +90
+gQ--0sgc0DE,1,direction,unknown,,,,
+gQ--0sgc0DE,1,zone_pd,unknown,,,,
+gQ--0sgc0DE,1,level_block,unknown,,,,
+gQ--0sgc0DE,1,trigger,unknown,,,,
+gQ--0sgc0DE,1,stop_size,unknown,,,,"stop 'same tool area, null'"
+gQ--0sgc0DE,1,stop_place,unknown,,,,
+gQ--0sgc0DE,1,target_rr,unknown,,,,
+gQ--0sgc0DE,1,be_partfix,applied,,,,'тут пару бу' (end-of-day annotation); exit at breakeven
+gQ--0sgc0DE,1,nyse_window,applied,,66,74,entry ~14:36-14:44 UTC; NYSE 13:30 UTC (+66..+74 min)
+gQ--0sgc0DE,0,direction,unknown,,,,
+gQ--0sgc0DE,0,zone_pd,unknown,,,,
+gQ--0sgc0DE,0,level_block,unknown,,,,
+gQ--0sgc0DE,0,trigger,unknown,,,,
+gQ--0sgc0DE,0,stop_size,applied,,0.0021,0.0026,"stop ~62,532.6 or 62,560.2 (tool box) vs entry ~62,692.9 = 0.21-0.26 %"
+gQ--0sgc0DE,0,stop_place,unknown,,,,
+gQ--0sgc0DE,0,target_rr,unknown,,,,
+gQ--0sgc0DE,0,be_partfix,applied,,,,"'тут пару бу'; '[41:10] жалко, если он сейчас даст по БУ' - BE stop in place"
+gQ--0sgc0DE,0,nyse_window,applied,,61,68,entry ~14:31-14:38 UTC; NYSE 13:30 UTC (+61..+68 min)
+jW-uXViIExc,0,direction,applied,before,,,'[11:55] хотел бы тапнуть лонгец' ≈16:30 before the fill 16:31:05-16:32:15
+jW-uXViIExc,0,zone_pd,unknown,,,,
+jW-uXViIExc,0,level_block,applied,at_entry,,,"'[12:57] Вот закрепиться. Тогда можно жать' above 63 500 ≈16:31:00; fill ≈63,515-63,545, tool entry 63,500.2"
+jW-uXViIExc,0,trigger,violated,before,,,'[11:55] ... это всё поспешно... даже пятиминутка не сформировалась' + his rule 'do not enter before the 5m model forms' [11:55]
+jW-uXViIExc,0,stop_size,applied,,0.0035,0.0035,"tool 'Стоп 224,4 (0,353 %)'"
+jW-uXViIExc,0,stop_place,unknown,,,,
+jW-uXViIExc,0,target_rr,unknown,,,,"only the tool target 64,055.5 (R:R 2.47)"
+jW-uXViIExc,0,be_partfix,unknown,,,,'Байбитовская там она в безубытке ... пока рано ещё' [1:02:20] - ambiguous
+jW-uXViIExc,0,nyse_window,violated,,181,182.3,entry 16:31:05-16:32:15 UTC; NYSE 13:30 UTC (+181 min)
+25iQ_Qy_pqc,0,direction,unknown,,,,
+25iQ_Qy_pqc,0,zone_pd,unknown,,,,
+25iQ_Qy_pqc,0,level_block,unknown,,,,'[1:35:56] я захожу там по 63.500' is a general example said later; entry price inferred
+25iQ_Qy_pqc,0,trigger,unknown,,,,
+25iQ_Qy_pqc,0,stop_size,unknown,,,,stop null for this trade
+25iQ_Qy_pqc,0,stop_place,unknown,,,,
+25iQ_Qy_pqc,0,target_rr,unknown,,,,'говорить о каких-то там целях сложно' [58:20]
+25iQ_Qy_pqc,0,be_partfix,violated,,,,"'[45:29] А тут я бэушку не успел поставить. Ну, поэтому может снести' after the 15:47 high; BE set only at 16:27 [1:20:47]"
+25iQ_Qy_pqc,0,nyse_window,violated,,128,137,entry ~15:38-15:47 UTC; NYSE 13:30 UTC (+128..+137 min)
+Ge1x-i60phs,1,direction,unknown,,,,
+Ge1x-i60phs,1,zone_pd,unknown,,,,
+Ge1x-i60phs,1,level_block,unknown,,,,
+Ge1x-i60phs,1,trigger,unknown,,,,
+Ge1x-i60phs,1,stop_size,unknown,,,,
+Ge1x-i60phs,1,stop_place,unknown,,,,
+Ge1x-i60phs,1,target_rr,unknown,,,,
+Ge1x-i60phs,1,be_partfix,applied,,,,'[1:17:25] часть зафиксирована на Тексарисе'; rest 'обе переведены в безубыток' [1:16:24]
+Ge1x-i60phs,1,nyse_window,applied,,78,79.4,entry ~14:48-14:49:24 UTC; NYSE 13:30 UTC (+78..+79 min)
+Ge1x-i60phs,0,direction,unknown,,,,"'[38:43] почему шорт я рассматриваю? ... есть накопление. И есть давление асков' ≈14:48:05 = at the fill (≈14:48), not before"
+Ge1x-i60phs,0,zone_pd,unknown,,,,
+Ge1x-i60phs,0,level_block,unknown,,,,
+Ge1x-i60phs,0,trigger,unknown,,,,"'такой импульс, реверс' [38:43] - no trigger event shown before the fill"
+Ge1x-i60phs,0,stop_size,applied,,0.0029,0.003,"tool stop 65,314.3 (192.0 = 0.29 %; 39:17 tool 198.0)"
+Ge1x-i60phs,0,stop_place,unknown,,,,
+Ge1x-i60phs,0,target_rr,unknown,,,,"only the tool target 64,751.8 (R:R 1.84-1.93)"
+Ge1x-i60phs,0,be_partfix,applied,,,,'[1:16:24] ... и обе переведены в безубыток'
+Ge1x-i60phs,0,nyse_window,applied,,78,79,entry ~14:48 UTC; NYSE 13:30 UTC (+78 min)
+DgRT6AkHCbM,0,direction,unknown,,,,
+DgRT6AkHCbM,0,zone_pd,unknown,,,,
+DgRT6AkHCbM,0,level_block,applied,after,,,"'[2:56:24] ... с пробоя этого уровня'; '780' = PDL 62,782.1 - said after the fill"
+DgRT6AkHCbM,0,trigger,unknown,,,,"'в пробой сюда зайти' [18:00], 'с более высоким входом, не идеальным' [2:56:24] - break of PDL, hold not described"
+DgRT6AkHCbM,0,stop_size,unknown,,,,stop null
+DgRT6AkHCbM,0,stop_place,unknown,,,,
+DgRT6AkHCbM,0,target_rr,unknown,,,,"stop null, R unknown ('part fix' line 63,462.5)"
+DgRT6AkHCbM,0,be_partfix,applied,,,,"'[50:56] М-м, партфикс.' at the 'part fix' line 63,462.5; ≈80 % fixed (P&L check $430.6 vs $436.56)"
+DgRT6AkHCbM,0,nyse_window,applied,,7,9,entry ~13:37-13:39 UTC; NYSE 13:30 UTC (+7..+9 min)
+PxwkPOBbB54,0,direction,unknown,,,,
+PxwkPOBbB54,0,zone_pd,unknown,,,,
+PxwkPOBbB54,0,level_block,unknown,,,,
+PxwkPOBbB54,0,trigger,unknown,,,,
+PxwkPOBbB54,0,stop_size,unknown,,,,
+PxwkPOBbB54,0,stop_place,unknown,,,,
+PxwkPOBbB54,0,target_rr,unknown,,,,
+PxwkPOBbB54,0,be_partfix,applied,,,,"'[57:00] ... вышел по БУ, ну и ладно'"
+PxwkPOBbB54,0,nyse_window,violated,,93,99,entry ~15:03-15:09 UTC; NYSE 13:30 UTC (+93..+99 min)
+5_4u6jTFmQs,1,direction,unknown,,,,
+5_4u6jTFmQs,1,zone_pd,unknown,,,,
+5_4u6jTFmQs,1,level_block,unknown,,,,
+5_4u6jTFmQs,1,trigger,unknown,,,,
+5_4u6jTFmQs,1,stop_size,unknown,,,,
+5_4u6jTFmQs,1,stop_place,unknown,,,,
+5_4u6jTFmQs,1,target_rr,unknown,,,,
+5_4u6jTFmQs,1,be_partfix,unknown,,,,
+5_4u6jTFmQs,1,nyse_window,applied,,59,60,entry ~14:29-14:30 UTC; NYSE 13:30 UTC (+59..+60 min)
+pxaxvRJxb1s,3,direction,unknown,,,,
+pxaxvRJxb1s,3,zone_pd,unknown,,,,
+pxaxvRJxb1s,3,level_block,unknown,,,,
+pxaxvRJxb1s,3,trigger,applied,at_entry,,,"'[1:15:33] Топ часа демант отскакивает. Погнали.' - reaction, ≈44 s before the 1:16:17 frame with the fill on the 14:58-14:59 candle"
+pxaxvRJxb1s,3,stop_size,applied,,0.0022,0.0023,"stop 65,590.1 (post 7984 box) vs entry 65,737.7 = 147.6 = 0.22 %"
+pxaxvRJxb1s,3,stop_place,unknown,,,,
+pxaxvRJxb1s,3,target_rr,violated,,1.79,1.81,"part fix 66,003.6 (post 7984) = +1.8R; '[1:36:35] тут я сделаю фиксацию'"
+pxaxvRJxb1s,3,be_partfix,applied,,,,"BE line 65,744.4 (post 7984 'be line'); part fix at 66,003.6"
+pxaxvRJxb1s,3,nyse_window,applied,,88,89,entry ~14:58-14:59 UTC; NYSE 13:30 UTC (+88..+89 min)
+pxaxvRJxb1s,2,direction,unknown,,,,
+pxaxvRJxb1s,2,zone_pd,unknown,,,,
+pxaxvRJxb1s,2,level_block,unknown,,,,
+pxaxvRJxb1s,2,trigger,unknown,,,,
+pxaxvRJxb1s,2,stop_size,unknown,,,,
+pxaxvRJxb1s,2,stop_place,unknown,,,,
+pxaxvRJxb1s,2,target_rr,unknown,,,,
+pxaxvRJxb1s,2,be_partfix,applied,,,,"'[1:10:20] ... оно чуть отскочило, перевёл, оно на откате закрыло'"
+pxaxvRJxb1s,2,nyse_window,applied,,82,83,entry ~14:52-14:53 UTC; NYSE 13:30 UTC (+82..+83 min)
+pxaxvRJxb1s,1,direction,unknown,,,,
+pxaxvRJxb1s,1,zone_pd,unknown,,,,
+pxaxvRJxb1s,1,level_block,unknown,,,,
+pxaxvRJxb1s,1,trigger,unknown,,,,'[51:14] ...если оно обновит этот хай тапнуть' - conditional plan; fill noticed after: 'байбитик я тапнул' [54:21]
+pxaxvRJxb1s,1,stop_size,unknown,,,,"tool stop 65,545.1 drawn at 52:02-55:02, after the fill and the exit (reconstruction)"
+pxaxvRJxb1s,1,stop_place,unknown,,,,
+pxaxvRJxb1s,1,target_rr,unknown,,,,
+pxaxvRJxb1s,1,be_partfix,applied,,,,stop pulled up near the entry: 'Позиция поставил иди сюда. выбила' [54:21]
+pxaxvRJxb1s,1,nyse_window,applied,,63,65,entry ~14:33-14:35 UTC; NYSE 13:30 UTC (+63..+65 min)
+pxaxvRJxb1s,0,direction,unknown,,,,
+pxaxvRJxb1s,0,zone_pd,unknown,,,,
+pxaxvRJxb1s,0,level_block,applied,at_entry,,,"'[21:44] ... Midnight будет затестирован чётко' ≈14:05:31; '[1:12:24] захватом этого хая теста Midnight, откуда я открывал шорт'"
+pxaxvRJxb1s,0,trigger,unknown,,,,"'[21:44] по М5, М15 пробили. Теперь бы закреп' just before the fill vs 'захватом этого хая' told later - not resolved"
+pxaxvRJxb1s,0,stop_size,unknown,,,,"stop 66,347.1 drawn after the fix (reconstruction)"
+pxaxvRJxb1s,0,stop_place,unknown,,,,
+pxaxvRJxb1s,0,target_rr,unknown,,,,"fix 65,777.2 ≈ +1.65R only against the reconstructed stop"
+pxaxvRJxb1s,0,be_partfix,unknown,,,,"'срезал 1,2, то есть, наверное, 98%' [32:22] - 98 % is outside our 75-90 %, his own words elsewhere say 95-98 %; BE null"
+pxaxvRJxb1s,0,nyse_window,applied,,35.7,36,entry ~14:05:40-14:06 UTC; NYSE 13:30 UTC (+36 min)
+HrMD0ORNaQA,3,direction,unknown,,,,
+HrMD0ORNaQA,3,zone_pd,unknown,,,,
+HrMD0ORNaQA,3,level_block,unknown,,,,
+HrMD0ORNaQA,3,trigger,unknown,,,,
+HrMD0ORNaQA,3,stop_size,applied,,0.0048,0.0048,"stop 62,697.1 (tool n=3, post 7957) vs entry 62,998.3 = 0.48 %"
+HrMD0ORNaQA,3,stop_place,unknown,,,,
+HrMD0ORNaQA,3,target_rr,applied,,1.0,1.0,'[1:53:42] По Тексарису там стоит тейк полностью один к одному'
+HrMD0ORNaQA,3,be_partfix,applied,,,,'[1:50:25] они оба на этих уже перезахода они уже в безубытке'
+HrMD0ORNaQA,3,nyse_window,violated,,106,112,entry ~15:16-15:22 UTC; NYSE 13:30 UTC (+106..+112 min)
+HrMD0ORNaQA,2,direction,unknown,,,,
+HrMD0ORNaQA,2,zone_pd,unknown,,,,
+HrMD0ORNaQA,2,level_block,unknown,,,,
+HrMD0ORNaQA,2,trigger,unknown,,,,"'[1:29:50] можно будет ... с текущих какой-то добор' ≈20 min before the fill - plan, not the entry moment"
+HrMD0ORNaQA,2,stop_size,applied,,0.0042,0.0042,"stop 62,682.7 (tool) vs entry 62,947.1 = 264.4 = 0.42 %; 'стоп вот тут вот с риском 0,5' [1:53:42]"
+HrMD0ORNaQA,2,stop_place,unknown,,,,
+HrMD0ORNaQA,2,target_rr,unknown,,1.57,2.09,"planned 85 % limit at 63,500 = 2.09R, removed; manual part ≈63,362.5 (price null) = 1.57R - straddles 1.6"
+HrMD0ORNaQA,2,be_partfix,applied,,,,'[1:50:25] они оба ... уже в безубытке'; '[2:30:53] На Байбите срезал часть'
+HrMD0ORNaQA,2,nyse_window,violated,,106,110,entry ~15:16-15:20 UTC; NYSE 13:30 UTC (+106..+110 min)
+HrMD0ORNaQA,1,direction,unknown,,,,
+HrMD0ORNaQA,1,zone_pd,unknown,,,,
+HrMD0ORNaQA,1,level_block,unknown,,,,
+HrMD0ORNaQA,1,trigger,unknown,,,,
+HrMD0ORNaQA,1,stop_size,applied,,0.0009,0.0028,"stop 62,490.7 (tool n=2) or 62,608.6 (red axis) vs entry 62,667.6 = 0.09-0.28 %"
+HrMD0ORNaQA,1,stop_place,unknown,,,,
+HrMD0ORNaQA,1,target_rr,unknown,,,,"partial ≈63,010 = 342 USD: 1.9R or 5.8R by the two stops, 0.88R by P&L/250 - not resolved"
+HrMD0ORNaQA,1,be_partfix,unknown,,,,"0.64 lots closed ('0,5 битка срежу' [22:28]) - share of the position null, BE not noted"
+HrMD0ORNaQA,1,nyse_window,applied,,19,21,entry ~13:49-13:51 UTC; NYSE 13:30 UTC (+19..+21 min)
+HrMD0ORNaQA,0,direction,unknown,,,,
+HrMD0ORNaQA,0,zone_pd,unknown,,,,
+HrMD0ORNaQA,0,level_block,unknown,,,,"'[13:20] надо тогда поглощение вот этой вот зоны. Как и ФВГ, как и блочка ... тогда смогу подтвердить' = 13:49:48 (t0 13:36:28 ±10 s), inside the 13:49 entry candle, but a conditional plan (clarification 4)"
+HrMD0ORNaQA,0,trigger,applied,after,,,'[49:54] ... когда уже пошла свеча вот это вот первое поглощение ... прожал позицию' - said after
+HrMD0ORNaQA,0,stop_size,applied,,0.0034,0.0034,"stop 62,491.4 vs entry 62,705.4 = 214 = 0.34 %"
+HrMD0ORNaQA,0,stop_place,applied,,,,"'стоп у меня был ... достаточно близко вот по М5, когда уже пошла свеча вот это вот первое поглощение' [49:54]; stop 62,491.4 vs the Bybit day low 62,502.0 = 0.017 % beyond the low"
+HrMD0ORNaQA,0,target_rr,violated,,1.72,2.1,"85 % at the 'part fix' label 63,130.0 (Bybit 13:59 63,074-63,155) = 1.72-2.10R on 1R 214"
+HrMD0ORNaQA,0,be_partfix,applied,,,,'[22:28] На байбитике 85% срежу ... На этом порт фикс.'
+HrMD0ORNaQA,0,nyse_window,applied,,16,20,entry ~13:49 UTC (post box 13:48 ±2); NYSE 13:30 UTC (+16..+20 min)
+EdyDaa_wFUg,0,direction,unknown,,,,
+EdyDaa_wFUg,0,zone_pd,unknown,,,,
+EdyDaa_wFUg,0,level_block,unknown,,,,
+EdyDaa_wFUg,0,trigger,unknown,,,,
+EdyDaa_wFUg,0,stop_size,unknown,,,,"stop after the add 64,819.8 is a hypothesis (BE of the average)"
+EdyDaa_wFUg,0,stop_place,unknown,,,,
+EdyDaa_wFUg,0,target_rr,unknown,,,,
+EdyDaa_wFUg,0,be_partfix,applied,,,,"'На Байбите, в общем, среднюю он перекрыл' [1:05:46]; 'Жалко шорт, нас закрыло' [1:49:31] - exit at the average"
+EdyDaa_wFUg,0,nyse_window,applied,,62,63.6,add 14:32:01-14:33:36 UTC; NYSE 13:30 UTC (+62..+64 min)
+aVUKfe99u-w,0,direction,unknown,,,,
+aVUKfe99u-w,0,zone_pd,unknown,,,,
+aVUKfe99u-w,0,level_block,unknown,,,,
+aVUKfe99u-w,0,trigger,unknown,,,,
+aVUKfe99u-w,0,stop_size,unknown,,,,"stop ≈62,068 inferred from 0.48 lot and 250 USD risk"
+aVUKfe99u-w,0,stop_place,unknown,,,,
+aVUKfe99u-w,0,target_rr,unknown,,,,
+aVUKfe99u-w,0,be_partfix,applied,,,,'безубыток был чуть выше ТВХ. Там комиссии нет' [1:30:30]
+aVUKfe99u-w,0,nyse_window,applied,,56,81,entry window 14:26-14:51 UTC (inference); NYSE 13:30 UTC (+56..+81 min)
+pmPt-KfSGpc,1,direction,unknown,,,,
+pmPt-KfSGpc,1,zone_pd,unknown,,,,
+pmPt-KfSGpc,1,level_block,unknown,,,,
+pmPt-KfSGpc,1,trigger,unknown,,,,"'[40:04] Я просто нажал позицию, она открылась' during the spike - no trigger named"
+pmPt-KfSGpc,1,stop_size,applied,,0.0059,0.0071,"tool stop 64,693.5 (dialog 20:47) or 380.9 (0.593 %) on 46:02 vs entry 64,240.5 = 0.59-0.71 %"
+pmPt-KfSGpc,1,stop_place,unknown,,,,
+pmPt-KfSGpc,1,target_rr,applied,,1.29,1.53,"'[18:04] Тейк стоит здесь на ФВГ' = 63,658.2, R:R 1.43 (1.29-1.53 by the two stops)"
+pmPt-KfSGpc,1,be_partfix,applied,,,,'[45:54] Позиция она безубытки ... поставил стоп сюда за вот этот максимум. Плюс 50 баксов.'
+pmPt-KfSGpc,1,nyse_window,applied,,60,64,entry 14:32 ±2 UTC; NYSE 13:30 UTC (+60..+64 min)

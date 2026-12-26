@@ -1122,6 +1122,290 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str], batches: dict
     }
 
 
+# --- Hand labels "rule -> trade" (item C, batch 1 on 26.12: 40 newest BTC live trades) ---
+# Each label is applied / violated / unknown with a short quote or number from OUR notes
+# (notes.json / docs/library/savage-streams), never from memory. The definitions and thresholds
+# were set by us from his words; batch 1 has no git proof that they preceded the labels (the
+# definitions, the CSV and the counts were committed together). Descriptive, not a test of an edge.
+DEFAULT_LABELS = Path(__file__).resolve().parent.parent / "docs/verification/2026-12-26-savage-rule-labels-batch1.csv"
+LABEL_VALUES = ("applied", "violated", "unknown")
+# When the evidence was said relative to the entry (direction / trigger / level_block only):
+# 'after' = told after the fill (self-report); counted as unknown in the strict (primary) shares.
+# at_entry = said within the entry's one-minute candle AND describing the market in the present
+# tense; past tense about his own fill ('I tapped it') = after.
+SAID_VALUES = ("", "before", "at_entry", "after")
+SAID_RULES = ("direction", "level_block", "trigger")
+LABEL_REQUIRED_COLUMNS = ("stream", "i", "rule", "label", "evidence")
+LABEL_RULES: tuple[tuple[str, str], ...] = (
+    (
+        "direction",
+        "side matches a bias stated before the entry (liquidity delta, bids/asks, a stated plan); a statement after the entry = unknown",
+    ),
+    ("zone_pd", "long from discount / after a dump, short from premium / the top; 'too high' for a long = violated"),
+    ("level_block", "entry at a level he named: round number, volume block / POC / FVG / wall; skipping his own level = violated"),
+    (
+        "trigger",
+        "entry after a named trigger (reaction, inversion, absorption, hold, flip, retest); chase, no hold, limit or 'aggressive from current' = violated; "
+        "a conditional plan ('if it flips, one can tap') without a sign that the condition was met before the fill = unknown",
+    ),
+    ("stop_size", "stop known and <= 1 % from entry (x = distance as a decimal fraction); > 1 % or no stop = violated"),
+    (
+        "stop_place",
+        "stop behind the sweep low/high, the nearest volume reference or his named invalidation level = applied; on the inner side by more than 0.01 % = violated; "
+        "within 0.01 % either side, or size alone = unknown",
+    ),
+    ("target_rr", "first target / fix at 0.8-1.6R (x = R); outside = violated; a tool top alone is not a first target (unknown)"),
+    ("be_partfix", "BE after the first impulse and / or a 75-90 % fix at the target; an explicit miss in the notes = violated"),
+    (
+        "nyse_window",
+        "entry within [NYSE open - 15 min, open + 90 min] (x = minutes after the open); NYSE 13:30 UTC in US DST, 14:30 UTC otherwise; "
+        "a range across a bound = unknown",
+    ),
+)
+# Base bounds of the numeric rules (x_lo / x_hi columns) and the sensitivity variants.
+NUMERIC_BOUNDS: dict[str, tuple[float, float]] = {"stop_size": (0.0, 0.01), "target_rr": (0.8, 1.6), "nyse_window": (-15.0, 90.0)}
+SENSITIVITY: dict[str, tuple[tuple[float, float], ...]] = {
+    "stop_size": ((0.0, 0.0075), (0.0, 0.008), (0.0, 0.01), (0.0, 0.012), (0.0, 0.015)),
+    "target_rr": ((0.8, 1.6), (1.0, 1.5), (0.7, 1.8)),
+    # (0, 30) = his own words '15:30 / 15:45 / 16:00 UTC+1' in winter = open .. open + 30 min.
+    "nyse_window": ((-15.0, 90.0), (0.0, 60.0), (0.0, 30.0), (-15.0, 120.0)),
+}
+
+
+def _opt_float(row: dict, key: str) -> float | None:
+    v = (row.get(key) or "").strip()
+    if not v:
+        return None
+    try:
+        f = float(v)
+    except ValueError:
+        raise ValueError(f"non-numeric {key}={v!r} in label row {row}") from None
+    if f != f or f in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite {key}={v!r} in label row {row}")
+    return f
+
+
+def load_labels(path: Path) -> list[dict]:
+    """Read the labels CSV and validate it; any bad row raises ValueError (never silently skipped).
+
+    Columns: stream, i, rule, label, evidence (required); said, x_lo, x_hi (optional). Checks: rule
+    and label names, integer i, no duplicate (stream, i, rule), 'said' values, numeric x_lo <= x_hi,
+    and that an applied direction label rests on something said before the entry.
+    """
+    import csv
+
+    rules = {r for r, _ in LABEL_RULES}
+    out: list[dict] = []
+    seen: set[tuple[str, int, str]] = set()
+    with path.open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        missing = [c for c in LABEL_REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
+        if missing:
+            raise ValueError(f"labels CSV {path}: missing columns {missing}")
+        for row in reader:
+            if row["label"] not in LABEL_VALUES or row["rule"] not in rules or not row["stream"]:
+                raise ValueError(f"bad label row: {row}")
+            try:
+                i = int(row["i"])
+            except (TypeError, ValueError):
+                raise ValueError(f"bad trade index i={row['i']!r} in label row {row}") from None
+            key = (row["stream"], i, row["rule"])
+            if key in seen:
+                raise ValueError(f"duplicate label row {key}")
+            seen.add(key)
+            said = (row.get("said") or "").strip()
+            if said not in SAID_VALUES:
+                raise ValueError(f"bad said={said!r} in label row {row}")
+            if row["rule"] == "direction" and row["label"] == "applied" and said != "before":
+                raise ValueError(f"direction 'applied' needs a bias said before the entry: {row}")
+            if row["rule"] in SAID_RULES and row["label"] == "applied" and not said:
+                raise ValueError(f"{row['rule']} 'applied' needs 'said' (before / at_entry / after): {row}")
+            x_lo, x_hi = _opt_float(row, "x_lo"), _opt_float(row, "x_hi")
+            if (x_lo is None) != (x_hi is None) or (x_lo is not None and x_hi is not None and x_lo > x_hi):
+                raise ValueError(f"bad x_lo / x_hi in label row {row}")
+            out.append(
+                {"stream": row["stream"], "i": i, "rule": row["rule"], "label": row["label"], "said": said, "x_lo": x_lo, "x_hi": x_hi}
+                | {"evidence": row["evidence"]}
+            )
+    return out
+
+
+def check_label_trades(labels: list[dict], trades: list[dict]) -> list[str]:
+    """Problems with the labelled trades: (stream, i) absent from the rollup or not opened live."""
+    by_key = {(t["stream"], t["i"]): t for t in trades}
+    probs = []
+    for key in sorted({(r["stream"], r["i"]) for r in labels}):
+        t = by_key.get(key)
+        if t is None:
+            probs.append(f"{key[0]} #{key[1]}: not among the rollup trades")
+        elif t.get("opened_live") != "yes":
+            probs.append(f"{key[0]} #{key[1]}: opened_live={t.get('opened_live')!r}, not 'yes'")
+    return probs
+
+
+def newest_live_trades(
+    trades: list[dict], dates: dict[str, str], asset: str = "BTC", n: int = 40, until: str | None = None
+) -> list[tuple[str, int]]:
+    """Batch selection rule: the n newest live trades of an asset by stream date (then index), dates <= until."""
+    pool = [
+        t
+        for t in trades
+        if t.get("opened_live") == "yes"
+        and t.get("asset") == asset
+        and dates.get(t["stream"])
+        and (until is None or str(dates[t["stream"]])[:10] <= until)
+    ]
+    pool.sort(key=lambda t: (str(dates[t["stream"]])[:10], t["i"]), reverse=True)
+    return [(t["stream"], t["i"]) for t in pool[:n]]
+
+
+def relabel(x_lo: float, x_hi: float, lo: float, hi: float) -> str:
+    """applied if [x_lo, x_hi] lies inside [lo, hi], violated if fully outside, unknown if it straddles a bound."""
+    if lo <= x_lo and x_hi <= hi:
+        return "applied"
+    if x_hi < lo or x_lo > hi:
+        return "violated"
+    return "unknown"
+
+
+def numeric_mismatches(labels: list[dict]) -> list[str]:
+    """Rows whose hand label differs from the label recomputed from x_lo / x_hi at the base bounds."""
+    out = []
+    for r in labels:
+        if r["rule"] in NUMERIC_BOUNDS and r["x_lo"] is not None:
+            lab = relabel(r["x_lo"], r["x_hi"], *NUMERIC_BOUNDS[r["rule"]])
+            if lab != r["label"]:
+                out.append(f"{r['stream']} #{r['i']} {r['rule']}: hand {r['label']} vs numbers {lab}")
+    return out
+
+
+def _share_block(rows: list[tuple[str, str]]) -> dict:
+    """rows: (stream, label) -> counts, share applied of known, Wilson and cluster-bootstrap CIs."""
+    c = Counter(lab for _, lab in rows)
+    known = [(s, lab == "applied") for s, lab in rows if lab != "unknown"]
+    k, n = c["applied"], c["applied"] + c["violated"]
+    ci, cl = wilson(k, n), cluster_boot_share(known)
+    return {
+        "applied": k,
+        "violated": c["violated"],
+        "unknown": c["unknown"],
+        "known": n,
+        "n_streams_known": len({s for s, _ in known}),
+        "share_applied_of_known": round(k / n, 3) if n else None,
+        "wilson95": [round(x, 3) for x in ci] if ci else None,
+        "cluster95": [round(x, 3) for x in cl] if cl else None,
+    }
+
+
+def strict_label(r: dict) -> str:
+    """Primary label: an 'applied' trigger / level_block resting only on words said after the fill = unknown."""
+    if r["rule"] in SAID_RULES and r["label"] == "applied" and r["said"] == "after":
+        return "unknown"
+    return r["label"]
+
+
+def label_shares(labels: list[dict], outcomes: dict[tuple[str, int], str] | None = None) -> dict:
+    """Per rule: applied / violated / unknown counts and the share applied among known labels.
+
+    Primary counts are strict (strict_label); for direction / trigger / level_block also the lenient
+    counts (post-entry self-reports taken at face value). CIs: Wilson (trade level) and a cluster
+    bootstrap over streams. With outcomes ((stream, i) -> win / be / loss / null) also the win share
+    among known outcomes for applied vs violated trades: descriptive only (tiny n, labels from notes
+    written after the result); for be_partfix and target_rr it is partly circular, because an exit
+    at BE or at the fix is itself the evidence of 'applied'.
+    """
+    trades = {(r["stream"], r["i"]) for r in labels}
+    per: dict[str, dict] = {}
+    for rule, definition in LABEL_RULES:
+        rows = [r for r in labels if r["rule"] == rule]
+        block = {"definition": definition, "n_trades": len(rows)} | _share_block([(r["stream"], strict_label(r)) for r in rows])
+        if rule in SAID_RULES:
+            block["lenient"] = _share_block([(r["stream"], r["label"]) for r in rows])
+            block["applied_said_after"] = sum(r["label"] == "applied" and r["said"] == "after" for r in rows)
+        if outcomes is not None:
+            for lab in ("applied", "violated"):
+                ocs = [outcomes[(r["stream"], r["i"])] for r in rows if strict_label(r) == lab]
+                kn = [o for o in ocs if o in ("win", "be", "loss")]
+                w = sum(o == "win" for o in kn)
+                wci = wilson(w, len(kn))
+                block[f"win_of_known_outcome_{lab}"] = {
+                    "n": len(kn),
+                    "win": w,
+                    "share": round(w / len(kn), 3) if kn else None,
+                    "wilson95": [round(x, 3) for x in wci] if wci else None,
+                }
+        per[rule] = block
+    return {"n_trades": len(trades), "n_streams": len({s for s, _ in trades}), "rules": per}
+
+
+def label_sensitivity(labels: list[dict], stream_start_min: dict[str, float | None] | None = None) -> dict:
+    """Numeric rules relabelled at each SENSITIVITY bound from x_lo / x_hi (rows without numbers keep the hand label).
+
+    nyse_window also gets 'covered' variants: trades from streams that started after the window
+    closed (start > hi), or with under 10 minutes of the window left (start > hi - 10), are dropped
+    as 'outside the stream', because a live trade cannot be opened before its stream began.
+    """
+    out: dict[str, list[dict]] = {}
+    for rule, variants in SENSITIVITY.items():
+        rows = [r for r in labels if r["rule"] == rule]
+        res = []
+        for lo, hi in variants:
+            lab = [(r, relabel(r["x_lo"], r["x_hi"], lo, hi) if r["x_lo"] is not None else r["label"]) for r in rows]
+            v = {"bounds": [lo, hi], "all": _share_block([(r["stream"], x) for r, x in lab])}
+            if rule == "nyse_window" and stream_start_min is not None:
+                for name, slack in (("covered", 0.0), ("covered_10min", 10.0)):
+                    keep = [
+                        (r["stream"], x)
+                        for r, x in lab
+                        if (stream_start_min.get(r["stream"]) is None or stream_start_min[r["stream"]] <= hi - slack)
+                    ]
+                    v[name] = _share_block(keep) | {"dropped_trades": len(lab) - len(keep)}
+            res.append(v)
+        out[rule] = res
+    return out
+
+
+def us_dst(d: Any) -> bool:
+    """US daylight saving time on date d: second Sunday of March .. first Sunday of November (exclusive)."""
+    from datetime import date, timedelta
+
+    def nth_sunday(month: int, nth: int) -> date:
+        first = date(d.year, month, 1)
+        return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (nth - 1))
+
+    return nth_sunday(3, 2) <= d < nth_sunday(11, 1)
+
+
+_ISO_T = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?")
+_HM = re.compile(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b")
+
+
+def stream_start_min(n: dict) -> float | None:
+    """Minutes from the NYSE open (13:30 UTC in US DST, else 14:30) to the stream start (video 00:00) in notes."""
+    from datetime import date
+
+    tm = n.get("time_mapping")
+    cands = [n.get("t0_utc")]
+    if isinstance(tm, dict):
+        cands += [tm.get(k) for k in ("video_t0_utc", "t0_utc", "video_00_00_utc")]
+    elif isinstance(tm, str):
+        cands.append(tm)
+    for c in cands:
+        if not isinstance(c, str) or not c:
+            continue
+        m = _ISO_T.search(c)
+        if m:
+            d, hh, mm, ss = date.fromisoformat(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
+        else:
+            m2 = _HM.search(c)
+            if not m2 or not n.get("date"):
+                continue
+            d, hh, mm, ss = date.fromisoformat(str(n["date"])[:10]), int(m2.group(1)), int(m2.group(2)), int(m2.group(3) or 0)
+        open_min = 13 * 60 + 30 if us_dst(d) else 14 * 60 + 30
+        return round(hh * 60 + mm + ss / 60 - open_min, 1)
+    return None
+
+
 def load(streams_dir: Path, md_dir: Path) -> tuple[dict[str, dict], dict[str, str]]:
     notes = {}
     for p in sorted(streams_dir.glob("*/notes.json")):
@@ -1159,6 +1443,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--first-rows", type=int, default=0, help="only the first N rows of ids.txt (0 = all; 112 = v1 batch)")
     ap.add_argument("--quiet", action="store_true", help="print only the totals")
+    ap.add_argument("--labels", type=Path, default=DEFAULT_LABELS, help="hand labels CSV 'rule -> trade' (skipped if missing)")
     a = ap.parse_args()
     notes, md = load(a.streams_dir, a.md_dir)
     ids = read_ids(a.streams_dir / "ids.txt")
@@ -1171,6 +1456,24 @@ def main() -> None:
     res = rollup(notes, md, batches)
     res["archive_rows"] = len(ids)
     res["gaps"] = gaps(ids, set(notes))
+    if a.labels and a.labels.exists():
+        labels = load_labels(a.labels)
+        probs = check_label_trades(labels, res["trades"])
+        if probs:
+            raise SystemExit("labels CSV does not match the rollup trades:\n  " + "\n  ".join(probs))
+        outcomes = {(t["stream"], t["i"]): t["outcome"] for t in res["trades"]}
+        res["rule_labels"] = label_shares(labels, outcomes)
+        lab_streams = {r["stream"] for r in labels}
+        starts = {s: stream_start_min(notes[s]) for s in lab_streams}
+        res["rule_labels"]["stream_start_min_after_nyse_open"] = starts
+        res["rule_labels"]["sensitivity"] = label_sensitivity(labels, starts)
+        res["rule_labels"]["numeric_mismatches"] = numeric_mismatches(labels)
+        dates = {s: str(n.get("date")) for s, n in notes.items()}
+        if not lab_streams:
+            raise SystemExit(f"labels CSV {a.labels} is empty")
+        until = max(dates[s][:10] for s in lab_streams)
+        pick = set(newest_live_trades(res["trades"], dates, "BTC", len({(r["stream"], r["i"]) for r in labels}), until))
+        res["rule_labels"]["selection_matches_newest_btc_live"] = pick == {(r["stream"], r["i"]) for r in labels}
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     print(
@@ -1181,6 +1484,7 @@ def main() -> None:
     keys += ("n_r_said_by_outcome", "median_r_wins_with_r", "mean_r_range_filled", "accounts", "n_full_prices")
     for name in ("live", "uncertain_live", "live_or_unknown"):
         print(name, json.dumps({k: res[name][k] for k in keys}, ensure_ascii=False))
+    _print_labels(res)
     if a.quiet:
         return
     for s, st in res["by_side"].items():
@@ -1251,6 +1555,39 @@ def main() -> None:
     for name, d in res["rules_only_by_era_stream_share"].items():
         print(f"  {name:24s}", " ".join(f"{v:.2f}" if v is not None else "  — " for v in d.values()))
     print(f"wrote {a.out}")
+
+
+def _print_labels(res: dict) -> None:
+    if "rule_labels" not in res:
+        return
+    lab = res["rule_labels"]
+    print(f"hand labels: trades={lab['n_trades']} streams={lab['n_streams']}  (descriptive, notes written after the result)")
+    print("rule          app/vio/unk  share|known  wilson95       cluster95      win|known app  win|known vio")
+    for rule, b in lab["rules"].items():
+        wa, wv = b.get("win_of_known_outcome_applied", {}), b.get("win_of_known_outcome_violated", {})
+        print(
+            f"  {rule:12s} {b['applied']:3d}/{b['violated']:2d}/{b['unknown']:2d}  {b['share_applied_of_known']}  "
+            f"{b['wilson95']}  {b['cluster95']}  {wa.get('win')}/{wa.get('n')}  {wv.get('win')}/{wv.get('n')}"
+        )
+        if "lenient" in b:
+            le = b["lenient"]
+            print(
+                f"    lenient (post-entry words counted, {b['applied_said_after']} such): {le['applied']}/{le['violated']}/{le['unknown']}"
+                f"  {le['share_applied_of_known']}  {le['wilson95']}  {le['cluster95']}"
+            )
+    print("sensitivity (numeric rules relabelled from x_lo/x_hi):")
+    for rule, vs in lab.get("sensitivity", {}).items():
+        for v in vs:
+            line = f"  {rule:12s} {str(v['bounds']):16s}"
+            for name in ("all", "covered", "covered_10min"):
+                if name in v:
+                    b = v[name]
+                    extra = f" -{b['dropped_trades']}" if "dropped_trades" in b else ""
+                    line += f"  {name}{extra}: {b['applied']}/{b['violated']}/{b['unknown']} {b['share_applied_of_known']} w{b['wilson95']} c{b['cluster95']}"
+            print(line)
+    print("numeric mismatches (hand vs x at base bounds):", lab.get("numeric_mismatches"))
+    print("selection = newest BTC live trades by stream date:", lab.get("selection_matches_newest_btc_live"))
+    print("stream start, min after NYSE open:", json.dumps(lab.get("stream_start_min_after_nyse_open"), sort_keys=True))
 
 
 if __name__ == "__main__":

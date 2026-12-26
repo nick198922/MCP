@@ -1,0 +1,1 @@
+- Savage, архів стрімів, крок 2dq: розібрано рядок 190 `tUCRb8Gjp0Y` (№221, 19.02.2026), t0 16:35:21 UTC, 4 угоди наживо (SNX ×2, BTC, INJ). Додано нотатку `docs/library/savage-streams/2026-02-19-tUCRb8Gjp0Y.md`, рядок у «Журналі архіву» і запис у п. A картки `IDEA-20261219-savage-system`.

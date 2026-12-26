@@ -1138,7 +1138,10 @@ DEFAULT_LABELS_BATCH3 = DEFAULT_LABELS.with_name("2026-12-26-savage-rule-labels-
 # Batch 4 (ranks 121..160, 04.04.2025-28.04.2026, first with US winter time): registered alone before
 # labelling, docs/verification/2026-12-26-savage-rule-labels-batch4-registration.md.
 DEFAULT_LABELS_BATCH4 = DEFAULT_LABELS.with_name("2026-12-26-savage-rule-labels-batch4.csv")
-DEFAULT_LABEL_FILES = (DEFAULT_LABELS, DEFAULT_LABELS_BATCH2, DEFAULT_LABELS_BATCH3, DEFAULT_LABELS_BATCH4)
+# Batch 5 (ranks 161..168, the last BTC live trades, 19.02-04.04.2025): registered alone before labelling,
+# docs/verification/2026-12-26-savage-rule-labels-batch5-registration.md; labelled 27.12.
+DEFAULT_LABELS_BATCH5 = DEFAULT_LABELS.with_name("2026-12-27-savage-rule-labels-batch5.csv")
+DEFAULT_LABEL_FILES = (DEFAULT_LABELS, DEFAULT_LABELS_BATCH2, DEFAULT_LABELS_BATCH3, DEFAULT_LABELS_BATCH4, DEFAULT_LABELS_BATCH5)
 LABEL_VALUES = ("applied", "violated", "unknown")
 # When the evidence was said relative to the entry (direction / trigger / level_block only):
 # 'after' = told after the fill (self-report); an applied label said after counts as unknown in the

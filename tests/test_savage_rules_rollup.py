@@ -758,7 +758,9 @@ def test_real_labels_batch1_shape():
         # 'Закрепа пока нет' 3 min before the fill, notes do not show the hold status at the fill.
         "trigger": (5, 5, 30),
         "stop_size": (28, 1, 11),
-        "stop_place": (12, 1, 27),
+        # gbRIxt2yYb8 #1 / IesljJ-9rzg #2 applied -> unknown (batch 5 registration, review B batch 4
+        # note 8): stop within 0.01 % of the low = unknown by the LABEL_RULES text.
+        "stop_place": (10, 1, 29),
         "target_rr": (20, 3, 17),
         "be_partfix": (29, 1, 10),
         "nyse_window": (22, 16, 2),
@@ -770,6 +772,8 @@ def test_real_labels_batch1_shape():
     assert sym == {"direction": (3, 0), "level_block": (7, 0), "trigger": (5, 2)}
     by0 = {(r["stream"], r["i"], r["rule"]): r for r in labels}
     assert by0[("gbRIxt2yYb8", 1, "trigger")]["label"] == "unknown"
+    for key in (("gbRIxt2yYb8", 1, "stop_place"), ("IesljJ-9rzg", 2, "stop_place")):
+        assert by0[key]["label"] == "unknown" and "registration batch 5" in by0[key]["evidence"]
     by = {(r["stream"], r["i"], r["rule"]): r for r in labels}
     assert by[("uGfHhgzlCqU", 0, "level_block")]["said"] == by[("uGfHhgzlCqU", 0, "trigger")]["said"] == "after"
     assert by[("uGfHhgzlCqU", 2, "trigger")]["said"] == "before"  # rule said [2:38:09], trade 3 a minute later
@@ -870,7 +874,8 @@ def test_real_labels_batch3_shape():
     assert (tr["applied"], tr["violated"], tr["symmetric"]["applied"], tr["symmetric"]["violated"]) == (7, 16, 7, 6)
     pooled_rules = rr.label_shares(pooled)["rules"]
     sp, be = pooled_rules["stop_place"], pooled_rules["be_partfix"]
-    assert (sp["applied"], sp["violated"], sp["unknown"]) == (15, 1, 104)
+    # 15 / 1 / 104 before the batch-1 stop_place fix of the batch 5 registration.
+    assert (sp["applied"], sp["violated"], sp["unknown"]) == (13, 1, 106)
     assert (be["applied"], be["violated"], be["unknown"]) == (87, 6, 27)
 
 
@@ -934,6 +939,66 @@ def test_real_labels_batch4_shape():
     st, be = pr["stop_size"], pr["be_partfix"]
     assert (st["applied"], st["violated"], st["unknown"]) == (85, 9, 66)
     assert (be["applied"], be["violated"], be["unknown"]) == (103, 6, 51)
+
+
+def test_real_labels_batch5_shape():
+    from datetime import date
+
+    labels = rr.load_labels(rr.DEFAULT_LABELS_BATCH5)
+    assert rr.DEFAULT_LABEL_FILES[-1] == rr.DEFAULT_LABELS_BATCH5 and len(rr.DEFAULT_LABEL_FILES) == 5
+    assert len(labels) == 72
+    trades = {(r["stream"], r["i"]) for r in labels}
+    # Registered list: ranks 161..168, the last BTC live trades (uXiSEGnpZXA #1 .. qDplKPRmT6w #0).
+    assert trades == {
+        ("uXiSEGnpZXA", 1),
+        ("qCbBH49jFfw", 0),
+        ("E-MwwFvyd-U", 6),
+        ("E-MwwFvyd-U", 4),
+        ("qDplKPRmT6w", 3),
+        ("qDplKPRmT6w", 2),
+        ("qDplKPRmT6w", 1),
+        ("qDplKPRmT6w", 0),
+    }
+    for rule, _ in rr.LABEL_RULES:
+        assert sum(r["rule"] == rule for r in labels) == 8
+    assert all(r["evidence"].strip() for r in labels if r["label"] != "unknown")
+    assert all(r["said"] for r in labels if r["rule"] in rr.SAID_RULES and r["label"] != "unknown")
+    assert rr.numeric_mismatches(labels) == []
+    res = rr.label_shares(labels)["rules"]
+    got = {k: (b["applied"], b["violated"], b["unknown"]) for k, b in res.items()}
+    assert got == {
+        "direction": (5, 0, 3),
+        "zone_pd": (0, 0, 8),
+        "level_block": (0, 0, 8),
+        # review B (27.12): qDplKPRmT6w #0 trigger and qCbBH49jFfw #0 BE -> unknown (were 1/2/5, 4/0/4)
+        "trigger": (1, 1, 6),
+        "stop_size": (7, 1, 0),
+        "stop_place": (0, 0, 8),
+        "target_rr": (0, 1, 7),
+        "be_partfix": (3, 0, 5),
+        "nyse_window": (6, 2, 0),
+    }
+    # The post hoc price-fact dict was not extended for batch 5 (registration).
+    assert not any(k[:2] in trades for k in rr.PRICE_FACT_SAID_POST_HOC)
+    by = {(r["stream"], r["i"], r["rule"]): r for r in labels}
+    for (sid, i), d in {("uXiSEGnpZXA", 1): date(2025, 4, 4), ("qDplKPRmT6w", 0): date(2025, 2, 19)}.items():
+        want = "NYSE 13:30 UTC" if rr.us_dst(d) else "NYSE 14:30 UTC"
+        assert want in by[(sid, i, "nyse_window")]["evidence"], (sid, i)
+    # Pool 1-5 = all 168 BTC live trades, no overlap (merge_label_files raises on a duplicate).
+    pooled = rr.merge_label_files({p.name: rr.load_labels(p) for p in rr.DEFAULT_LABEL_FILES})
+    assert len(pooled) == 168 * 9 and len({(r["stream"], r["i"]) for r in pooled}) == 168
+    pr = rr.label_shares(pooled)["rules"]
+    tr, ny, sp = pr["trigger"], pr["nyse_window"], pr["stop_place"]
+    assert (tr["applied"], tr["violated"], tr["symmetric"]["applied"], tr["symmetric"]["violated"]) == (8, 24, 8, 8)
+    assert tr["unknown"] == 136
+    assert (ny["applied"], ny["violated"], ny["unknown"]) == (96, 63, 9)
+    assert (sp["applied"], sp["violated"], sp["unknown"]) == (16, 1, 151)  # 18 / 1 before the batch-1 fix
+    st, be = pr["stop_size"], pr["be_partfix"]
+    assert (st["applied"], st["violated"], st["unknown"]) == (92, 10, 66)
+    assert (be["applied"], be["violated"], be["unknown"]) == (106, 6, 56)
+    # Both review-B changes are unknown with no 'said' (a strict unknown, not a symmetric drop).
+    assert by[("qDplKPRmT6w", 0, "trigger")]["label"] == "unknown" and not by[("qDplKPRmT6w", 0, "trigger")]["said"]
+    assert by[("qCbBH49jFfw", 0, "be_partfix")]["label"] == "unknown"
 
 
 def test_price_fact_label_overrides_only_listed_rows():

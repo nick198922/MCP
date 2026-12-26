@@ -200,7 +200,7 @@ wxy534VrAok,0,nyse_window,applied,,87,90,entry ≈15:57-16:00 UTC; NYSE 14:30 UT
 gbRIxt2yYb8,1,direction,applied,before,,,"rule 'with accumulation in limits and such delta there are no shorts' [36:01], entry [1:10:22]; long"
 gbRIxt2yYb8,1,zone_pd,unknown,,,,
 gbRIxt2yYb8,1,level_block,unknown,,,,
-gbRIxt2yYb8,1,trigger,violated,before,,,'Закрепа пока нет. рассмотрел вот тут вторую попытку' [1:07:37 = 15:47:07; entry ≈15:50] (he allows aggressive entries [37:04])
+gbRIxt2yYb8,1,trigger,unknown,,,,"'Закрепа пока нет. рассмотрел вот тут вторую попытку' [1:07:37 = 15:47:07] vs entry ≈15:50: notes do not show whether the hold formed in the 3 min before the fill (fix 26.12, review B batch 2, non-blocking 2)"
 gbRIxt2yYb8,1,stop_size,applied,,0.0054,0.0054,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %)"
 gbRIxt2yYb8,1,stop_place,applied,,,,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %)"
 gbRIxt2yYb8,1,target_rr,unknown,,,,targets []

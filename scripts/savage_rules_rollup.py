@@ -1132,7 +1132,10 @@ DEFAULT_LABELS = Path(__file__).resolve().parent.parent / "docs/verification/202
 # Batch 2 (BTC live trades ranked 41..80 by stream date) reuses LABEL_RULES and the bounds unchanged;
 # its registration (trade list) is docs/verification/2026-12-26-savage-rule-labels-batch2-registration.md.
 DEFAULT_LABELS_BATCH2 = DEFAULT_LABELS.with_name("2026-12-26-savage-rule-labels-batch2.csv")
-DEFAULT_LABEL_FILES = (DEFAULT_LABELS, DEFAULT_LABELS_BATCH2)
+# Batch 3 (ranks 81..120, 29.04-10.07.2026): registered alone before labelling,
+# docs/verification/2026-12-26-savage-rule-labels-batch3-registration.md.
+DEFAULT_LABELS_BATCH3 = DEFAULT_LABELS.with_name("2026-12-26-savage-rule-labels-batch3.csv")
+DEFAULT_LABEL_FILES = (DEFAULT_LABELS, DEFAULT_LABELS_BATCH2, DEFAULT_LABELS_BATCH3)
 LABEL_VALUES = ("applied", "violated", "unknown")
 # When the evidence was said relative to the entry (direction / trigger / level_block only):
 # 'after' = told after the fill (self-report); an applied label said after counts as unknown in the

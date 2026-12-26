@@ -1131,6 +1131,8 @@ DEFAULT_LABELS = Path(__file__).resolve().parent.parent / "docs/verification/202
 LABEL_VALUES = ("applied", "violated", "unknown")
 # When the evidence was said relative to the entry (direction / trigger / level_block only):
 # 'after' = told after the fill (self-report); counted as unknown in the strict (primary) shares.
+# at_entry = said within the entry's one-minute candle AND describing the market in the present
+# tense; past tense about his own fill ('I tapped it') = after.
 SAID_VALUES = ("", "before", "at_entry", "after")
 SAID_RULES = ("direction", "level_block", "trigger")
 LABEL_REQUIRED_COLUMNS = ("stream", "i", "rule", "label", "evidence")
@@ -1147,7 +1149,11 @@ LABEL_RULES: tuple[tuple[str, str], ...] = (
         "a conditional plan ('if it flips, one can tap') without a sign that the condition was met before the fill = unknown",
     ),
     ("stop_size", "stop known and <= 1 % from entry (x = distance as a decimal fraction); > 1 % or no stop = violated"),
-    ("stop_place", "stop behind the sweep low/high or the nearest volume reference (within 0.01 % of it); size alone = unknown"),
+    (
+        "stop_place",
+        "stop behind the sweep low/high, the nearest volume reference or his named invalidation level = applied; on the inner side by more than 0.01 % = violated; "
+        "within 0.01 % either side, or size alone = unknown",
+    ),
     ("target_rr", "first target / fix at 0.8-1.6R (x = R); outside = violated; a tool top alone is not a first target (unknown)"),
     ("be_partfix", "BE after the first impulse and / or a 75-90 % fix at the target; an explicit miss in the notes = violated"),
     (
@@ -1171,9 +1177,12 @@ def _opt_float(row: dict, key: str) -> float | None:
     if not v:
         return None
     try:
-        return float(v)
+        f = float(v)
     except ValueError:
         raise ValueError(f"non-numeric {key}={v!r} in label row {row}") from None
+    if f != f or f in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite {key}={v!r} in label row {row}")
+    return f
 
 
 def load_labels(path: Path) -> list[dict]:
@@ -1209,6 +1218,8 @@ def load_labels(path: Path) -> list[dict]:
                 raise ValueError(f"bad said={said!r} in label row {row}")
             if row["rule"] == "direction" and row["label"] == "applied" and said != "before":
                 raise ValueError(f"direction 'applied' needs a bias said before the entry: {row}")
+            if row["rule"] in SAID_RULES and row["label"] == "applied" and not said:
+                raise ValueError(f"{row['rule']} 'applied' needs 'said' (before / at_entry / after): {row}")
             x_lo, x_hi = _opt_float(row, "x_lo"), _opt_float(row, "x_hi")
             if (x_lo is None) != (x_hi is None) or (x_lo is not None and x_hi is not None and x_lo > x_hi):
                 raise ValueError(f"bad x_lo / x_hi in label row {row}")
@@ -1458,6 +1469,8 @@ def main() -> None:
         res["rule_labels"]["sensitivity"] = label_sensitivity(labels, starts)
         res["rule_labels"]["numeric_mismatches"] = numeric_mismatches(labels)
         dates = {s: str(n.get("date")) for s, n in notes.items()}
+        if not lab_streams:
+            raise SystemExit(f"labels CSV {a.labels} is empty")
         until = max(dates[s][:10] for s in lab_streams)
         pick = set(newest_live_trades(res["trades"], dates, "BTC", len({(r["stream"], r["i"]) for r in labels}), until))
         res["rule_labels"]["selection_matches_newest_btc_live"] = pick == {(r["stream"], r["i"]) for r in labels}

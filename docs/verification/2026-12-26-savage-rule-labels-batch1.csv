@@ -22,7 +22,7 @@ uGfHhgzlCqU,1,zone_pd,unknown,,,,
 uGfHhgzlCqU,1,level_block,unknown,,,,
 uGfHhgzlCqU,1,trigger,unknown,,,,'the moment of the order is not spoken'
 uGfHhgzlCqU,1,stop_size,applied,,0.00743,0.00743,"42,524.9 'Стоп: 318,3 (0,743%)' at the session low 42,522.0"
-uGfHhgzlCqU,1,stop_place,applied,,,,"42,524.9 at the session low 42,522.0 (2.9 above it, within 0.01 %)"
+uGfHhgzlCqU,1,stop_place,unknown,,,,"42,524.9 vs the session low 42,522.0: 2.9 (0.007 %) on the inner side, inside the 0.01 % no-call band"
 uGfHhgzlCqU,1,target_rr,applied,,1.3,1.3,'один к одному и три... Это будет первый таргет' [2:31:54-2:32:55]
 uGfHhgzlCqU,1,be_partfix,applied,,,,"red axis label 42,855.5 (entry + 13) - the same BE+ pattern as trade 1"
 uGfHhgzlCqU,1,nyse_window,violated,,148,156,entry 16:58-17:06 UTC; NYSE 14:30 UTC (+148 min)
@@ -65,7 +65,7 @@ kXygOHFwESA,1,nyse_window,applied,,1,2,entry ≈14:31-14:32 UTC; NYSE 14:30 UTC 
 -2iSjI96mdM,1,direction,unknown,,,,
 -2iSjI96mdM,1,zone_pd,unknown,,,,
 -2iSjI96mdM,1,level_block,applied,before,,,"M15 FVG tapped ('ФВГшечку зацепил' [07:01]), fill [08:23]"
--2iSjI96mdM,1,trigger,applied,at_entry,,,'Прямо медно чётко ударился. Так ну я тапнул биточек' [08:23]
+-2iSjI96mdM,1,trigger,applied,after,,,'Прямо медно чётко ударился. Так ну я тапнул биточек' [08:23]
 -2iSjI96mdM,1,stop_size,applied,,0.00552,0.00552,"46,730.9 'Стоп 259,3 (0,552 %)'"
 -2iSjI96mdM,1,stop_place,unknown,,,,"size only, place not described"
 -2iSjI96mdM,1,target_rr,unknown,,,,only the tool (R:R 3.96); first target not named
@@ -121,7 +121,7 @@ RGOj8HIfhZo,0,zone_pd,unknown,,,,
 RGOj8HIfhZo,0,level_block,unknown,,,,
 RGOj8HIfhZo,0,trigger,unknown,,,,
 RGOj8HIfhZo,0,stop_size,applied,,0.00488,0.00488,"59,570.7 'Стоп: 291,9 (0,488%)' under the 59,500-59,600 zone"
-RGOj8HIfhZo,0,stop_place,applied,,,,"59,570.7 'Стоп: 291,9 (0,488%)' under the 59,500-59,600 zone"
+RGOj8HIfhZo,0,stop_place,violated,,,,"59,570.7 'Стоп: 291,9 (0,488%)' is inside the 59,500-59,600 zone, 0.12 % above his invalidation level 59,500 ('zone is off after a body close below 59,500' [19:38])"
 RGOj8HIfhZo,0,target_rr,unknown,,,,only the tool target 3.13R
 RGOj8HIfhZo,0,be_partfix,violated,,,,'можно было этот импульс подфиксировать... давало один к полтора... Ну не успел' [17:31-18:34] (BE done)
 RGOj8HIfhZo,0,nyse_window,applied,,59,61,entry ≈15:29-15:31 UTC; NYSE 14:30 UTC (+59..61 min)
@@ -173,7 +173,7 @@ RD56CpXzrOg,2,nyse_window,violated,,96,97,entry ≈16:06-16:07 UTC; NYSE 14:30 U
 RD56CpXzrOg,1,direction,unknown,,,,
 RD56CpXzrOg,1,zone_pd,unknown,,,,
 RD56CpXzrOg,1,level_block,unknown,,,,
-RD56CpXzrOg,1,trigger,applied,at_entry,,,'На ретесте тоже можно прожимать попробовать. Я на двух аккаунтах зажал' [06:56]
+RD56CpXzrOg,1,trigger,applied,after,,,'На ретесте тоже можно прожимать попробовать. Я на двух аккаунтах зажал' [06:56]
 RD56CpXzrOg,1,stop_size,unknown,,,,stop null
 RD56CpXzrOg,1,stop_place,unknown,,,,stop null
 RD56CpXzrOg,1,target_rr,applied,,1.0,1.0,'Один к одному … таргет первый' [08:33]
@@ -218,7 +218,7 @@ IesljJ-9rzg,2,nyse_window,applied,,37,37,entry ≈15:07 UTC; NYSE 14:30 UTC (+37
 IesljJ-9rzg,1,direction,unknown,,,,'лонг only... no shorts at all today' [1:21:12] said after the entry [02:07]; context has no time
 IesljJ-9rzg,1,zone_pd,unknown,,,,
 IesljJ-9rzg,1,level_block,unknown,,,,
-IesljJ-9rzg,1,trigger,applied,at_entry,,,"'Есть у нас две инверсии. Я собственно одну из них зажал' [02:07], fill ≈01:00"
+IesljJ-9rzg,1,trigger,applied,after,,,"'Есть у нас две инверсии. Я собственно одну из них зажал' [02:07], fill ≈01:00"
 IesljJ-9rzg,1,stop_size,applied,,0.0029,0.0029,"≈75,212 = ≈58 under the 14:34 low; 1R ≈216 (0.29 %)"
 IesljJ-9rzg,1,stop_place,applied,,,,"≈75,212 = ≈58 under the 14:34 low; 1R ≈216 (0.29 %)"
 IesljJ-9rzg,1,target_rr,unknown,,,,"part fix 'получилось там 0,7' unit not said; 'fix at 1:2' may refer to this trade"

@@ -621,10 +621,13 @@ def test_load_labels_rejects_bad_rows(tmp_path):
         "aaa,0,trigger,applied,,,,x\naaa,0,trigger,unknown,,,,y\n",  # duplicate (stream, i, rule)
         "aaa,0,trigger,applied,later,,,x\n",  # bad 'said'
         "aaa,0,direction,applied,after,,,x\n",  # direction needs a bias said before the entry
+        "aaa,0,trigger,applied,,,,x\n",  # applied trigger without 'said' would count as strictly applied
+        "aaa,0,level_block,applied,,,,x\n",  # same for level_block
         "aaa,0,stop_size,applied,,0.005,,x\n",  # x_lo without x_hi
         "aaa,0,stop_size,applied,,0.006,0.005,x\n",  # x_lo > x_hi
         "aaa,0,stop_size,applied,,0,5%,x\n",  # non-numeric x
         ",0,stop_size,applied,,,,x\n",  # empty stream
+        "aaa,0,stop_size,applied,,nan,0.01,x\n",  # non-finite x
     ]
     for body in bad:
         p.write_text(HDR + body, encoding="utf-8")
@@ -634,8 +637,8 @@ def test_load_labels_rejects_bad_rows(tmp_path):
     with pytest.raises(ValueError, match="missing columns"):
         rr.load_labels(p)
     # The old 5-column format still loads (said / x empty).
-    p.write_text("stream,i,rule,label,evidence\naaa,0,trigger,applied,x\n", encoding="utf-8")
-    assert rr.load_labels(p)[0] | {"evidence": "x"} == _lab("aaa", 0, "trigger", "applied")
+    p.write_text("stream,i,rule,label,evidence\naaa,0,stop_size,applied,x\n", encoding="utf-8")
+    assert rr.load_labels(p)[0] | {"evidence": "x"} == _lab("aaa", 0, "stop_size", "applied")
 
 
 def test_check_label_trades_flags_missing_and_not_live():
@@ -722,9 +725,9 @@ def test_real_labels_batch1_shape():
         "direction": (3, 0, 37),
         "zone_pd": (3, 1, 36),
         "level_block": (7, 1, 32),
-        "trigger": (8, 6, 26),
+        "trigger": (5, 6, 29),
         "stop_size": (28, 1, 11),
-        "stop_place": (14, 0, 26),
+        "stop_place": (12, 1, 27),
         "target_rr": (20, 3, 17),
         "be_partfix": (29, 1, 10),
         "nyse_window": (22, 16, 2),

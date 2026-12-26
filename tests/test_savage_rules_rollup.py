@@ -250,3 +250,189 @@ def test_load_and_main(tmp_path, monkeypatch):
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["n_streams_notes"] == 1 and data["n_streams_md"] == 1
     assert data["trade_rows"] == 5
+    assert data["gaps"] == [] and data["archive_rows"] == 0
+
+
+# --- C2: second-batch schema (rows 113+), periods, CIs (real strings from the notes, 26.12) ---
+
+
+@pytest.mark.parametrize(
+    "trade, cls",
+    [
+        ({"result": "SL -0.5 % (row 163)"}, "loss"),
+        ({"result": "13 EUR NY Short SL −0.5 % rr 2.8"}, "loss"),
+        ({"result_notion": "BE (row 167)"}, "be"),
+        ({"notion": "10 XAU NY Long TP +1.2 % rr 1.2"}, "win"),
+        ({"outcome": "Notion 410 'Part fix' +0.4 % ('первый таргет'). UM: T1 15:26"}, "win"),
+        ({"result": "SL: Notion 306 -0.5 % edited 15:24:52"}, "loss"),
+        # MFE clause must not hide the journal tag after the arrow.
+        ({"outcome": "UM stop 6.637 at 17:13 UTC (after the stream, MFE 0.47 R) -> Notion 315 SL"}, "loss"),
+        # 'null ...' lead with a journal result behind it.
+        ({"result": "null on the stream; Notion 248 Part fix +0.7 % (after the stream)"}, "win"),
+        # BE next to a target-1 / partial fix is the remainder: a win (v1 definition).
+        ({"result": "T1 + BE (Notion 266, +1.2 %); not separable from the 25.02 add"}, "win"),
+        ({"result": "partial +0.4 %, remainder BE (Notion 421, result +0.004)"}, "win"),
+        ({"result": "Part fix, BE, +0.35 % (row 134)"}, "win"),
+        # Our 1m reconstruction without a journal tag is not his result.
+        ({"outcome": "on air UM high 0.4174 at 15:00 (+0.54 R); after the stream high 0.4178"}, "null"),
+        ({"outcome": "after the stream on Bybit: stop never touched on 12.06; 1 R 0.03000 at 18:03"}, "null"),
+        ({"outcome": "UM: MFE 0.74 R (low ≈2.481), T1 not touched -> BE", "result_r": "0.0"}, "be"),
+        ({"result": "75 % fixed on air ('Я по 75% посрезал' [1:17:16]); remainder null"}, "win"),
+        # v1 field present: second-batch fields are ignored (v1 rows keep their class).
+        ({"result": "not reported", "outcome": "UM: 79 000 reached (+1.09R)"}, "null"),
+    ],
+)
+def test_second_batch_outcomes(trade, cls):
+    assert rr.outcome(trade) == cls
+
+
+def test_second_batch_fields():
+    assert rr.norm_asset("BERAUSDT perp (Bybit card)") == "BERA"
+    t = {"symbol": "NMRUSDT perp", "side": "short", "opened_on_stream": "True", "outcome": "Notion 417 BE"}
+    res = rr.rollup({"s1": {"date": "2025-07-01", "live_trades": [t]}}, {})
+    row = res["trades"][0]
+    assert row["asset"] == "NMR" and row["opened_live"] == "yes" and row["era"] == "2025-06..09"
+    assert row["outcome"] == "be" and row["source"] == "journal" and row["r_said"] == 0.0
+    assert rr.announced({"announced_before_entry": "after_entry"}) == "no"
+    assert rr.announced({"announced_before_entry": "at_entry"}) == "at_entry"
+    assert rr.announced({"announced_before_entry": "before_entry_condition"}) == "yes"
+    assert rr._num_r({"result_r": "0.0"}) == 0.0 and rr._num_r({"result": "TP", "result_r": "1.2"}) is None
+    assert rr.result_source({"outcome": "UM: back above entry"}) == "um"
+    assert rr.result_source({"result": "TP 1:2"}) == "words"
+
+
+def test_era_and_gaps():
+    assert rr.era_of("2025-06-01") == "2025-06..09" and rr.era_of("2025-09-30T14:00") == "2025-06..09"
+    assert rr.era_of("2026-12-24") == "2026-07..12" and rr.era_of("2025-01-31") is None and rr.era_of(None) is None
+    assert rr.gaps(["a", "b", "c"], {"a", "c"}) == [[2, "b"]]
+
+
+def test_wilson_and_two_prop_analytic():
+    lo, hi = rr.wilson(5, 10)
+    assert lo == pytest.approx(0.2366, abs=1e-3) and hi == pytest.approx(0.7634, abs=1e-3)
+    assert rr.wilson(0, 0) is None
+    # Pooled z: 0.6 vs 0.4 with n = 50 each -> 0.2 / sqrt(0.25 * 0.04) = 2.0.
+    assert rr.two_prop_z(30, 50, 20, 50) == pytest.approx(2.0)
+    assert rr.two_prop_z(1, 0, 1, 1) is None
+
+
+def test_cluster_bootstrap_keeps_streams_whole():
+    # Two streams with identical within-stream shares: every resample has share 0.5.
+    rows = [("a", True), ("a", False), ("b", True), ("b", False)]
+    assert rr.cluster_boot_share(rows, reps=200) == (0.5, 0.5)
+    assert rr.cluster_boot_share([("a", True)]) is None
+    lo, hi = rr.cluster_boot_share([("a", True)] * 3 + [("b", False)] * 3 + [("c", True), ("c", False)], reps=500)
+    assert 0.0 <= lo < 0.5 < hi <= 1.0
+
+
+# --- C2 fix round (critic review 26.12): real strings from the second-batch notes ---
+
+
+@pytest.mark.parametrize(
+    "trade, state",
+    [
+        # Words at the fill are not 'before the entry'.
+        ({"announced": "yes, in the moment (no levels)"}, "at_entry"),
+        ({"announced": "yes, in the moment ('Я открыл позицию' [20:29])"}, "at_entry"),
+        (
+            {
+                "announced": "yes, seconds before entry, without coin name or levels: 'я вот это попробую зажать' [56:41]; after: 'Один зажал'"
+            },
+            "at_entry",
+        ),
+        ({"announced_before_entry": "37 s before, no prices: 'LQT. Этот мне ещё нравится'"}, "at_entry"),
+        # A boolean flag is checked against its companion note.
+        ({"announced_before_entry": True, "announcement": "at the moment of entry: 'Еврик, пробую' [1:08:00]"}, "at_entry"),
+        (
+            {"announced_to_viewers": True, "announce_note": "'Вроде позволяет, да?' [22:58] - the setup is spoken while entering"},
+            "at_entry",
+        ),
+        ({"announced_to_viewers": True, "announcement": "«Риск 0,3-0,5. Это марж, займ. Попробую. Позицию открыл.» [1:25:02]"}, "no"),
+        (
+            {
+                "announced_to_viewers": True,
+                "announce_note": "setup described before the fill: 'Вот морфа' [50:20]; then reported in the same breath",
+            },
+            "yes",
+        ),
+        ({"announced_to_viewers": True}, "yes"),
+        ({"announced_to_viewers": False, "announcement": "before"}, "no"),
+        ({"announced": "silent; 'Я открыл NIR позицию' ≈5 min after the entry"}, "no"),
+        ({"announced_before_entry": "null (no speech or frames at the entry)"}, "unknown"),
+        # Kept: 'before' and a quote without the past tense of the fill.
+        ({"announced": "yes, ≈1.5 min before, words only: 'лонг попробую зажать по BTC'"}, "yes"),
+    ],
+)
+def test_announced_not_at_entry(trade, state):
+    assert rr.announced(trade) == state
+
+
+@pytest.mark.parametrize(
+    "trade, cls",
+    [
+        # (а) a part fix of another entry / one only considered / a target only neared does not cancel BE.
+        ({"result": "BE (row 127, risk 0.5 %); re-entry in the PM session after the stream - row 128 Part fix, TP +0.5 %"}, "be"),
+        ({"outcome": "'Можно перевести безубыток' [1:14:21]; partial fix only considered [1:23:32]; UM back -> BE"}, "be"),
+        ({"outcome": "near Target 1 at 17:25 ('Лиса возле первого таргета'); after the stream -> BE (inference)"}, "be"),
+        ({"outcome": "'меня закрыло' [1:10:50] -> BE / micro loss; part of Notion 56 'сначала бу'?"}, "be"),
+        # T1 + BE is a win (v1 definition).
+        ({"result_notion": "BE (row 119; profit empty), note 'по итогу первый таргет'"}, "win"),
+        ({"outcome": "Notion 27 BE 'дошли 1к1 и потом бу'; a small part fix ('хоть дало чуть-чуть зафиксировать')"}, "win"),
+        # (б) explicit 'unresolved' about the outcome beats the journal tag; about the size it does not.
+        ({"outcome": "Notion 241 TP +1.1 %, but the row contradicts the spoken BE — outcome unresolved"}, "null"),
+        ({"result": "Notion 174 Part fix + BE +0.3 %; realized 496 USDT contradicts +0.3 % — unresolved"}, "win"),
+        ({"result": "Notion 458: result +0.7 % (1.4R), 'Part fix, TP'. The tool gives +1.8R - mismatch with 1.4R unresolved"}, "win"),
+        # (в) our estimate anywhere in the text, without a journal tag and without his words.
+        ({"result": "TRU short, target hit after the stream on Binance; no Notion row | probably TP +1.26R (Binance proxy)"}, "null"),
+        ({"result": "TP1 part fix (≈0.95 R on that part) on the Binance proxy; remainder unknown; no Notion row"}, "null"),
+        # (г) a negated fix is not a fix.
+        ({"outcome": "ничего не зафиксировал, закрыл в БУ"}, "be"),
+        # A bare row id in 'notion' does not block the exit field with the tag.
+        ({"notion": 274, "exit": "stop first traded 16:13 UTC; Notion 274 SL -0.5 %"}, "loss"),
+        ({"notion": "276", "exit": "T1 0.08355 first traded 17:43 UTC; Notion 276 T1 + BE"}, "win"),
+        ({"result_r": "0.0", "exit": "manual"}, "be"),
+    ],
+)
+def test_second_batch_fix_round(trade, cls):
+    assert rr.outcome(trade) == cls
+
+
+def test_result_source_journal_vs_words():
+    assert rr.result_source({"result": "SL -0.5 % (row 163)"}) == "journal"
+    assert rr.result_source({"result": "13 EUR NY Short SL −0.5 % rr 2.8"}) == "journal"
+    assert rr.result_source({"result": "BE (≈0R); no Notion row (184 is the post-stream long)"}) == "words"
+    assert rr.result_source({"result": "closed at BE, no Notion row"}) == "words"
+
+
+def test_prop_pattern_skips_propushcheno():
+    rx = rr._TOOLS_RX["prop_firms"]
+    for s in ("пропущено", "пропуск рядка", "я пропустив вхід", "пропозицію"):
+        assert not rx.search(s), s
+    for s in ("на пропі CFT", "торгує на пропах", "prop firm challenge", "PROP account", "BrightFunded"):
+        assert rx.search(s), s
+
+
+def test_cluster_se_and_mde_analytic():
+    # Streams a: 1/2, b: 0/2 -> p = 0.25; Var = 2/1 * ((1 - 0.5)^2 + (0 - 0.5)^2) / 4^2 = 0.0625 -> SE 0.25.
+    rows = [("a", True), ("a", False), ("b", False), ("b", False)]
+    p, se = rr.cluster_share_se(rows)
+    assert p == pytest.approx(0.25) and se == pytest.approx(0.25)
+    assert rr.cluster_share_se([("a", True)]) is None
+    z, mde = rr.cluster_z_mde(rows, rows)
+    assert z == 0.0 and mde == pytest.approx(round(2.8 * (2 * 0.25**2) ** 0.5, 3))
+
+
+def _stream(date: str, results: list[str]) -> dict:
+    return {"date": date, "live_trades": [{"asset": "BTC", "side": "long", "opened_on_stream": True, "result": r} for r in results]}
+
+
+def test_era_stats_do_not_depend_on_later_streams():
+    """Stats of an earlier period are unchanged when streams of a later period change."""
+    base = {"old1": _stream("2025-07-01", ["TP", "SL -0.5 % (row 1)"]), "old2": _stream("2025-08-01", ["BE (0R)"])}
+    a = rr.rollup({**base, "new": _stream("2026-08-01", ["TP"])}, {})
+    b = rr.rollup({**base, "new": _stream("2026-09-01", ["SL -0.5 % (row 9)", "SL -0.5 % (row 10)", "TP"])}, {})
+    assert a["by_era_live"]["2025-06..09"] == b["by_era_live"]["2025-06..09"]
+    old = a["by_era_live"]["2025-06..09"]
+    assert old["outcomes"] == {"win": 1, "be": 1, "loss": 1, "null": 0} and old["win_of_known"]["k"] == 1
+    cmp_b = b["compare_old_new_live"]
+    assert cmp_b["old"]["win_of_known"]["n"] == 3 and cmp_b["new"]["win_of_known"] == {**cmp_b["new"]["win_of_known"], "k": 1, "n": 3}

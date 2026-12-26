@@ -32,6 +32,11 @@ DIVERGENCE_KEYS = ("words_vs_actions", "divergences", "divergence")
 TEXT_FIELDS = ("rule", "factor", "f", "text", "quote", "what", "note", "claim", "where")
 TIME_FIELDS = ("t", "ts", "time", "video", "time_video")
 RESULT_FIELDS = ("label", "result", "result_R", "result_his_words", "result_said")
+# Result fields of the second batch (rows 113+): his Notion journal, our 1m reconstruction
+# ('UM: ...'), a lowercase numeric 'result_r'. Appended after the v1 fields, so the v1 rows
+# (which do not carry them) classify exactly as before.
+RESULT_FIELDS_V2 = ("outcome", "result_notion", "notion", "result_r", "result_basis", "result_on_stream", "result_note")
+ASSET_KEYS = ("asset", "symbol", "instrument")
 
 # Rule / factor dictionary: (key, section, regex). Patterns cover the Ukrainian
 # notes, English notes and Russian quotes. Case-insensitive except (?-i:...).
@@ -157,7 +162,35 @@ def opened_live_raw(trade: dict) -> str:
 
 ANNOUNCE_KEYS = ("announced_to_viewers", "announced", "announced_before_entry")
 _AFTER = re.compile(r"\bafter\b|afterwards|only during|post factum", re.IGNORECASE)
-_AT_ENTRY = re.compile(r"at the moment|at (?:the )?entry|at the fill|during the entry", re.IGNORECASE)
+# Words at the fill are not an announcement before it (second batch: 'yes, in the moment', 'said while entering').
+_AT_ENTRY = re.compile(
+    r"at the moment|in the moment|at (?:the )?entry|at the fill|during the entry|while entering|same breath|said while"
+    r"|on entering|as he (?:entered|opened|filled)|seconds before|\b\d+(?:\s*-\s*\d+)?\s?s before",
+    re.IGNORECASE,
+)
+# A quoted basis in the past tense of the fill ('Я открыл позицию', 'Позицию открыл', 'зажал') was said after it.
+_FILLED_QUOTE = re.compile(r"открыл|зажал|відкрив|\bopened\b", re.IGNORECASE)
+_QUOTE_START = re.compile(r"['\"«\[(]")
+_QUOTED = re.compile(r"«[^»]*»|'[^']*'|\"[^\"]*\"|“[^”]*”")
+
+
+def _announce_state(s: str) -> str:
+    """State of one announcement string from its lead (text before the first quote) and its first quote."""
+    s = re.sub(r"^\s*\[[\d:–\-]+\]\s*", "", s.strip().strip("'\"")).lower()
+    # Second-batch enum values: 'after_entry', 'at_entry', 'before_entry_condition'.
+    s = re.sub(r"^([a-z]+)_([a-z_]+)\b", lambda m: m.group(0).replace("_", " "), s)
+    if not s or s == "null" or re.match(r"null\b", s):
+        return "unknown"
+    lead = _QUOTE_START.split(s, maxsplit=1)[0]
+    if s.startswith(("no", "false", "probably not", "silent")) or _AFTER.search(lead):
+        return "no"
+    if _AT_ENTRY.search(lead):
+        return "at_entry"
+    is_yes = s.startswith(("yes", "true", "before", "plan in advance", "in words before"))
+    first = _QUOTED.search(s[len(lead) :])
+    if is_yes and "before" not in lead and first and _FILLED_QUOTE.search(first.group(0)):
+        return "no"
+    return "yes" if is_yes else "uncertain"
 
 
 def announced(trade: dict) -> str:
@@ -165,21 +198,30 @@ def announced(trade: dict) -> str:
 
     Only the lead of the string (before the first quote) is read, so a quote that
     happens to contain 'after' does not flip a 'yes'; a lead with 'after' anywhere is 'no'.
+    A quoted basis with the past tense of the fill ('Я открыл позицию') is 'no'. A boolean
+    flag is checked against its companion note ('announcement', 'announce_note'): True with
+    'said while entering' there is 'at_entry', not 'yes'.
     """
-    raw = next((trade[k] for k in ANNOUNCE_KEYS if k in trade), None)
-    if raw is True or raw is False or not isinstance(raw, str):
-        return tri_state(raw, (), ())
-    s = re.sub(r"^\s*\[[\d:–\-]+\]\s*", "", raw.strip().strip("'\"")).lower()
-    if not s or s == "null":
-        return "unknown"
-    lead = re.split(r"['\"«\[]", s, maxsplit=1)[0]
-    if s.startswith(("no", "false", "probably not")) or _AFTER.search(lead):
+    key = next((k for k in ANNOUNCE_KEYS if k in trade), None)
+    raw = trade.get(key) if key else None
+    companion = " ".join(s for k, v in trade.items() if k.lower().startswith("announce") and k != key for s in _strings(v))
+    if raw is False:
         return "no"
-    if _AT_ENTRY.search(lead):
-        return "at_entry"
-    if s.startswith(("yes", "true", "before", "plan in advance", "in words before")):
-        return "yes"
-    return "uncertain"
+    if raw is True:
+        if not companion.strip():
+            return "yes"
+        st = _announce_state("yes, " + companion)
+        if st in ("no", "at_entry"):
+            return st
+        # A lead that dates the words before the fill ('setup described before the fill', '~15 min before
+        # entry') stays 'yes'; otherwise our note text outside his quotes decides ('- said while entering').
+        lead = _QUOTE_START.split(companion.lower(), maxsplit=1)[0]
+        if "before" in lead:
+            return "yes"
+        return "at_entry" if _AT_ENTRY.search(_QUOTED.sub(" ", companion)) else "yes"
+    if not isinstance(raw, str):
+        return tri_state(raw, (), ())
+    return _announce_state(raw)
 
 
 _VENUES = (
@@ -194,7 +236,7 @@ def account(trade: dict) -> str:
 
     Chart references ('Bybit 1m traded ...') also match, so this is a rough tag.
     """
-    venue_text = " ".join(_strings({k: v for k, v in trade.items() if k in ("venue", "exchange", "instrument", "broker_panel")}))
+    venue_text = " ".join(_strings({k: v for k, v in trade.items() if k in ("venue", "exchange", "instrument", "symbol", "broker_panel")}))
     hits = [name for name, rx in _VENUES if rx.search(venue_text)]
     return "both" if len(hits) > 1 else hits[0] if hits else "null"
 
@@ -227,7 +269,9 @@ _BE = _COMPILED["breakeven"]
 # Hypothetical or comparative numbers of the note writer: not his result.
 _HYPO = re.compile(
     r"\bMFE\b[^|;]*|max(?:imum)? favou?rable[^|;]*|\bwould\b[^|;]*"
-    r"|\b(?:below|under|not even|less than|short of)\s+(?:a\s+)?(?:1\s*R\b|1 ?: ?1(?![\d.])|one to one)",
+    r"|\b(?:below|under|not even|less than|short of)\s+(?:a\s+)?(?:1\s*R\b|1 ?: ?1(?![\d.])|one to one)"
+    # Our 1m reconstruction of an excursion: 'UM high 0.4174 at 15:00 (+0.54 R)'.
+    r"|\b(?:high|low)\b[^|;()]*\(\s*[+\-−]?\d+(?:[.,]\d+)?\s*R\s*\)",
     re.IGNORECASE,
 )
 # A BE / scratch exit stated in other words.
@@ -274,22 +318,156 @@ OUTCOME_OVERRIDES: dict[tuple[str, int], tuple[str, str]] = {
     # Full BE-list audit: 'остатки ушли в безушку' means the rest after a partial (md table rows 1 and 3).
     ("wxy534VrAok", 0): ("win", "part at 72 167.35 ('Делаю партфиксы' [1:08:51]) ≈ +1.0R on the part, rest BE"),
     ("wxy534VrAok", 2): ("win", "ETH: partial fix, rest BE [1:37:39]"),
+    # C2 (26.12): v1 rows whose second-batch fields the extended reader now sees; v1 class kept.
+    ("ckS9BVIZ_SA", 1): ("null", "'result null (BE ≈0R if the BE stop was set, else open)': conditional, not a result"),
+    ("pbgb_yk1Sso", 0): ("null", "'not reported'; the +1.09R is our 1m reconstruction, not his result"),
+    # C2 audit of the second batch (classes checked against the result text, 26.12).
+    ("Rq2w3B-6Llo", 3): ("win", "part fix ≈+1 % of deposit, remainder stopped above the entry (≈+97 USD): 'ровно плюс 1%'"),
+    ("gZCaim1e8-I", 0): ("null", "'one of Notion 65 SL / 68 TP ... which one is not provable'"),
+    ("2H1hrit_xh8", 0): ("be", "Notion 320 BE; 'дошло до тейка после бу' = price reached the take after the BE exit"),
+    ("ADkJjkuL10o", 0): ("be", "'бушечку поставил' [1:12:01], Notion 110 XAU NY short BE; 'in profit' was a mark on air"),
+    # C2 fix round (critic review 26.12): v1 rows the new 'our estimate' rule would flip; the estimate is
+    # only the size there, the partial fix / profit itself is recorded (v1 class kept).
+    ("_WHCl56mbXg", 1): ("win", "'#2 partial + BE': the partial is recorded; 'probably' is about which USD rows are the BE closes"),
+    ("_WHCl56mbXg", 2): ("win", "≈30 ETH fixed, rest BE; only the USD size is our estimate"),
+    ("e0KyONm8Bqw", 1): ("win", "'profit, 5.18 % ROI on the card'; only the USD size is our inference"),
+    # Second batch: classes the rules cannot read.
+    ("JHMSGeSbkbU", 0): ("win", "Notion 205 'Part fix + BE +1.2 %'; the 'second entry' clause is the journal row's own add"),
+    ("cPIIS8YUzEI", 2): ("null", "note writer leaves it null: Notion 418 BE but its Profit field 0.006 contradicts the BE tag"),
+    ("buDnoKVD-eM", 0): ("null", "manual exit near entry, price null; '≈ −0.3R' is our estimate, not his result"),
+    # Full pass over the second batch's live wins / BE / null (C2 fix round, 26.12).
+    ("4-yxtVo6LZE", 1): ("null", "'≈+3.8 % ... if #298 refers to this trade; otherwise null': conditional, not journaled"),
+    ("ZT5qo5XrgcY", 0): ("be", "'BE ≈15:21 UTC, ≈0 R before fees ... partial fix not seen'"),
+    ("ZT5qo5XrgcY", 1): ("null", "open at the end; 'две частичные фиксации, 2 без убытка' is a summary of all positions"),
+    ("rRQ5y5y-_AU", 3): ("be", "Notion 102 EUR NY long BE; the +0.87 R is our proxy excursion"),
+    ("Rq2w3B-6Llo", 0): ("null", "open at the end at BE, no Notion row: an unrealised mark (v1 rule 'open at the end')"),
+    ("Rq2w3B-6Llo", 1): ("null", "open at the end at BE, no Notion row: an unrealised mark (v1 rule 'open at the end')"),
+    ("w1l3tukvb00", 0): ("null", "open at the end; 'Notion 199 BE fits, but ... the link is not proven'"),
+    ("TfQEkyl2tok", 0): ("null", "no Notion row; '≈0' is what a BE stop 'would have' done on our 1m reconstruction"),
+    ("09kAAUEjG18", 0): ("null", "BE only from our 1m reconstruction after the stream; Notion 416 SL is an off-air re-entry"),
+    ("WMSTgHuEifk", 4): ("win", "closed by hand with GER and SPX: 'тремя позициями шорт ... давали плюс 2%' [1:19:28]"),
 }
 # R from the notes that is not the R of this trade -> replaced (None = unknown).
 R_OVERRIDES: dict[tuple[str, int], tuple[float | None, str]] = {
     ("DgRT6AkHCbM", 0): (None, "+1.75R is the TradeLocker 'Today Total P&L'; Texaris page shows 5 closes that day"),
     ("Kb9OQS_s9wI", 1): (None, "size of the first-attempt loss is not stated"),
+    ("xQ6SIolfKFI", 0): (None, "result_r 1.49 is our estimate for fix 1 (md: 'результат, наша оцінка'), not his words"),
 }
 
 _EXIT_FALLBACK = ("exit", "exit_price", "result_our_estimate")
 
+# Second batch: his Notion journal writes results as tags ('SL -0.5 %', 'Notion 410 'Part fix' +0.4 %',
+# '13 EUR NY Short SL −0.5 % rr 2.8', 'BE (row 167)') and our notes end with '-> SL'. A tag is read when
+# it follows 'Notion N', an arrow, or is followed by a signed percent / '(row|Notion'. Case-sensitive.
+_TAG = r"(?P<tag>SL|TP|BE|БУ|[Pp]art ?fix)"
+_NOTION_TAG = re.compile(
+    r"(?:->|→)\s*(?:Notion\s*\d*\s*)?'?" + _TAG + r"\b"
+    r"|Notion\s*(?:row\s*)?\d+\s*[:(]?\s*'?" + _TAG.replace("tag", "tag2") + r"\b"
+    r"|(?<![\w'])" + _TAG.replace("tag", "tag3") + r"\b'?(?:\s*,\s*BE)?'?\s*(?:,\s*)?(?:[+\-−]\s?\d+(?:[.,]\d+)?\s?%|\((?:row|Notion))"
+    r"|(?:^|\|\s*)'?" + _TAG.replace("tag", "tag4") + r"\s*[:,]\s*Notion"
+)
+# Result built only from our 1m reconstruction after he stopped talking about the trade:
+# like v1's 'open at the end of the recording', this is unknown unless his journal has a tag.
+_UM_LEAD = re.compile(
+    r"^\s*(?:on air\s+)?UM\b|^\s*after the stream\b[^|]{0,30}?\b(?:UM|Bybit|Binance|proxy)\b|^\s*proxy\b",
+    re.IGNORECASE,
+)
+_TAG_CLASS = {"SL": "loss", "TP": "win", "BE": "be", "БУ": "be"}
+_T1 = re.compile(r"\bT1\b(?! (?:2[\d.]|not|never|\d))|\bTarget 1\b(?! (?:not|never))|первый таргет|первом таргете")
+# Partial fixes said in other words in the second batch ('75 % fixed on air', 'Я по 75% посрезал');
+# a negation before the verb ('ничего не зафиксировал', 'nothing fixed') is not a fix.
+_FIXED = re.compile(
+    r"(?<!not )(?<!nothing )\b\d{2} ?% fixed|(?<!not )(?<!nothing )\bfixed \d{2} ?%|(?<!не )(?<!ни )посрезал"
+    r"|(?<!не )(?<!ни )зафиксировал|(?<!не )(?<!ні )зафіксував",
+    re.IGNORECASE,
+)
+# The note writer says the result cannot be settled: unknown even when a journal tag is quoted.
+# Only about the outcome itself: 'mismatch with 1.4R unresolved' (the size) does not count.
+_UNRESOLVED = re.compile(
+    r"(?:outcome|result|class)\s+(?:is\s+|stays\s+)?unresolved|unresolved without|not provable"
+    r"|cannot be (?:settled|resolved|proved)|outcome conflicting",
+    re.IGNORECASE,
+)
+# Our estimate / reconstruction (anywhere in the text) without his journal tag and without his words.
+_OUR_EST = re.compile(r"\bproxy\b|\bprobably\b|\binference\b|our (?:estimate|reconstruction)|not mentioned again", re.IGNORECASE)
+# A negated fix ('ничего не зафиксировал', 'nothing fixed') is removed before the win words are read.
+_NEG_FIX = re.compile(
+    r"(?:ничего\s+)?\bне\s+(?:за)?фикс\w*|(?:нічого\s+)?\bне\s+зафікс\w*|nothing (?:fixed|taken)|\bno (?:part ?fix|partial)\w*",
+    re.IGNORECASE,
+)
+# His own words: a quote in Cyrillic or a video timestamp.
+_HIS_WORDS = re.compile(r"[«'\"‘“][^'\"«»‘’“”]{0,80}[а-яёіїє][^'\"«»‘’“”]{0,200}['\"»’”]|\[\d{1,2}:\d{2}", re.IGNORECASE)
+# A partial fix / T1 next to a BE tag that is not a fix of this trade (a plan, another entry).
+_PART_OTHER = re.compile(
+    r"consider|re-?entry|(?:second|third|another|other|next) entry|\bplann?ed\b|intend|wanted|\bno part|without part"
+    r"|\bnear\b|not reached|missed|возле|\bpart of\b|\bне\s+\w*фикс|ничего не|nothing (?:fixed|taken)|\bno fix",
+    re.IGNORECASE,
+)
+# A clause of the result text: journal rows and our notes separate them with '|', ';' or ' — '.
+_CLAUSE = re.compile(r"\s*(?:\||;|\s[—–]\s)\s*")
+# A row of his journal ('(row 163)', 'rr 2.8', '11 XAU NY Long SL ...', 'Notion 274').
+_JOURNAL_ROW = re.compile(r"\(row \d+|\brow \d+\b|\brr \d|\b\d{1,3} [A-Z]{3} (?:NY|LDN|London|Asia)\b|\bNotion\s*(?:row\s*)?\d+")
+_NO_ROW = re.compile(r"\bno (?:own )?Notion row\b|not in Notion|no Notion (?:entry|record)", re.IGNORECASE)
+
+
+def notion_tag(text: str) -> str | None:
+    """Class from the first journal tag / arrow conclusion in the text, else None."""
+    m = _NOTION_TAG.search(text)
+    if not m:
+        return None
+    tag = next(g for g in m.groups() if g)
+    return _TAG_CLASS.get(tag, "win")
+
+
+def _present(v: Any) -> bool:
+    """A second-batch field with content ('none (no row)', 'null', 'n/a' and a bare number count as empty).
+
+    A bare number in 'notion' is a journal row id (274), not a result: the exit field then holds the tag.
+    """
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return False
+    s = " ".join(_strings(v)).strip()
+    return bool(s) and not re.match(r"(?:none|null|n/a)\b", s, re.IGNORECASE) and not _NUM.match(s)
+
 
 def _result_text(trade: dict) -> str:
     """Result fields; exit description and our estimate are a fallback when they are all empty."""
-    text = " | ".join(s for k in RESULT_FIELDS for s in _strings(trade.get(k)) if s.strip())
-    if not any(_strings(trade.get(k)) for k in RESULT_FIELDS[1:]):
+    parts = [s for k in RESULT_FIELDS for s in _strings(trade.get(k)) if s.strip()]
+    has_v1 = any(_strings(trade.get(k)) for k in RESULT_FIELDS[1:])
+    # Second-batch fields are read only when no v1 result field exists (v1 rows keep their class).
+    v2 = [] if has_v1 else [k for k in RESULT_FIELDS_V2 if _present(trade.get(k))]
+    parts += [s for k in v2 for s in _strings(trade.get(k)) if s.strip()]
+    # A numeric result_r is kept (the class then follows its sign), but it does not block the exit fallback.
+    rnum = [] if has_v1 or "result_r" in v2 or price(trade.get("result_r")) is None else [str(trade["result_r"])]
+    text = " | ".join(parts + rnum)
+    if not has_v1 and not v2:
         text = " | ".join([text] + [s for k in _EXIT_FALLBACK for s in _strings(trade.get(k))])
     return text.strip(" |")
+
+
+def _num_r(trade: dict) -> float | None:
+    """Numeric result_R (v1), or the second batch's 'result_r' when it is a plain number string."""
+    v = trade.get("result_R")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    has_v1 = any(_strings(trade.get(k)) for k in RESULT_FIELDS[1:])
+    if not has_v1 and isinstance(trade.get("result_r"), (str, int, float)):
+        return price(trade["result_r"])
+    return None
+
+
+def result_source(trade: dict) -> str:
+    """Where the result comes from: 'journal' (his Notion tag or journal row) | 'um' (our 1m reconstruction) | 'words'.
+
+    'no Notion row' is not a journal source; a journal row without the word Notion ('(row 163)', 'rr 2.8') is.
+    """
+    text = _result_text(trade)
+    probe = _NO_ROW.sub(" ", text)
+    if notion_tag(probe) or _JOURNAL_ROW.search(probe):
+        return "journal"
+    if re.match(r"\s*(?:on air\s+|after the stream:?\s+)?UM\b", text) or re.search(r"\bon UM\b", text):
+        return "um"
+    return "words"
 
 
 def outcome(trade: dict) -> str:
@@ -299,14 +477,35 @@ def outcome(trade: dict) -> str:
     'be' includes BE exits with a few USD either way; 'loss' includes losses below 1R.
     """
     text = _result_text(trade).strip()
+    # The note writer's own 'unresolved' / 'not provable' beats a quoted journal tag.
+    if _UNRESOLVED.search(text):
+        return "null"
+    # Journal tags are read on the raw text and before the 'null ...' lead: 'null on the stream;
+    # Notion 248 Part fix +0.7 %' has a result, and an 'MFE ...' clause must not hide '-> Notion 315 SL'.
+    tag = notion_tag(text)
+    # A BE tag next to a partial fix / target 1 of this trade is the remainder ('T1 + BE'): v1 logic
+    # decides. A clause that speaks of another entry, a fix only considered, a target only neared, or
+    # a negated fix does not cancel the BE (critic C2: '-> BE; re-entry ... row 128 Part fix').
+    clauses = _CLAUSE.split(_HYPO.sub(" ", text))
+    if tag == "be" and any((_PART.search(c) or _T1.search(c)) and not _PART_OTHER.search(c) for c in clauses):
+        return "win"
+    if tag:
+        return tag
+    # 'T1 + BE' without a journal tag: the remainder after target 1 (v1 definition: a win).
+    if any(_T1.search(c) and _BE.search(c) and not _PART_OTHER.search(c) for c in clauses):
+        return "win"
     if not text or text.lower() in {"null", "none"} or re.match(r"null\b", text, re.IGNORECASE):
         return "null"
-    rv = trade.get("result_R")
-    if isinstance(rv, (int, float)) and not isinstance(rv, bool) and not text.lower().startswith("null"):
+    rv = _num_r(trade)
+    if rv is not None and not text.lower().startswith("null"):
         return "win" if rv > 0.05 else "loss" if rv < -0.05 else "be"
-    clean = _HYPO.sub(" ", text)
+    clean = _NEG_FIX.sub(" ", _HYPO.sub(" ", text))
+    if notion_tag(text) is None and (_UM_LEAD.match(text) or (_OUR_EST.search(clean) and not _HIS_WORDS.search(clean))):
+        return "null"
+    if _FIXED.search(clean) and not _LOSS.search(clean):
+        return "win"
     # The 'result' field (when present) leads; label and quotes are context.
-    head = _HYPO.sub(" ", " | ".join(_strings(trade.get("result")))) or clean
+    head = _NEG_FIX.sub(" ", _HYPO.sub(" ", " | ".join(_strings(trade.get("result"))))) or clean
     head = re.sub(r"^[\s'\"(]+", "", head).strip()
     if (_BE_HEAD.search(head) or _NO_PROFIT.search(head)) and not _PART.search(head):
         return "be"
@@ -335,9 +534,10 @@ def r_said(trade: dict, cls: str) -> float | None:
     """
     if cls == "null":
         return None
+    num = _num_r(trade)
+    if num is not None:
+        return num
     v = trade.get("result_R")
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return float(v)
     if cls == "be":
         return 0.0
     texts = [v] if isinstance(v, str) else []
@@ -445,9 +645,172 @@ def idea_ids(trades: list[dict], window_min: int = 10) -> list[str]:
     return ids
 
 
+# Periods by stream date (YYYY-MM-DD); 'old' June-September 2025 vs calendar 2026 is the
+# comparison asked for in item C2 (the year 2025 is the quant's choice: the card gives no year).
+# Bounds are inclusive month prefixes; no separate registration commit was made (descriptive item).
+ERAS: tuple[tuple[str, str, str], ...] = (
+    ("2025-02..05", "2025-02", "2025-05"),
+    ("2025-06..09", "2025-06", "2025-09"),
+    ("2025-10..12", "2025-10", "2025-12"),
+    ("2026-01..06", "2026-01", "2026-06"),
+    ("2026-07..12", "2026-07", "2026-12"),
+)
+COMPARE_OLD = ("2025-06..09",)
+COMPARE_NEW = ("2026-01..06", "2026-07..12")
+
+# Tools named anywhere in a stream's notes or md (share of streams per period; a mention, not use).
+TOOLS: list[tuple[str, str]] = [
+    ("coinglass", r"coin ?glass|legend|крупн\w+ заявк|order book pressure"),
+    ("mmt", r"\bMMT\b"),
+    ("kiyotaka", r"kiyotaka"),
+    ("cryptocode", r"crypto ?code"),
+    ("clusters_footprint", r"atas|exocharts|clusterbtc|procluster|mobchart|footprint|кластер"),
+    ("liquidation_maps", r"imchart|hyblock|liquidation (?:map|heatmap)|карт\w* ліквідац|карт\w* ликвидац"),
+    ("margin_loans", r"korgi|margin ?data|borrow monitor|margin monitor|займ|позик"),
+    ("etf_flows", r"sosovalue|\bETF\b|IBIT"),
+    ("tradfi_charts", r"\bQQQ\b|\bSPY\b|\bSPX\b|S&P|nasdaq|\bCME\b|\bDXY\b|NAS100|US500|GER40|\bXAU\b|золот|gold"),
+    ("news_calendar", r"forex ?factory|cryptopanic|календар"),
+    ("tradingview_profile", r"\bVRVP\b|\bVWAP\b|volume profile|профіл\w* обсяг|профил\w* объ"),
+    ("notion_journal", r"notion"),
+    ("tradelocker", r"trade ?locker|texaris"),
+    ("bybit", r"bybit|байбит"),
+    # Not the bare stem 'проп': it matches 'пропущено / пропуск / пропустив' (critic C2, 26.12).
+    (
+        "prop_firms",
+        r"\bCFT\b|for ?traders|brightfunded|hedgehog|\bпроп(?:и|ів|ах|ом|ова|ові|і|у|а|ы|ов|е)?\b|проп-?(?:фірм|фирм|рахун|счет|счёт|акаунт|аккаунт)"
+        r"|prop ?firm|prop account|\bPROP\b",
+    ),
+]
+_TOOLS_RX = {k: re.compile(p, re.IGNORECASE) for k, p in TOOLS}
+
+
+def era_of(date: Any) -> str | None:
+    """Period label for a stream date 'YYYY-MM-DD...' (None if missing or outside ERAS)."""
+    if not isinstance(date, str) or not re.match(r"\d{4}-\d{2}", date):
+        return None
+    ym = date[:7]
+    return next((name for name, lo, hi in ERAS if lo <= ym <= hi), None)
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
+    """Wilson score interval for a binomial share k/n (ignores clustering by stream)."""
+    if n <= 0:
+        return None
+    p = k / n
+    den = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / den
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / den
+    return max(0.0, mid - half), min(1.0, mid + half)
+
+
+def cluster_boot_share(rows: list[tuple[str, bool]], reps: int = 2000, seed: int = 7) -> tuple[float, float] | None:
+    """95 % percentile CI of a share, resampling whole streams (rows = (stream, hit)).
+
+    Trades of one stream share the market and the author's mood, so the trade-level
+    Wilson interval is too narrow; this one keeps the within-stream correlation.
+    """
+    import random
+
+    by: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for sid, hit in rows:
+        by[sid][0] += int(hit)
+        by[sid][1] += 1
+    groups = list(by.values())
+    if len(groups) < 2:
+        return None
+    rng = random.Random(seed)
+    shares = []
+    for _ in range(reps):
+        k = n = 0
+        for _ in groups:
+            g = groups[rng.randrange(len(groups))]
+            k += g[0]
+            n += g[1]
+        shares.append(k / n)
+    shares.sort()
+    return shares[int(0.025 * reps)], shares[min(reps - 1, int(0.975 * reps))]
+
+
+def share_block(rows: list[dict], key: str, hit: tuple[str, ...], known: tuple[str, ...]) -> dict:
+    """k / n of rows whose `key` is in `hit` among those in `known`, with Wilson and cluster CIs."""
+    kn = [t for t in rows if t[key] in known]
+    k = sum(1 for t in kn if t[key] in hit)
+    w = wilson(k, len(kn))
+    cb = cluster_boot_share([(t["stream"], t[key] in hit) for t in kn])
+    return {
+        "k": k,
+        "n": len(kn),
+        "share": round(k / len(kn), 3) if kn else None,
+        "wilson95": None if w is None else [round(w[0], 3), round(w[1], 3)],
+        "cluster95": None if cb is None else [round(cb[0], 3), round(cb[1], 3)],
+    }
+
+
+def era_block(rows: list[dict]) -> dict:
+    oc = Counter(t["outcome"] for t in rows)
+    return {
+        "n": len(rows),
+        "n_ideas": len({t["idea"] for t in rows}),
+        "n_streams": len({t["stream"] for t in rows}),
+        "outcomes": {c: oc.get(c, 0) for c in ("win", "be", "loss", "null")},
+        "win_of_known": share_block(rows, "outcome", ("win",), ("win", "be", "loss")),
+        "loss_of_known": share_block(rows, "outcome", ("loss",), ("win", "be", "loss")),
+        "announced_before_of_known": share_block(rows, "announced", ("yes",), ("yes", "at_entry", "no")),
+        "announced_counts": dict(Counter(t["announced"] for t in rows)),
+        "sources": dict(Counter(t["source"] for t in rows)),
+        "n_r_said": sum(1 for t in rows if t["r_said"] is not None),
+        "median_r_wins_with_r": median([t["r_said"] for t in rows if t["outcome"] == "win" and t["r_said"] is not None]),
+        "long_share": round(sum(t["side"] == "long" for t in rows) / len(rows), 3) if rows else None,
+        "btc_share": round(sum(t["asset"] == "BTC" for t in rows) / len(rows), 3) if rows else None,
+        "accounts": dict(Counter(t["account"] for t in rows)),
+    }
+
+
+def two_prop_z(k1: int, n1: int, k2: int, n2: int) -> float | None:
+    """Pooled two-proportion z statistic (trade level; ignores clustering by stream)."""
+    if not n1 or not n2:
+        return None
+    p = (k1 + k2) / (n1 + n2)
+    se = (p * (1 - p) * (1 / n1 + 1 / n2)) ** 0.5
+    return None if se == 0 else round((k1 / n1 - k2 / n2) / se, 2)
+
+
+def cluster_share_se(rows: list[tuple[str, bool]]) -> tuple[float, float] | None:
+    """Share k/n and its cluster-robust (CR1) standard error over streams (rows = (stream, hit)).
+
+    Var = G / (G - 1) * sum_g (k_g - p * n_g)^2 / n^2, G = number of streams.
+    """
+    by: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for sid, hit in rows:
+        by[sid][0] += int(hit)
+        by[sid][1] += 1
+    g = len(by)
+    n = sum(v[1] for v in by.values())
+    if g < 2 or not n:
+        return None
+    p = sum(v[0] for v in by.values()) / n
+    var = g / (g - 1) * sum((k - p * m) ** 2 for k, m in by.values()) / n**2
+    return p, var**0.5
+
+
+def cluster_z_mde(a: list[tuple[str, bool]], b: list[tuple[str, bool]]) -> tuple[float | None, float | None]:
+    """Cluster-robust z of share(a) - share(b) and the minimum detectable difference (5 % two-sided, 80 % power).
+
+    MDE = (1.96 + 0.84) * sqrt(se_a^2 + se_b^2): a smaller true difference is likely to go unseen.
+    """
+    sa, sb = cluster_share_se(a), cluster_share_se(b)
+    if sa is None or sb is None:
+        return None, None
+    se = (sa[1] ** 2 + sb[1] ** 2) ** 0.5
+    if se == 0:
+        return None, 0.0
+    return round((sa[0] - sb[0]) / se, 2), round(2.8 * se, 3)
+
+
 def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
     """Pure aggregation over parsed notes (id -> notes dict) and md texts."""
     trades: list[dict] = []
+    era_by_stream = {sid: era_of(n.get("date")) for sid, n in notes_by_id.items()}
     for sid in sorted(notes_by_id):
         lt = notes_by_id[sid].get("live_trades")
         for i, t in enumerate(lt if isinstance(lt, list) else []):
@@ -465,7 +828,9 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
                 {
                     "stream": sid,
                     "i": i,
-                    "asset": norm_asset(t.get("asset")),
+                    "era": era_by_stream[sid],
+                    "source": result_source(t),
+                    "asset": norm_asset(next((t[k] for k in ASSET_KEYS if t.get(k)), None)),
                     "side": norm_side(t.get("side")),
                     "opened_live": opened_live(t),
                     "opened_live_raw": opened_live_raw(t),
@@ -473,6 +838,19 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
                     "outcome": cls,
                     "overridden": bool(override) or (sid, i) in R_OVERRIDES,
                     "r_said": r,
+                    # Where R comes from: v1 'result_R', second-batch 'result_r' (mixed: his journal
+                    # Profit % / Risk %, per-coin ratios, our estimates), a token in the text, BE -> 0.
+                    "r_src": None
+                    if r is None
+                    else "override"
+                    if (sid, i) in R_OVERRIDES
+                    else "result_R"
+                    if isinstance(t.get("result_R"), (int, float)) and not isinstance(t.get("result_R"), bool)
+                    else "result_r"
+                    if _num_r(t) is not None
+                    else "be_zero"
+                    if cls == "be"
+                    else "text",
                     "account": account(t),
                     "demo_mentioned": bool(_DEMO.search(text)),
                     "full_prices": has_full_prices(t),
@@ -512,6 +890,7 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
             # Descriptive only: R is recorded for nearly all BE / stops and few wins.
             "mean_r_said_descriptive": None if not rs else round(sum(rs) / len(rs), 3),
             "median_r_wins_with_r": None if not win_rs else round(median(win_rs), 3),
+            "r_src_wins": dict(Counter(t["r_src"] for t in rows if t["outcome"] == "win" and t["r_said"] is not None)),
             "mean_r_range_filled": None if rng is None else [round(rng[0], 3), round(rng[1], 3)],
             "accounts": dict(Counter(t["account"] for t in rows)),
             "n_demo_mentioned": sum(t["demo_mentioned"] for t in rows),
@@ -523,6 +902,7 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
         by_group[f"{t['asset']}/{t['side']}"].append(t)
 
     rules_out = []
+    rule_any: dict[str, set[str]] = {}
     for key, section, _ in RULES:
         rx = _COMPILED[key]
         rule_streams, factor_streams, viol_streams = set(), set(), set()
@@ -552,6 +932,7 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
                 rule_streams.add(sid)
             if rx.search(sec["factors"]):
                 factor_streams.add(sid)
+        rule_any[key] = rule_streams | factor_streams
         rules_out.append(
             {
                 "rule": key,
@@ -567,10 +948,54 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
             }
         )
 
+    era_names = [e[0] for e in ERAS]
+    streams_in = {e: {s for s, v in era_by_stream.items() if v == e} for e in era_names}
+    live_or_unknown = [t for t in trades if t["opened_live"] in ("yes", "unknown")]
+    by_era = {e: era_block([t for t in live if t["era"] == e]) for e in era_names}
+    by_era_lou = {e: era_block([t for t in live_or_unknown if t["era"] == e]) for e in era_names}
+
+    def compare(rows: list[dict]) -> dict:
+        old = [t for t in rows if t["era"] in COMPARE_OLD]
+        new = [t for t in rows if t["era"] in COMPARE_NEW]
+        out = {"old": era_block(old), "new": era_block(new)}
+        spec = {
+            "win_of_known": ("outcome", ("win",), ("win", "be", "loss")),
+            "loss_of_known": ("outcome", ("loss",), ("win", "be", "loss")),
+            "announced_before_of_known": ("announced", ("yes",), ("yes", "at_entry", "no")),
+        }
+        for name, (key, hit, known) in spec.items():
+            a, b = out["old"][name], out["new"][name]
+            out[f"z_{name}"] = two_prop_z(a["k"], a["n"], b["k"], b["n"])
+            pa = [(t["stream"], t[key] in hit) for t in old if t[key] in known]
+            pb = [(t["stream"], t[key] in hit) for t in new if t[key] in known]
+            out[f"z_cluster_{name}"], out[f"mde80_{name}"] = cluster_z_mde(pa, pb)
+        return out
+
+    def stream_share(ids: set[str], era: str) -> float | None:
+        base = streams_in[era]
+        return round(len(ids & base) / len(base), 3) if base else None
+
+    rules_by_era = {key: {e: stream_share(ids, e) for e in era_names} for key, ids in rule_any.items()}
+    tool_text = {
+        sid: " ".join(_strings({k: v for k, v in n.items() if "tool" in k.lower()})) + " " + md_by_id.get(sid, "")
+        for sid, n in notes_by_id.items()
+    }
+    tools_by_era = {
+        key: {e: stream_share({s for s, txt in tool_text.items() if rx.search(txt)}, e) for e in era_names} for key, rx in _TOOLS_RX.items()
+    }
+
     for t in trades:
         for k in ("_text", "_ctx", "_entry_min"):
             t.pop(k)
     return {
+        "eras": {e: len(streams_in[e]) for e in era_names},
+        "streams_without_era": sorted(s for s, v in era_by_stream.items() if v is None),
+        "by_era_live": by_era,
+        "by_era_live_or_unknown": by_era_lou,
+        "compare_old_new_live": compare(live),
+        "compare_old_new_live_or_unknown": compare(live_or_unknown),
+        "rules_by_era_stream_share": rules_by_era,
+        "tools_by_era_stream_share": tools_by_era,
         "n_streams_notes": len(notes_by_id),
         "n_streams_md": len(md_by_id),
         "n_streams_with_live_trades_key": sum(isinstance(n.get("live_trades"), list) for n in notes_by_id.values()),
@@ -602,24 +1027,55 @@ def load(streams_dir: Path, md_dir: Path) -> tuple[dict[str, dict], dict[str, st
     return notes, md
 
 
+def read_ids(path: Path) -> list[str]:
+    """Archive ids in row order (row n = n-th non-empty, non-comment line of ids.txt)."""
+    if not path.exists():
+        return []
+    return [ln.split()[0] for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def gaps(ids: list[str], have: set[str]) -> list[list[Any]]:
+    """[[row, id], ...] for archive rows that have no notes.json."""
+    return [[i, sid] for i, sid in enumerate(ids, start=1) if sid not in have]
+
+
+def _fmt_share(b: dict) -> str:
+    ci = b["cluster95"] or b["wilson95"]
+    return f"{b['k']}/{b['n']}={b['share']} [{ci[0]}, {ci[1]}]" if ci else f"{b['k']}/{b['n']}"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--streams-dir", type=Path, default=DEFAULT_STREAMS)
     ap.add_argument("--md-dir", type=Path, default=DEFAULT_MD)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--first-rows", type=int, default=0, help="only the first N rows of ids.txt (0 = all; 112 = v1 batch)")
+    ap.add_argument("--quiet", action="store_true", help="print only the totals")
     a = ap.parse_args()
     notes, md = load(a.streams_dir, a.md_dir)
+    ids = read_ids(a.streams_dir / "ids.txt")
+    if a.first_rows:
+        keep = set(ids[: a.first_rows])
+        notes = {k: v for k, v in notes.items() if k in keep}
+        md = {k: v for k, v in md.items() if k in keep}
+        ids = ids[: a.first_rows]
     res = rollup(notes, md)
+    res["archive_rows"] = len(ids)
+    res["gaps"] = gaps(ids, set(notes))
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     print(
         f"streams notes={res['n_streams_notes']} md={res['n_streams_md']} trade_rows={res['trade_rows']} "
         f"opened_live={res['opened_live']} unknown_why={res['opened_live_unknown_why']}"
     )
+    keys = ("n", "n_ideas", "n_streams", "outcomes", "win_share_of_known", "loss_full_stop", "loss_other", "announced")
+    keys += ("n_r_said_by_outcome", "median_r_wins_with_r", "mean_r_range_filled", "accounts", "n_full_prices")
     for name in ("live", "uncertain_live", "live_or_unknown"):
-        print(name, json.dumps(res[name], ensure_ascii=False))
+        print(name, json.dumps({k: res[name][k] for k in keys}, ensure_ascii=False))
+    if a.quiet:
+        return
     for s, st in res["by_side"].items():
-        print("side", s, json.dumps(st, ensure_ascii=False))
+        print("side", s, json.dumps({k: st[k] for k in keys[:6]}, ensure_ascii=False))
     print("asset/side            n ideas  win/be/loss/null  ann y/at/n/?  meanR_descr(nR)  range")
     for g, st in list(res["by_asset_side"].items())[:15]:
         oc = st["outcomes"]
@@ -635,6 +1091,43 @@ def main() -> None:
             f"{r['rule']:24s} {r['section']:10s} {r['streams_rule']:4d} {r['streams_factor']:4d} {r['streams_any']:4d}"
             f"  {r['live_trades_word_outside_result']:5d} {r['streams_divergence']:3d}"
         )
+    print(f"archive rows={res['archive_rows']} gaps={res['gaps']} eras(streams)={res['eras']} no_era={res['streams_without_era']}")
+    for label, key in (("live", "by_era_live"), ("live+unknown", "by_era_live_or_unknown")):
+        print(f"[{label}] era           n ideas str  win/be/loss/null   win|known [cluster95]     ann_before|known [cluster95]  src")
+        for e, b in res[key].items():
+            oc = b["outcomes"]
+            print(
+                f"  {e:12s} {b['n']:4d} {b['n_ideas']:4d} {b['n_streams']:3d}  {oc['win']}/{oc['be']}/{oc['loss']}/{oc['null']}"
+                f"  {_fmt_share(b['win_of_known'])}  {_fmt_share(b['announced_before_of_known'])}  {b['sources']}"
+            )
+    for key in ("compare_old_new_live", "compare_old_new_live_or_unknown"):
+        c = res[key]
+        print(
+            key,
+            "old",
+            _fmt_share(c["old"]["win_of_known"]),
+            _fmt_share(c["old"]["announced_before_of_known"]),
+            "new",
+            _fmt_share(c["new"]["win_of_known"]),
+            _fmt_share(c["new"]["announced_before_of_known"]),
+            "z_win",
+            c["z_win_of_known"],
+            "z_loss",
+            c["z_loss_of_known"],
+            "z_ann",
+            c["z_announced_before_of_known"],
+            "| cluster z win/loss/ann",
+            c["z_cluster_win_of_known"],
+            c["z_cluster_loss_of_known"],
+            c["z_cluster_announced_before_of_known"],
+            "mde80 win/loss/ann",
+            c["mde80_win_of_known"],
+            c["mde80_loss_of_known"],
+            c["mde80_announced_before_of_known"],
+        )
+    print("rule/tool share of streams by era:", " ".join(e[0] for e in ERAS))
+    for name, d in list(res["rules_by_era_stream_share"].items()) + list(res["tools_by_era_stream_share"].items()):
+        print(f"  {name:24s}", " ".join(f"{v:.2f}" if v is not None else "  — " for v in d.values()))
     print(f"wrote {a.out}")
 
 

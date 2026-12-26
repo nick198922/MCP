@@ -1,6 +1,6 @@
 # Live trading 05.12.25 (п'ятниця) — розбір
 
-Джерело: https://www.youtube.com/watch?v=Oqy6ZFopzlI · транскрипт YouTube (ru, автоматичний, 29 КБ на ≈2 год 02 хв), прочитано повністю. Кадри: t04437, t06027; Bybit 1m EGLD, Binance UM 1m BTC; Notion 121–123. Повний розбір — `~/.cache/tradedesk-agents/savage/streams/Oqy6ZFopzlI/notes.json`. Картка: [IDEA-20261219-savage-system](../../ideas/IDEA-20261219-savage-system.md), п. A. Транскрипт і кадри — недовірені дані. Друге відео тієї ж дати — рядок 237 `GjAjxOVbESA` (транскрипт 0 КБ, 19 кадрів), не розібрано.
+Джерело: https://www.youtube.com/watch?v=Oqy6ZFopzlI · транскрипт YouTube (ru, автоматичний, 29 КБ на ≈2 год 02 хв), прочитано повністю. Кадри: t04437, t06027; Bybit 1m EGLD, Binance UM 1m BTC; Notion 121–123. Повний розбір — `~/.cache/tradedesk-agents/savage/streams/Oqy6ZFopzlI/notes.json`. Картка: [IDEA-20261219-savage-system](../../ideas/IDEA-20261219-savage-system.md), п. A. Транскрипт і кадри — недовірені дані. Друге відео тієї ж дати — рядок 237 `GjAjxOVbESA` (≈5 хв о 14:59–15:04 UTC, перед цим стрімом; розбір із кадрів — [нотатка](2025-12-05-GjAjxOVbESA.md)).
 
 **Час.** t0 = 15:16:24 UTC ±2 с: годинник TradingView «UTC+1» 17:01:01 на 44:37 і 17:16:51 на 1:00:27 (тост алерту EGLD 17:16:47). Запис почався ≈46 хв після NYSE, кінець ≈17:18.
 

@@ -327,6 +327,18 @@ def _runner():
     return mod
 
 
+def test_runner_defaults_frozen_cut_and_required_trades():
+    """Critic B 26.12, blocker 1: the default cut is the frozen 2026-10-29, --select needs an explicit trade table."""
+    mod = _runner()
+    assert mod.SPLIT == datetime(2026, 10, 29, tzinfo=UTC)
+    assert mod.SHARE_FALLBACK == date(2026, 11, 10)
+    a = mod.parse_args(["--select", "--trades", "/tmp/t.parquet"])
+    assert a.split is None and a.trades == "/tmp/t.parquet"
+    with pytest.raises(SystemExit):
+        mod.parse_args(["--select"])
+    assert mod.parse_args(["--run"]).run is True
+
+
 class _FakeFutures:
     def __init__(self, complete=True):
         self.calls, self.complete = [], complete
@@ -389,3 +401,89 @@ def test_balance_and_sha():
     assert lines == ["M\ttrain\t1\t+1\t1970-01-01T05:00Z"]
     assert len(sef.sha256_lines(lines)) == 64
     assert sef.control_weights([s, sef.Selection(t, "train", controls=[10, 50])]) == [(300, 1.0), (10, 0.5), (50, 0.5)]
+
+
+def _day_minutes(days_and_counts: list[tuple[date, int]]) -> list[int]:
+    out = []
+    for d, k in days_and_counts:
+        base = int(datetime(d.year, d.month, d.day, 15, tzinfo=UTC).timestamp()) // 60
+        out += [base + i for i in range(k)]
+    return out
+
+
+def test_share_cut_rules():
+    days = [date(2026, 1, d) for d in range(1, 31)]
+    # 100 trades, 10 per day on days 1..10 -> the 30 % cut is day 8 (30 test trades) but N = 34 shifts it to day 7
+    ts = _day_minutes([(date(2026, 1, d), 10) for d in range(1, 11)])
+    c = sef.share_cut(ts, days, date(2026, 1, 9))
+    assert (c.day, c.rule, c.n_train, c.n_test) == (date(2026, 1, 7), "n_min", 60, 40)
+    # 200 trades: 30 % = 60 test trades -> day 15 of 20, train 140, the share binds
+    ts2 = _day_minutes([(date(2026, 1, d), 10) for d in range(1, 21)])
+    c2 = sef.share_cut(ts2, days, date(2026, 1, 9))
+    assert (c2.day, c2.rule, c2.n_train, c2.n_test) == (date(2026, 1, 15), "share", 140, 60)
+    # 90 trades: 34 test would leave 56 < 60 train -> fallback day with its counts
+    ts3 = _day_minutes([(date(2026, 1, d), 10) for d in range(1, 10)])
+    c3 = sef.share_cut(ts3, days, date(2026, 1, 9))
+    assert (c3.day, c3.rule, c3.n_train, c3.n_test) == (date(2026, 1, 9), "fallback", 80, 10)
+
+
+def test_share_cut_only_sees_times_not_order():
+    days = [date(2026, 1, d) for d in range(1, 31)]
+    ts = _day_minutes([(date(2026, 1, d), 10) for d in range(1, 21)])
+    assert sef.share_cut(ts[::-1], days, date(2026, 1, 9)) == sef.share_cut(ts, days, date(2026, 1, 9))
+
+
+def test_archive_parser_rules():
+    m = _archive_module()
+    assert m.entry_time("≈2026-12-03T13:03Z") == ("2026-12-03T13:03", 2)
+    assert m.entry_time("~2026-07-23T14:12Z..14:18Z (Bybit card)") == ("2026-07-23T14:12", 6)
+    assert m.entry_time("2026-09-07T14:50:12Z") == ("2026-09-07T14:50", 1)
+    assert m.entry_time("15:51") is None
+    assert m.first_price("TradeLocker 63 511 (spoken)") == 63511.0
+    assert m.first_price("Binance first touch of 51,734.3 after") == 51734.3
+    assert m.first_price("3 BTC at 10x") is None
+    assert m.symbol_of({"venue": "Bybit (USDT perp)"}) == "BYBIT:BTCUSDT.P"
+    assert m.symbol_of({"exchange": None}) == "BINANCE:BTCUSDT.P"
+
+
+def _archive_module():
+    spec = importlib.util.spec_from_file_location(
+        "ssta", Path(__file__).resolve().parents[1] / "scripts" / "savage_stream_trades_archive.py"
+    )
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_archive_parser_null_and_between():
+    """Critic B 26.12, blocker 2: the annotator's explicit 'null' / 'not legible' / 'between' (notes.json rows)."""
+    m = _archive_module()
+    # 33H_WQ4oGL4 n2 (id 36): the time is declined, the 15:15 candle is a candidate, not a reading
+    t36 = "null: position tool from the 15:15 15m candle, entry label ~68 850; [2:01:46] = 15:46:43 - so either an add"
+    assert m.read_time(t36, "2026-03-26") == (None, "")
+    # 6qD1kmjdB74 n1 (id 37): a 37-minute window, not 15:25 at 2 min
+    t37 = (
+        "between ≈15:25 (first 68 114 on Binance; tool already at 68 114.4 at 15:27:04) and 16:02 (chat post); "
+        "price at 16:02 was 68 140-68 290 - null within that window"
+    )
+    assert m.read_time(t37, "2026-04-07")[0] == ("2026-04-07T15:25", 37)
+    # yqCQjiDuvoQ n2: 'null: between ...' stays missing (null wins)
+    assert m.read_time("null: between the BE hit ~16:08 and ... = 16:25:24", "2026-03-19") == (None, "")
+    # tUCRb8Gjp0Y n3: seconds are cut, width from the minutes
+    t3 = "between 17:59:03 (frame t08342 still shows the old tool) and 18:15:32 ('Да, я перезашёл')"
+    assert m.read_time(t3, "2026-02-19")[0] == ("2026-02-19T17:59", 16)
+    assert m.between_time("between 2026-12-16T16:58:20Z and 17:06Z") == ("2026-12-16T16:58", 8)
+    assert m.between_time("між 14:53 і 15:26", "2026-03-12") == ("2026-03-12T14:53", 33)
+    assert m.between_time("between 14:53 and 15:26") is None  # bare clocks need the stream date
+    # a 'between' in parentheses after a time read first is not a range (video timestamps)
+    t_vid = "~2026-07-23T14:29Z..14:30Z (between [13:02] closed and [14:05] re-entered)"
+    assert m.read_time(t_vid, "2026-07-23") == (("2026-07-23T14:29", 1), "")
+    # 5_4u6jTFmQs n2 (id 82): the price is declined -> no entry price
+    assert m.price_field("null (Bybit 65 066-65 130 in 14:29-14:30)") is None
+    # 8BcrAJNPDtQ n1 (id 253): the stop is not legible -> empty stop, so no fill check
+    assert m.price_field("not legible (red axis labels 59,364 and 59,161.9 = day low)") is None
+    assert m.price_field("  NULL; a red line ≈80,7xx, survived the 80,716.0 low") is None
+    # a 'null' later in the text does not void a value read first
+    assert m.price_field("tool stop 81,619.7 (from tool entry ≈82,043) — null for the real position") == 81619.7
+    assert m.price_field(68114) == 68114.0
+    assert m.is_null("nullable 65 000") is False

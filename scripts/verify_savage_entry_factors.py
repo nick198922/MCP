@@ -16,7 +16,8 @@ Network only through the runtime providers: ``rt.binance_futures.klines_range`` 
 ``~/.cache/tradedesk-agents/spot_book/BTCUSDT/<day>/<HH>.json`` (written by ``scripts/spot_book_fold.py``).
 
 Usage:
-  uv run python scripts/verify_savage_entry_factors.py --select [--freeze YYYY-MM-DD] [--limit-days N]
+  uv run python scripts/verify_savage_entry_factors.py --select --trades <savage_trades.parquet> [--freeze YYYY-MM-DD]
+      [--limit-days N] [--split YYYY-MM-DD (default: the frozen cut of amendment 26.12 (6), 2026-10-29; other values warn)]
       [--cache-dir ~/.cache/tradedesk-agents/savage_entry_factors]
 """
 
@@ -44,9 +45,10 @@ from tradedesk.analytics.spot_book_history import FOLD_VERSION, WARM_MS
 
 CACHE_ROOT = Path.home() / ".cache" / "tradedesk-agents"
 DEFAULT_CACHE = CACHE_ROOT / "savage_entry_factors"
-TRADES = CACHE_ROOT / "savage" / "savage_trades.parquet"
 BOOK = CACHE_ROOT / "spot_book" / "BTCUSDT"
-SPLIT = datetime(2026, 11, 10, tzinfo=UTC)
+# amendment 26.12 (6), frozen: the share rule of 21.12 (4) set the cut once on 26.12; later runs never recompute it
+SPLIT = datetime(2026, 10, 29, tzinfo=UTC)
+SHARE_FALLBACK = date(2026, 11, 10)  # amendment 21.12 (4): the cut stays here when the share rule cannot be met
 N_TRIGGER = 34
 FALLBACK_DATE = date(2027, 3, 31)
 KLINE_FROM_H, KLINE_TO_H = 9, 18  # UTC hours fetched per day: covers 06:30-12:30 ET minus 61 min in EDT and EST
@@ -84,10 +86,10 @@ def nyse_days(a: date, b: date) -> list[date]:
     return out
 
 
-def load_trades() -> tuple[list[dict], list[int]]:
+def load_trades(path: Path) -> tuple[list[dict], list[int]]:
     import pyarrow.parquet as pq
 
-    rows = [r for r in pq.read_table(TRADES).to_pylist() if r["is_btc"]]
+    rows = [r for r in pq.read_table(path).to_pylist() if r["is_btc"]]
     out, minutes = [], []
     for r in rows:
         f, e = sef.parse_utc_ms(r["fill_time_utc"]), sef.parse_utc_ms(r["entry_time_utc"])
@@ -256,8 +258,12 @@ def run_select(a: argparse.Namespace) -> int:
     cache.mkdir(parents=True, exist_ok=True)
     freeze = date.fromisoformat(a.freeze) if a.freeze else datetime.now(UTC).date()
     freeze_min = int(datetime(freeze.year, freeze.month, freeze.day, tzinfo=UTC).timestamp()) // 60
-    split_min = int(SPLIT.timestamp()) // 60
-    rows, trade_minutes = load_trades()
+    split_dt = datetime.combine(date.fromisoformat(a.split), datetime.min.time(), UTC) if a.split else SPLIT
+    split_min = int(split_dt.timestamp()) // 60
+    if split_dt != SPLIT:
+        log(f"WARNING: split {split_dt.date()} differs from the frozen cut {SPLIT.date()} of amendment 26.12 (6)")
+    rows, trade_minutes = load_trades(Path(a.trades).expanduser())
+    log(f"trades table {a.trades}; split {split_dt.date()} (test: t0 >= its 00:00 UTC)")
     log(f"BTC trades in table {len(rows)}; entry/fill minutes for the 60-min exclusion {len(trade_minutes)}; freeze {freeze}")
     el = sef.eligible(rows, HOLIDAYS, freeze_min)
     kept, clusters = sef.dedup(el)
@@ -300,6 +306,14 @@ def run_select(a: argparse.Namespace) -> int:
         ts = [t for t in kept if sef.part_of(t.t0, split_min) == part]
         line = "  ".join(f"{c} {sum(tcov[t.id][c] for t in ts)}" for c in Coverage.PARTS)
         print(f"  {part:5s} n {len(ts):3d}: {line}; full {sum(all(tcov[t.id].values()) for t in ts)}")
+    # amendment 21.12 (4): the share cut on the kept trades with full minute coverage (times only, no factors)
+    cut_days = [d for d in days if sef.minute_dt(min(t.t0 for t in covered)).date() < d]
+    sc = sef.share_cut([t.t0 for t in covered], cut_days, SHARE_FALLBACK, n_min=N_TRIGGER)
+    print(
+        f"  share cut (>= 30 % and >= {N_TRIGGER} test, train >= 60) on {len(covered)} covered: {sc.day} "
+        f"({sc.rule}; train {sc.n_train} / test {sc.n_test}) -- informational only, the cut is frozen at "
+        f"{SPLIT.date()} (amendment 26.12 (6)); this run uses split {split_dt.date()}"
+    )
     miss = [t for t in kept if not all(tcov[t.id].values())]
     if len(miss) > 12:
         print(f"    ({len(miss)} trades without full coverage; first 12 listed)")
@@ -366,6 +380,13 @@ def run_select(a: argparse.Namespace) -> int:
         "warm_ms": WARM_MS,
         **sef.inputs_digest(rows, HOLIDAYS),
         "freeze": str(freeze),
+        "split": str(split_dt.date()),
+        "trades_table": str(a.trades),
+        "share_cut": {
+            **dataclasses.asdict(sc),
+            "note": f"informational only: the cut is frozen at {SPLIT.date()} (amendment 26.12 (6))",
+        },
+        "covered_t0": [[t.id, fmt_m(t.t0)] for t in covered],
         "seed": sef.SEED,
         "sd": sd,
         "modes": {},
@@ -485,7 +506,7 @@ def run_select(a: argparse.Namespace) -> int:
             "days": [str(days[0]), str(days[-1]), len(days)],
         }
     )
-    tag = f"{freeze}" + (f"-last{a.limit_days}" if a.limit_days else "")
+    tag = f"{freeze}" + (f"-cut{split_dt.date()}" if a.split else "") + (f"-last{a.limit_days}" if a.limit_days else "")
     (cache / f"controls_{tag}.tsv").write_text("\n".join(lines_all) + "\n")
     (cache / f"controls_robust_{tag}.tsv").write_text("\n".join(lines_rob) + "\n")
     (cache / f"select_{tag}.json").write_text(json.dumps(summary, indent=1, default=str))
@@ -493,16 +514,25 @@ def run_select(a: argparse.Namespace) -> int:
     return 0
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--select", action="store_true", help="controls only, no factors")
     g.add_argument("--run", action="store_true", help="factor run (refuses: not allowed before the trigger)")
     ap.add_argument("--freeze", help="UTC day of the freeze (trades with t0 before its 00:00 UTC); default today")
+    ap.add_argument("--split", help=f"UTC day of the train/test cut; default {SPLIT.date()} (amendment 26.12 (6), frozen)")
+    ap.add_argument("--trades", help="trade table parquet (verify_savage_trades.py output); required for --select")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE))
     ap.add_argument("--book-dir", default=str(BOOK))
     ap.add_argument("--limit-days", type=int, default=0, help="smoke: only the last N NYSE days")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    if a.select and not a.trades:
+        ap.error("--select needs --trades (e.g. ~/.cache/tradedesk-agents/savage_entry_factors/trades_<day>/savage_trades.parquet)")
+    return a
+
+
+def main() -> int:
+    a = parse_args()
     if a.run:
         print(
             "--run refuses: the factor run needs the committed control-list sha256 and the trigger "

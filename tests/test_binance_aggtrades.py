@@ -476,7 +476,99 @@ async def test_unwritable_cache_dir_is_config_error(tmp_path):
     p = BinanceAggTrades(http, cache_dir=tmp_path / "file")
     with pytest.raises(ProviderError) as e:
         await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
-    assert e.value.reason == "config" and "lock" in e.value.detail
+    assert e.value.reason == "config" and "not a directory" in e.value.detail
+    await p.aclose()
+
+
+_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0  # root ignores file modes: the permission tests mean nothing
+
+
+def _foreign_lock(cache: Path) -> None:
+    """A cache ``.lock`` this process cannot open, like the one another user created with mode 600 (item 621)."""
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / ".lock").write_text("")
+    (cache / ".lock").chmod(0)
+
+
+@pytest.mark.skipif(_ROOT, reason="root opens any file")
+async def test_foreign_lock_file_falls_back_to_a_per_user_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    _foreign_lock(tmp_path / "cache")
+    p = _provider(handler, tmp_path)
+    try:
+        f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+        assert seen == [UM_PATH] and len(f.data["ts_ms"]) == 399 and f.data["blocks_downloaded"] == 1
+        locks = list(agg.user_lock_dir().glob("*.lock"))
+        assert len(locks) == 1  # the lock moved to this user's own directory, not into the foreign cache
+        assert (tmp_path / "cache" / "v1" / "um" / "BTCUSDT" / "BTCUSDT-2026-12-17-00.npz").exists()
+    finally:
+        (tmp_path / "cache" / ".lock").chmod(0o600)
+    await p.aclose()
+
+
+@pytest.mark.skipif(_ROOT, reason="root opens any file")
+async def test_per_user_lock_still_lets_one_process_download_at_a_time(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    _foreign_lock(tmp_path / "cache")
+    p = _provider(handler, tmp_path)
+    other = _provider(handler, tmp_path)  # a second process of the same user on the same cache: the same lock path
+    fd = other._acquire_file_lock()
+    try:
+        assert len(list(agg.user_lock_dir().glob("*.lock"))) == 1
+        with pytest.raises(ProviderError) as e:
+            await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+        assert e.value.reason == "rate_limited" and "one at a time" in e.value.detail
+        assert seen == []
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        (tmp_path / "cache" / ".lock").chmod(0o600)
+    f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)  # released: works
+    assert len(f.data["ts_ms"]) == 399
+    await p.aclose()
+    await other.aclose()
+
+
+@pytest.mark.skipif(_ROOT, reason="root writes anywhere")
+async def test_read_only_foreign_cache_serves_cached_blocks_and_names_the_problem(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    p = _provider(handler, tmp_path)
+    await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)  # block 00-02 is in the cache now
+    assert seen == [UM_PATH]
+    cache = tmp_path / "cache"
+    _foreign_lock(cache)
+    dirs = [cache, *(d for d in cache.rglob("*") if d.is_dir())]
+    for d in dirs:
+        d.chmod(0o555)  # readable, not writable: a cache another user made
+    try:
+        f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)  # cached: read without any lock
+        assert len(f.data["ts_ms"]) == 399 and f.data["blocks_cached"] == 1 and seen == [UM_PATH]
+        with pytest.raises(ProviderError) as e:  # a block not in the cache: cannot be saved, said before any request
+            await p.window("um", "BTCUSDT", DAY0 + agg.BLOCK_MS, DAY0 + agg.BLOCK_MS + 60_000)
+        assert e.value.reason == "config" and "not writable" in e.value.detail
+        assert "TRADEDESK_AGENTS_CACHE_DIR" in e.value.detail and seen == [UM_PATH]
+    finally:
+        for d in dirs:
+            d.chmod(0o755)
+        (cache / ".lock").chmod(0o600)
     await p.aclose()
 
 

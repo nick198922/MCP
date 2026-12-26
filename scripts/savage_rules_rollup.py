@@ -27,7 +27,9 @@ DEFAULT_MD = Path(__file__).resolve().parent.parent / "docs/library/savage-strea
 
 # Keys under which different batches stored rules, factors and divergences.
 RULE_KEYS = ("rules_stated", "rules_said", "rules", "stated_rules")
-FACTOR_KEYS = ("factors", "new_factors", "factors_glossary_hits", "factors_mentioned")
+FACTOR_KEYS = ("factors", "new_factors", "factors_glossary_hits", "factors_mentioned", "known_factors_restated")
+# First archive batch (v1 rule tables); rows after it are the second batch.
+V1_ROWS = 112
 DIVERGENCE_KEYS = ("words_vs_actions", "divergences", "divergence")
 TEXT_FIELDS = ("rule", "factor", "f", "text", "quote", "what", "note", "claim", "where")
 TIME_FIELDS = ("t", "ts", "time", "video", "time_video")
@@ -850,8 +852,99 @@ def cluster_z_mde(a: list[tuple[str, bool]], b: list[tuple[str, bool]]) -> tuple
     return round((sa[0] - sb[0]) / se, 2), round(2.8 * se, 3)
 
 
-def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
-    """Pure aggregation over parsed notes (id -> notes dict) and md texts."""
+def trade_context(trade: dict) -> str:
+    """Trade text without result / exit / label fields (v1 and second-batch result fields): for rule-word counts."""
+    skip = {k.lower() for k in RESULT_FIELDS_V2}
+    return " ".join(
+        _strings({k: v for k, v in trade.items() if not k.lower().startswith(("result", "exit", "label")) and k.lower() not in skip})
+    )
+
+
+def _divergence_items(notes: dict) -> list[Any]:
+    divs = _items(notes, DIVERGENCE_KEYS)
+    return divs + [it for it in _items(notes, ("stated_rules",)) if isinstance(it, dict) and it.get("followed") is False]
+
+
+def rule_coverage(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict[str, int]:
+    """Denominators of the s / f / r counters: streams whose notes record rules, factors, divergences at all.
+
+    A stream without a factor or divergence field cannot count in that column, so a column's count
+    is comparable across batches only as a share of these denominators.
+    """
+    ids = set(notes_by_id) | set(md_by_id)
+    secs = {sid: md_sections(md) for sid, md in md_by_id.items()}
+
+    def has(sid: str, keys: tuple[str, ...], sec: str | None) -> bool:
+        if any(item_text(it).strip() for it in _items(notes_by_id.get(sid, {}), keys)):
+            return True
+        return bool(sec and secs.get(sid, {}).get(sec, "").strip())
+
+    return {
+        "n_streams": len(ids),
+        "with_rules": sum(has(s, RULE_KEYS, "rules") for s in ids),
+        "with_factors": sum(has(s, FACTOR_KEYS, "factors") for s in ids),
+        "with_divergence": sum(any(item_text(it).strip() for it in _divergence_items(notes_by_id.get(s, {}))) for s in ids),
+    }
+
+
+def rule_counts(
+    notes_by_id: dict[str, dict], md_by_id: dict[str, str], live_ctx: list[str]
+) -> tuple[list[dict], dict[str, dict[str, set[str]]]]:
+    """Per-rule s / f / u / r counters: streams with the topic in rules / in factors, live trades whose
+    non-result text has the word (live_ctx: one trade_context per live trade), streams with the topic
+    in a divergence note. Topic word search, not rule use. Also returns rule -> {'rule', 'factor'} stream sets."""
+    rules_out = []
+    rule_sets: dict[str, dict[str, set[str]]] = {}
+    secs = {sid: md_sections(md) for sid, md in md_by_id.items()}
+    for key, section, _ in RULES:
+        rx = _COMPILED[key]
+        rule_streams, factor_streams, viol_streams = set(), set(), set()
+        examples: list[str] = []
+        violations: list[str] = []
+        for sid, notes in notes_by_id.items():
+            for it in _items(notes, RULE_KEYS):
+                txt = item_text(it)
+                if rx.search(txt):
+                    rule_streams.add(sid)
+                    if len(examples) < 2:
+                        examples.append(f"{sid} [{item_time(it) or 'null'}] {txt[:140]}")
+            for it in _items(notes, FACTOR_KEYS):
+                if rx.search(item_text(it)):
+                    factor_streams.add(sid)
+            for it in _divergence_items(notes):
+                txt = item_text(it)
+                if rx.search(txt):
+                    viol_streams.add(sid)
+                    if len(violations) < 2:
+                        violations.append(f"{sid} [{item_time(it) or 'null'}] {txt[:140]}")
+        for sid, sec in secs.items():
+            if rx.search(sec["rules"]):
+                rule_streams.add(sid)
+            if rx.search(sec["factors"]):
+                factor_streams.add(sid)
+        rule_sets[key] = {"rule": rule_streams, "factor": factor_streams}
+        rules_out.append(
+            {
+                "rule": key,
+                "section": section,
+                "streams_rule": len(rule_streams),
+                "streams_factor": len(factor_streams),
+                "streams_any": len(rule_streams | factor_streams),
+                # Word match in the trade note outside result / exit / label fields; not rule use.
+                "live_trades_word_outside_result": sum(1 for c in live_ctx if rx.search(c)),
+                "streams_divergence": len(viol_streams),
+                "examples": examples,
+                "divergence_examples": violations,
+            }
+        )
+    return rules_out, rule_sets
+
+
+def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str], batches: dict[str, set[str]] | None = None) -> dict:
+    """Pure aggregation over parsed notes (id -> notes dict) and md texts.
+
+    batches: optional name -> stream ids; rule counters are then also given per batch ('rules_by_batch').
+    """
     trades: list[dict] = []
     era_by_stream = {sid: era_of(n.get("date")) for sid, n in notes_by_id.items()}
     for sid in sorted(notes_by_id):
@@ -902,7 +995,7 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
                     "_entry_min": entry_minute(t),
                     "_text": text,
                     # Trade text without result / exit fields: for rule-word counts.
-                    "_ctx": " ".join(_strings({k: v for k, v in t.items() if not k.lower().startswith(("result", "exit", "label"))})),
+                    "_ctx": trade_context(t),
                 }
             )
     for t, iid in zip(trades, idea_ids(trades), strict=True):
@@ -944,52 +1037,19 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
     for t in live:
         by_group[f"{t['asset']}/{t['side']}"].append(t)
 
-    rules_out = []
-    rule_any: dict[str, set[str]] = {}
-    for key, section, _ in RULES:
-        rx = _COMPILED[key]
-        rule_streams, factor_streams, viol_streams = set(), set(), set()
-        examples: list[str] = []
-        violations: list[str] = []
-        for sid, notes in notes_by_id.items():
-            for it in _items(notes, RULE_KEYS):
-                txt = item_text(it)
-                if rx.search(txt):
-                    rule_streams.add(sid)
-                    if len(examples) < 2:
-                        examples.append(f"{sid} [{item_time(it) or 'null'}] {txt[:140]}")
-            for it in _items(notes, FACTOR_KEYS):
-                if rx.search(item_text(it)):
-                    factor_streams.add(sid)
-            divs = _items(notes, DIVERGENCE_KEYS)
-            divs += [it for it in _items(notes, ("stated_rules",)) if isinstance(it, dict) and it.get("followed") is False]
-            for it in divs:
-                txt = item_text(it)
-                if rx.search(txt):
-                    viol_streams.add(sid)
-                    if len(violations) < 2:
-                        violations.append(f"{sid} [{item_time(it) or 'null'}] {txt[:140]}")
-        for sid, md in md_by_id.items():
-            sec = md_sections(md)
-            if rx.search(sec["rules"]):
-                rule_streams.add(sid)
-            if rx.search(sec["factors"]):
-                factor_streams.add(sid)
-        rule_any[key] = rule_streams | factor_streams
-        rules_out.append(
-            {
-                "rule": key,
-                "section": section,
-                "streams_rule": len(rule_streams),
-                "streams_factor": len(factor_streams),
-                "streams_any": len(rule_streams | factor_streams),
-                # Word match in the trade note outside result / exit / label fields; not rule use.
-                "live_trades_word_outside_result": sum(1 for t in live if rx.search(t["_ctx"])),
-                "streams_divergence": len(viol_streams),
-                "examples": examples,
-                "divergence_examples": violations,
-            }
-        )
+    rules_out, rule_sets = rule_counts(notes_by_id, md_by_id, [t["_ctx"] for t in live])
+    rule_any = {k: v["rule"] | v["factor"] for k, v in rule_sets.items()}
+    rules_batches = {}
+    for name, ids in (batches or {}).items():
+        sub_notes = {k: v for k, v in notes_by_id.items() if k in ids}
+        sub_md = {k: v for k, v in md_by_id.items() if k in ids}
+        ctx = [t["_ctx"] for t in live if t["stream"] in ids]
+        rows, _ = rule_counts(sub_notes, sub_md, ctx)
+        rules_batches[name] = {
+            "coverage": rule_coverage(sub_notes, sub_md),
+            "n_live_trades": len(ctx),
+            "rules": [{k: v for k, v in r.items() if not k.endswith("examples")} for r in rows],
+        }
 
     era_names = [e[0] for e in ERAS]
     streams_in = {e: {s for s, v in era_by_stream.items() if v == e} for e in era_names}
@@ -1019,6 +1079,8 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
         return round(len(ids & base) / len(base), 3) if base else None
 
     rules_by_era = {key: {e: stream_share(ids, e) for e in era_names} for key, ids in rule_any.items()}
+    # Rules field only: recorded in almost every stream of both batches, unlike factors (second batch: few).
+    rules_only_by_era = {key: {e: stream_share(v["rule"], e) for e in era_names} for key, v in rule_sets.items()}
     tool_text = {
         sid: " ".join(_strings({k: v for k, v in n.items() if "tool" in k.lower()})) + " " + md_by_id.get(sid, "")
         for sid, n in notes_by_id.items()
@@ -1038,6 +1100,7 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
         "compare_old_new_live": compare(live),
         "compare_old_new_live_or_unknown": compare(live_or_unknown),
         "rules_by_era_stream_share": rules_by_era,
+        "rules_only_by_era_stream_share": rules_only_by_era,
         "tools_by_era_stream_share": tools_by_era,
         "n_streams_notes": len(notes_by_id),
         "n_streams_md": len(md_by_id),
@@ -1053,6 +1116,8 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str]) -> dict:
         "by_side": {s: stats([t for t in live if t["side"] == s]) for s in ("long", "short", None)},
         "by_asset_side": {g: stats(rows) for g, rows in sorted(by_group.items(), key=lambda kv: -len(kv[1]))},
         "rules": rules_out,
+        "rule_coverage": rule_coverage(notes_by_id, md_by_id),
+        "rules_by_batch": rules_batches,
         "trades": trades,
     }
 
@@ -1102,7 +1167,8 @@ def main() -> None:
         notes = {k: v for k, v in notes.items() if k in keep}
         md = {k: v for k, v in md.items() if k in keep}
         ids = ids[: a.first_rows]
-    res = rollup(notes, md)
+    batches = {f"rows_1_{V1_ROWS}": set(ids[:V1_ROWS]), f"rows_{V1_ROWS + 1}_plus": set(ids[V1_ROWS:])}
+    res = rollup(notes, md, batches)
     res["archive_rows"] = len(ids)
     res["gaps"] = gaps(ids, set(notes))
     a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -1133,6 +1199,16 @@ def main() -> None:
         print(
             f"{r['rule']:24s} {r['section']:10s} {r['streams_rule']:4d} {r['streams_factor']:4d} {r['streams_any']:4d}"
             f"  {r['live_trades_word_outside_result']:5d} {r['streams_divergence']:3d}"
+        )
+    print("coverage (all):", json.dumps(res["rule_coverage"]), "live trades:", res["live"]["n"])
+    for name, b in res["rules_by_batch"].items():
+        print(f"[{name}] coverage {json.dumps(b['coverage'])} live_trades={b['n_live_trades']}")
+        print(
+            "  "
+            + " ".join(
+                f"{r['rule']}={r['streams_rule']}/{r['streams_factor']}/{r['live_trades_word_outside_result']}/{r['streams_divergence']}"
+                for r in b["rules"]
+            )
         )
     print(f"archive rows={res['archive_rows']} gaps={res['gaps']} eras(streams)={res['eras']} no_era={res['streams_without_era']}")
     for label, key in (("live", "by_era_live"), ("live+unknown", "by_era_live_or_unknown")):
@@ -1170,6 +1246,9 @@ def main() -> None:
         )
     print("rule/tool share of streams by era:", " ".join(e[0] for e in ERAS))
     for name, d in list(res["rules_by_era_stream_share"].items()) + list(res["tools_by_era_stream_share"].items()):
+        print(f"  {name:24s}", " ".join(f"{v:.2f}" if v is not None else "  — " for v in d.values()))
+    print("rule share of streams by era, rules field only (s):", " ".join(e[0] for e in ERAS))
+    for name, d in res["rules_only_by_era_stream_share"].items():
         print(f"  {name:24s}", " ".join(f"{v:.2f}" if v is not None else "  — " for v in d.values()))
     print(f"wrote {a.out}")
 

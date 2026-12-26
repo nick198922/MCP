@@ -102,6 +102,61 @@ def test_rule_counts(res):
     assert rules["breakeven"]["live_trades_word_outside_result"] == 0
 
 
+def test_trade_context_skips_second_batch_result_fields():
+    t = {"side": "long", "entry_basis": "FVG retest", "notion": "Part fix, лімітна підтримка", "outcome": "BE", "result_r": "0"}
+    assert rr.trade_context(t) == "long FVG retest"
+    assert rr.trade_context({"exit_price": 1, "label": "BE", "management": "BE after 1:1"}) == "BE after 1:1"
+
+
+def test_rule_coverage_denominators():
+    cov = rr.rule_coverage({"aaa": NOTES_A, "bbb": NOTES_B, "ccc": {"live_trades": [], "factors": []}}, {"bbb": MD_B})
+    # rules: aaa (notes), bbb (notes + md); factors: aaa only (empty list in ccc does not count);
+    # divergence: aaa only
+    assert cov == {"n_streams": 3, "with_rules": 2, "with_factors": 1, "with_divergence": 1}
+
+
+def test_rule_counts_by_batch_partition_streams():
+    notes = {"aaa": NOTES_A, "bbb": NOTES_B, "ccc": {"known_factors_restated": [{"f": "FOMC окремо", "t": "1:00"}]}}
+    res = rr.rollup(notes, {"bbb": MD_B}, {"first": {"aaa"}, "second": {"bbb", "ccc"}})
+    total = {r["rule"]: r for r in res["rules"]}
+    first = {r["rule"]: r for r in res["rules_by_batch"]["first"]["rules"]}
+    second = {r["rule"]: r for r in res["rules_by_batch"]["second"]["rules"]}
+    # stream sets are disjoint, so batch counts add up to the total
+    for key in total:
+        for col in ("streams_rule", "streams_factor", "streams_divergence", "live_trades_word_outside_result"):
+            assert first[key][col] + second[key][col] == total[key][col]
+    # the new factor key is read
+    assert second["event_no_trade"]["streams_factor"] == 1 and first["event_no_trade"]["streams_factor"] == 0
+    assert res["rules_by_batch"]["first"]["n_live_trades"] == 4
+    assert res["rules_by_batch"]["second"]["coverage"]["with_factors"] == 1
+    assert "examples" not in first["event_no_trade"]
+
+
+def test_rules_only_era_share_ignores_factor_field():
+    notes = {
+        "s1": {"date": "2026-08-01", "rules_stated": ["POC — опір"]},
+        "s2": {"date": "2026-08-02", "factors": [{"f": "POC", "t": "1:00"}]},
+        "s3": {"date": "2026-08-03", "rules_stated": ["інше"]},
+        "s4": {"date": "2026-08-04"},
+    }
+    res = rr.rollup(notes, {})
+    assert res["rules_by_era_stream_share"]["poc_profile_block"]["2026-07..12"] == pytest.approx(0.5)
+    assert res["rules_only_by_era_stream_share"]["poc_profile_block"]["2026-07..12"] == pytest.approx(0.25)
+
+
+def test_first_batch_counts_ignore_later_streams():
+    """Counters of the first batch do not change when streams of a later batch are added or edited."""
+    base = {"aaa": NOTES_A}
+    a = rr.rollup(base, {}, {"first": {"aaa"}})
+    later = {
+        "rules_stated": ["FOMC: не торгую", "POC — опір"],
+        "live_trades": [{"side": "long", "opened_on_stream": True, "entry_basis": "POC"}],
+    }
+    b = rr.rollup({**base, "zzz": later}, {"zzz": MD_B}, {"first": {"aaa"}, "second": {"zzz"}})
+    assert a["rules_by_batch"]["first"] == b["rules_by_batch"]["first"]
+    assert {r["rule"]: r["streams_rule"] for r in b["rules_by_batch"]["second"]["rules"]}["poc_profile_block"] == 1
+
+
 # Real result strings (docs/library/savage-streams, notes.json), classifier only, no overrides.
 @pytest.mark.parametrize(
     ("trade", "cls", "r"),

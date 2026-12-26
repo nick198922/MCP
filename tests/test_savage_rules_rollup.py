@@ -373,7 +373,7 @@ def test_announced_not_at_entry(trade, state):
         # (а) a part fix of another entry / one only considered / a target only neared does not cancel BE.
         ({"result": "BE (row 127, risk 0.5 %); re-entry in the PM session after the stream - row 128 Part fix, TP +0.5 %"}, "be"),
         ({"outcome": "'Можно перевести безубыток' [1:14:21]; partial fix only considered [1:23:32]; UM back -> BE"}, "be"),
-        ({"outcome": "near Target 1 at 17:25 ('Лиса возле первого таргета'); after the stream -> BE (inference)"}, "be"),
+        ({"outcome": "near Target 1 at 17:25 ('Лиса возле первого таргета'); after the stream -> BE"}, "be"),
         ({"outcome": "'меня закрыло' [1:10:50] -> BE / micro loss; part of Notion 56 'сначала бу'?"}, "be"),
         # T1 + BE is a win (v1 definition).
         ({"result_notion": "BE (row 119; profit empty), note 'по итогу первый таргет'"}, "win"),
@@ -402,6 +402,62 @@ def test_result_source_journal_vs_words():
     assert rr.result_source({"result": "13 EUR NY Short SL −0.5 % rr 2.8"}) == "journal"
     assert rr.result_source({"result": "BE (≈0R); no Notion row (184 is the post-stream long)"}) == "words"
     assert rr.result_source({"result": "closed at BE, no Notion row"}) == "words"
+
+
+@pytest.mark.parametrize(
+    "trade, cls",
+    [
+        # Real rows (critic review 26.12, item 12): our arrow marked as inference is not a result.
+        (
+            {
+                "outcome": "near Target 1 at 17:25 ('Лиса возле первого таргета' [1:57:31]; Bybit low 0.12212 at 17:18); "
+                "after the stream 0.12607 at 18:52 > BE stop -> BE (inference); Notion note 'два бу, потом перезашел "
+                "все-таки и забрал' - the profitable third entry was after the stream"
+            },
+            "null",
+        ),
+        (
+            {
+                "outcome": "BE: 'Переведу в БУ, если он не пустит это FVG' [1:02:22] = 16:04:12; red BE label 69 253.8; "
+                "Binance 16:08 low 69 242.8 -> BE hit ~16:08 (inference, no spoken exit); the label is gone by 1:23:57"
+            },
+            "null",
+        ),
+        ({"result": "after the stream: Binance low hits both BE labels -> BE ≈16:33 (our check, not his words) | ≈0R (BE)"}, "null"),
+        # The marker in another clause does not touch the arrow; a journal tag still wins over our inference.
+        ({"outcome": "'Да, закрыла' [31:57] -> BE; MFE is our inference"}, "be"),
+        ({"outcome": "UM back at entry after the stream -> BE (inference); Notion 354 BE"}, "be"),
+        ({"outcome": "after the stream -> SL (inference); Notion 351 SL −0.5 %"}, "loss"),
+    ],
+)
+def test_inferred_arrow_is_not_a_result(trade, cls):
+    assert rr.outcome(trade) == cls
+
+
+def test_our_arrow_is_not_a_journal_source():
+    # '-> BE' is the note writer's conclusion, not a row of his journal (critic review 26.12, item 12).
+    assert rr.result_source({"outcome": "'Я перевёл в бу' [27:48], 'Да, закрыла' [31:57] -> BE; no Notion row for EUR"}) == "words"
+    assert rr.result_source({"result": "open at the end with BE 85,179; Binance low 85,164.6 -> BE most likely hit"}) == "words"
+    # An arrow to a journal row, or a tag after 'Notion N', is still the journal.
+    assert rr.result_source({"outcome": "UM: stop touched 18:55 -> Notion 304 SL"}) == "journal"
+    assert rr.result_source({"outcome": "'Евро без убыток у меня закрылось' [1:31:12] -> BE; Notion 136 BE"}) == "journal"
+    assert rr.notion_tag("x -> BE", journal_only=True) is None
+    assert rr.notion_tag("x -> BE") == "be"
+
+
+def test_review_overrides_26_12():
+    # Ta-0kzhZ1YU #2: 'combined row SL' belongs to #1; the re-entry closed in plus. vUpUdROpbjU #1: 'по 90% каждой'.
+    row = {
+        "opened_on_stream": "True",
+        "outcome": "BIO re-entry ≈0.02656, stop 0.02800; 'стоп отбил с плюсом' | plus, size null; combined row SL −0.5 %",
+    }
+    assert rr.outcome(row) == "loss"  # the rule alone reads the shared journal tag
+    out = rr.rollup({"Ta-0kzhZ1YU": {"live_trades": [row, row, row]}, "vUpUdROpbjU": {"live_trades": [{}, {"result": "unknown"}]}}, {})
+    by = {(t["stream"], t["i"]): t for t in out["trades"]}
+    assert by[("Ta-0kzhZ1YU", 2)]["outcome"] == "win" and by[("Ta-0kzhZ1YU", 2)]["overridden"]
+    assert by[("Ta-0kzhZ1YU", 0)]["outcome"] == "loss" and not by[("Ta-0kzhZ1YU", 0)]["overridden"]
+    assert by[("vUpUdROpbjU", 1)]["outcome"] == "win" and by[("vUpUdROpbjU", 1)]["overridden"]
+    assert ("gQ--0sgc0DE", 3) not in rr.OUTCOME_OVERRIDES  # 'PROFIT $473.64' is not proven to be this entry
 
 
 def test_prop_pattern_skips_propushcheno():

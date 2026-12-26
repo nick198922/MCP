@@ -346,6 +346,9 @@ OUTCOME_OVERRIDES: dict[tuple[str, int], tuple[str, str]] = {
     ("TfQEkyl2tok", 0): ("null", "no Notion row; '≈0' is what a BE stop 'would have' done on our 1m reconstruction"),
     ("09kAAUEjG18", 0): ("null", "BE only from our 1m reconstruction after the stream; Notion 416 SL is an off-air re-entry"),
     ("WMSTgHuEifk", 4): ("win", "closed by hand with GER and SPX: 'тремя позициями шорт ... давали плюс 2%' [1:19:28]"),
+    # Critic reviews 26.12 (item 11) and 22.12 (remainder 13), checked against the md and notes.json.
+    ("Ta-0kzhZ1YU", 2): ("win", "'перезаход, стоп отбил с плюсом', closed in plus before 16:38; the 'combined row SL' is #1's Notion 336"),
+    ("vUpUdROpbjU", 1): ("win", "'по 90% каждой зафиксировал' [56:45]: notes 'confirms two positions', md 'ведення — те саме'"),
 }
 # R from the notes that is not the R of this trade -> replaced (None = unknown).
 R_OVERRIDES: dict[tuple[str, int], tuple[float | None, str]] = {
@@ -410,13 +413,48 @@ _JOURNAL_ROW = re.compile(r"\(row \d+|\brow \d+\b|\brr \d|\b\d{1,3} [A-Z]{3} (?:
 _NO_ROW = re.compile(r"\bno (?:own )?Notion row\b|not in Notion|no Notion (?:entry|record)", re.IGNORECASE)
 
 
-def notion_tag(text: str) -> str | None:
-    """Class from the first journal tag / arrow conclusion in the text, else None."""
-    m = _NOTION_TAG.search(text)
-    if not m:
-        return None
-    tag = next(g for g in m.groups() if g)
-    return _TAG_CLASS.get(tag, "win")
+# The note writer marks his own conclusion as ours ('-> BE (inference)', '-> BE (our check, not his words)').
+_INFERRED = re.compile(r"\binference\b|\bour check\b|\bnot his words\b", re.IGNORECASE)
+
+
+def _clause_at(text: str, pos: int) -> str:
+    """The clause of the result text (split by _CLAUSE) that contains position pos."""
+    start, end = 0, len(text)
+    for c in _CLAUSE.finditer(text):
+        if c.end() <= pos:
+            start = c.end()
+        elif c.start() >= pos:
+            end = c.start()
+            break
+    return text[start:end]
+
+
+def _tag_hits(text: str) -> list[tuple[str, bool, bool]]:
+    """(class, ours, inferred) for each journal tag / arrow conclusion, in text order.
+
+    ours: our notes' arrow ('-> BE') without 'Notion N' after it, i.e. not a row of his journal;
+    inferred: ours, and its clause marks it as our inference (critic review 26.12, item 12).
+    """
+    hits = []
+    for m in _NOTION_TAG.finditer(text):
+        tag = next(g for g in m.groups() if g)
+        ours = m.group("tag") is not None and "Notion" not in m.group(0)
+        inferred = ours and bool(_INFERRED.search(_clause_at(text, m.start())))
+        hits.append((_TAG_CLASS.get(tag, "win"), ours, inferred))
+    return hits
+
+
+def notion_tag(text: str, *, journal_only: bool = False, skip_inferred: bool = False) -> str | None:
+    """Class from the first journal tag / arrow conclusion in the text, else None.
+
+    journal_only: skip our own arrows ('-> BE' without 'Notion N'); skip_inferred: skip our arrows
+    marked as inference.
+    """
+    for cls, ours, inferred in _tag_hits(text):
+        if (journal_only and ours) or (skip_inferred and inferred):
+            continue
+        return cls
+    return None
 
 
 def _present(v: Any) -> bool:
@@ -460,10 +498,11 @@ def result_source(trade: dict) -> str:
     """Where the result comes from: 'journal' (his Notion tag or journal row) | 'um' (our 1m reconstruction) | 'words'.
 
     'no Notion row' is not a journal source; a journal row without the word Notion ('(row 163)', 'rr 2.8') is.
+    Our own arrow conclusion ('-> BE') is not his journal either.
     """
     text = _result_text(trade)
     probe = _NO_ROW.sub(" ", text)
-    if notion_tag(probe) or _JOURNAL_ROW.search(probe):
+    if notion_tag(probe, journal_only=True) or _JOURNAL_ROW.search(probe):
         return "journal"
     if re.match(r"\s*(?:on air\s+|after the stream:?\s+)?UM\b", text) or re.search(r"\bon UM\b", text):
         return "um"
@@ -482,7 +521,9 @@ def outcome(trade: dict) -> str:
         return "null"
     # Journal tags are read on the raw text and before the 'null ...' lead: 'null on the stream;
     # Notion 248 Part fix +0.7 %' has a result, and an 'MFE ...' clause must not hide '-> Notion 315 SL'.
-    tag = notion_tag(text)
+    # Our arrow marked as inference is our reconstruction, not a result (critic review 26.12, item 12).
+    tag = notion_tag(text, skip_inferred=True)
+    inferred_only = tag is None and any(h[2] for h in _tag_hits(text))
     # A BE tag next to a partial fix / target 1 of this trade is the remainder ('T1 + BE'): v1 logic
     # decides. A clause that speaks of another entry, a fix only considered, a target only neared, or
     # a negated fix does not cancel the BE (critic C2: '-> BE; re-entry ... row 128 Part fix').
@@ -491,6 +532,8 @@ def outcome(trade: dict) -> str:
         return "win"
     if tag:
         return tag
+    if inferred_only:
+        return "null"
     # 'T1 + BE' without a journal tag: the remainder after target 1 (v1 definition: a win).
     if any(_T1.search(c) and _BE.search(c) and not _PART_OTHER.search(c) for c in clauses):
         return "win"

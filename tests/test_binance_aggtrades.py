@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import importlib.util
 import io
 import os
+import sys
 import threading
 import zipfile
 from datetime import UTC, datetime
@@ -451,6 +453,68 @@ def test_save_block_uses_unique_fsynced_temp_file(tmp_path, monkeypatch):
     assert len(synced) == 1 and part.read_bytes() == b"someone else's"
     assert np.array_equal(agg._load_block(path)["price"], t["price"])
     assert sorted(x.name for x in path.parent.iterdir()) == ["B.npz", "B.npz.part"]
+
+
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o077])
+def test_saved_block_has_the_mode_of_a_new_lock_file(tmp_path, umask):
+    p = _provider(lambda req: httpx.Response(500), tmp_path)
+    path = tmp_path / "x" / "B.npz"
+    old = os.umask(umask)
+    try:
+        assert agg._umask() == umask  # read without changing it (worker threads save blocks)
+        agg._save_block(path, agg.parse_agg_trades(UM.read_bytes()))
+        fd = p._acquire_file_lock()
+    finally:
+        os.umask(old)
+    try:
+        lock_mode = (tmp_path / "cache" / ".lock").stat().st_mode & 0o777
+        assert path.stat().st_mode & 0o777 == lock_mode == 0o664 & ~umask  # not the temp file's 600 (item 623)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_umask_falls_back_to_022_without_proc(monkeypatch):
+    def no_proc(*a, **k):
+        raise FileNotFoundError("/proc/self/status")
+
+    monkeypatch.setattr(agg, "open", no_proc, raising=False)
+    assert agg._umask() == 0o022
+
+
+def test_umask_falls_back_to_022_without_umask_line(monkeypatch):
+    # kernels before 4.7 have /proc/self/status but no "Umask:" line
+    monkeypatch.setattr(agg, "open", lambda *a, **k: io.StringIO("Name:\tpython\nState:\tR (running)\n"), raising=False)
+    assert agg._umask() == 0o022
+
+
+def test_import_umask_and_save_block_never_call_os_umask(tmp_path, monkeypatch):
+    # os.umask sets the mask process-wide even to read it: a file another thread creates meanwhile gets mode 666
+    def no_umask(*a, **k):
+        raise AssertionError("os.umask called")
+
+    monkeypatch.setattr(os, "umask", no_umask)
+    spec = importlib.util.spec_from_file_location("tradedesk.providers._binance_aggtrades_import_probe", agg.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, fresh)
+    spec.loader.exec_module(fresh)  # a fresh import of the module source, agg itself untouched
+    for mod in (fresh, agg):
+        assert mod._umask() & ~0o777 == 0
+        path = tmp_path / mod.__name__ / "B.npz"
+        mod._save_block(path, mod.parse_agg_trades(UM.read_bytes()))
+        assert path.stat().st_mode & 0o777 == 0o664 & ~mod._umask()
+
+
+def test_block_chmod_failure_is_config_error_and_leaves_no_temp_file(tmp_path, monkeypatch):
+    def boom(fd: int, mode: int) -> None:
+        raise PermissionError("chmod refused")
+
+    monkeypatch.setattr(agg.os, "fchmod", boom)
+    path = tmp_path / "x" / "B.npz"
+    with pytest.raises(ProviderError) as e:
+        agg._save_block(path, agg.parse_agg_trades(UM.read_bytes()))
+    assert e.value.reason == "config" and e.value.detail == "cannot write B.npz: PermissionError"
+    assert list(path.parent.iterdir()) == []  # no block, no .part
 
 
 async def test_row_outside_the_files_day_is_backend_error(tmp_path):

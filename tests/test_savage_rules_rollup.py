@@ -299,7 +299,8 @@ def test_load_and_main(tmp_path, monkeypatch):
     md.mkdir()
     (md / "2026-12-01--bbb.md").write_text(MD_B, encoding="utf-8")
     out = tmp_path / "out.json"
-    argv = ["x", "--streams-dir", str(tmp_path / "streams"), "--md-dir", str(md), "--out", str(out)]
+    # No labels here: the real batch-1 CSV refers to streams that this fixture does not have.
+    argv = ["x", "--streams-dir", str(tmp_path / "streams"), "--md-dir", str(md), "--out", str(out), "--labels", str(tmp_path / "none.csv")]
     monkeypatch.setattr(sys, "argv", argv)
     rr.main()
     data = json.loads(out.read_text(encoding="utf-8"))
@@ -547,3 +548,211 @@ def test_era_stats_do_not_depend_on_later_streams():
     assert old["outcomes"] == {"win": 1, "be": 1, "loss": 1, "null": 0} and old["win_of_known"]["k"] == 1
     cmp_b = b["compare_old_new_live"]
     assert cmp_b["old"]["win_of_known"]["n"] == 3 and cmp_b["new"]["win_of_known"] == {**cmp_b["new"]["win_of_known"], "k": 1, "n": 3}
+
+
+# --- Item C: hand labels "rule -> trade" (batch 1, 26.12) ---
+
+
+def _lab(sid, i, rule, label, ev="x", said="", x=None):
+    lo, hi = x if x is not None else (None, None)
+    return {"stream": sid, "i": i, "rule": rule, "label": label, "said": said, "x_lo": lo, "x_hi": hi, "evidence": ev}
+
+
+HDR = "stream,i,rule,label,said,x_lo,x_hi,evidence\n"
+
+
+def test_label_shares_analytic():
+    labels = [
+        _lab("s1", 0, "stop_size", "applied"),
+        _lab("s1", 1, "stop_size", "applied"),
+        _lab("s2", 0, "stop_size", "violated"),
+        _lab("s3", 0, "stop_size", "unknown", ""),
+    ]
+    outcomes = {("s1", 0): "win", ("s1", 1): "be", ("s2", 0): "loss", ("s3", 0): "win"}
+    res = rr.label_shares(labels, outcomes)
+    assert res["n_trades"] == 4 and res["n_streams"] == 3
+    st = res["rules"]["stop_size"]
+    assert (st["applied"], st["violated"], st["unknown"], st["known"]) == (2, 1, 1, 3)
+    assert st["share_applied_of_known"] == pytest.approx(2 / 3, abs=1e-3)
+    lo, hi = rr.wilson(2, 3)
+    assert st["wilson95"] == [round(lo, 3), round(hi, 3)]
+    assert st["n_streams_known"] == 2 and st["cluster95"] is not None
+    # Unknown-label trades never enter the outcome split, whatever their outcome.
+    assert st["win_of_known_outcome_applied"] == {**st["win_of_known_outcome_applied"], "n": 2, "win": 1, "share": 0.5}
+    assert st["win_of_known_outcome_violated"]["n"] == 1 and st["win_of_known_outcome_violated"]["win"] == 0
+    # A rule with no rows: zero counts, no share, no CI, no exception.
+    tr = res["rules"]["trigger"]
+    assert tr["known"] == 0 and tr["share_applied_of_known"] is None and tr["wilson95"] is None
+    # Without outcomes there is no outcome split.
+    assert "win_of_known_outcome_applied" not in rr.label_shares(labels)["rules"]["stop_size"]
+
+
+def test_label_shares_null_outcome_is_not_known():
+    labels = [_lab("s1", 0, "nyse_window", "applied"), _lab("s2", 0, "nyse_window", "applied")]
+    res = rr.label_shares(labels, {("s1", 0): "null", ("s2", 0): "null"})
+    w = res["rules"]["nyse_window"]["win_of_known_outcome_applied"]
+    assert w["n"] == 0 and w["share"] is None and w["wilson95"] is None
+    # A labelled trade with no outcome is an error, not a silent 'null'.
+    with pytest.raises(KeyError):
+        rr.label_shares(labels, {("s1", 0): "win"})
+
+
+def test_strict_vs_lenient_post_entry_words():
+    labels = [
+        _lab("s1", 0, "trigger", "applied", said="at_entry"),
+        _lab("s1", 1, "trigger", "applied", said="after"),
+        _lab("s2", 0, "trigger", "violated"),
+        _lab("s2", 0, "stop_place", "applied", said="after"),  # 'said' only matters for SAID_RULES
+    ]
+    res = rr.label_shares(labels)["rules"]
+    tr = res["trigger"]
+    assert (tr["applied"], tr["violated"], tr["unknown"]) == (1, 1, 1) and tr["applied_said_after"] == 1
+    assert (tr["lenient"]["applied"], tr["lenient"]["unknown"]) == (2, 0)
+    assert res["stop_place"]["applied"] == 1 and "lenient" not in res["stop_place"]
+
+
+def test_load_labels_rejects_bad_rows(tmp_path):
+    p = tmp_path / "l.csv"
+    bad = [
+        "aaa,0,stop_size,maybe,,,,x\n",  # unknown label value
+        "aaa,0,vibes,applied,,,,x\n",  # unknown rule
+        "aaa,,trigger,applied,,,,x\n",  # empty i
+        "aaa,1.5,trigger,applied,,,,x\n",  # non-integer i
+        "aaa,0,trigger,applied,,,,x\naaa,0,trigger,unknown,,,,y\n",  # duplicate (stream, i, rule)
+        "aaa,0,trigger,applied,later,,,x\n",  # bad 'said'
+        "aaa,0,direction,applied,after,,,x\n",  # direction needs a bias said before the entry
+        "aaa,0,stop_size,applied,,0.005,,x\n",  # x_lo without x_hi
+        "aaa,0,stop_size,applied,,0.006,0.005,x\n",  # x_lo > x_hi
+        "aaa,0,stop_size,applied,,0,5%,x\n",  # non-numeric x
+        ",0,stop_size,applied,,,,x\n",  # empty stream
+    ]
+    for body in bad:
+        p.write_text(HDR + body, encoding="utf-8")
+        with pytest.raises(ValueError):
+            rr.load_labels(p)
+    p.write_text("stream,i,rule,evidence\naaa,0,trigger,x\n", encoding="utf-8")  # missing column -> ValueError, not KeyError
+    with pytest.raises(ValueError, match="missing columns"):
+        rr.load_labels(p)
+    # The old 5-column format still loads (said / x empty).
+    p.write_text("stream,i,rule,label,evidence\naaa,0,trigger,applied,x\n", encoding="utf-8")
+    assert rr.load_labels(p)[0] | {"evidence": "x"} == _lab("aaa", 0, "trigger", "applied")
+
+
+def test_check_label_trades_flags_missing_and_not_live():
+    trades = [{"stream": "a", "i": 0, "opened_live": "yes"}, {"stream": "a", "i": 1, "opened_live": "unknown"}]
+    labels = [_lab("a", 0, "trigger", "applied"), _lab("a", 1, "trigger", "applied"), _lab("b", 0, "trigger", "applied")]
+    probs = rr.check_label_trades(labels, trades)
+    assert len(probs) == 2 and any("b #0: not among" in p for p in probs) and any("a #1: opened_live" in p for p in probs)
+    assert rr.check_label_trades(labels[:1], trades) == []
+
+
+def test_relabel_and_numeric_mismatch():
+    assert rr.relabel(0.005, 0.005, 0.0, 0.01) == "applied"
+    assert rr.relabel(0.01, 0.01, 0.0, 0.01) == "applied"  # bounds inclusive
+    assert rr.relabel(0.0139, 0.0139, 0.0, 0.01) == "violated"
+    assert rr.relabel(85, 95, -15, 90) == "unknown"  # range across a bound
+    assert rr.relabel(0.5, 0.6, 0.8, 1.6) == "violated"  # below the lower bound too
+    labels = [_lab("a", 0, "stop_size", "applied", x=(0.0097, 0.0097)), _lab("a", 1, "stop_size", "applied", x=(0.012, 0.012))]
+    assert rr.numeric_mismatches(labels) == ["a #1 stop_size: hand applied vs numbers violated"]
+
+
+def test_label_sensitivity_bounds_and_covered():
+    labels = [
+        _lab("s1", 0, "nyse_window", "applied", x=(10, 10)),
+        _lab("s1", 1, "nyse_window", "applied", x=(70, 75)),
+        _lab("s2", 0, "nyse_window", "violated", x=(130, 130)),  # stream s2 started at +120
+        _lab("s3", 0, "nyse_window", "unknown"),  # no numbers: keeps its hand label
+        _lab("s1", 0, "stop_size", "applied", x=(0.009, 0.009)),
+        _lab("s1", 1, "stop_size", "violated", "no stop"),
+    ]
+    sens = rr.label_sensitivity(labels, {"s1": 0.0, "s2": 120.0, "s3": None})
+    base, narrow = sens["nyse_window"][0], sens["nyse_window"][1]
+    assert base["bounds"] == [-15.0, 90.0] and (base["all"]["applied"], base["all"]["violated"], base["all"]["unknown"]) == (2, 1, 1)
+    # s2 began after +90 -> its trade is dropped as 'outside the stream'; s3 (start unknown) is kept.
+    assert base["covered"]["dropped_trades"] == 1 and (base["covered"]["applied"], base["covered"]["violated"]) == (2, 0)
+    assert narrow["bounds"] == [0.0, 60.0] and (narrow["all"]["applied"], narrow["all"]["violated"]) == (1, 2)
+    st = {tuple(v["bounds"]): v["all"] for v in sens["stop_size"]}
+    assert (st[(0.0, 0.0075)]["applied"], st[(0.0, 0.0075)]["violated"]) == (0, 2)
+    assert (st[(0.0, 0.01)]["applied"], st[(0.0, 0.01)]["violated"]) == (1, 1)  # 'no stop' stays violated
+
+
+def test_us_dst_and_stream_start():
+    from datetime import date
+
+    assert rr.us_dst(date(2026, 10, 31)) and not rr.us_dst(date(2026, 11, 1))  # first Sunday of Nov 2026 = 1 Nov
+    assert not rr.us_dst(date(2026, 3, 7)) and rr.us_dst(date(2026, 3, 8))  # second Sunday of Mar 2026 = 8 Mar
+    assert rr.stream_start_min({"time_mapping": {"video_t0_utc": "2026-10-22T15:36:43Z (±1 min)"}}) == pytest.approx(126.7, abs=0.05)
+    assert rr.stream_start_min({"date": "2026-11-06", "time_mapping": {"t0_utc": "14:35:07 (±15 s)"}}) == pytest.approx(5.1, abs=0.05)
+    assert rr.stream_start_min({"date": "2026-12-22", "t0_utc": "2026-12-22T16:10:53Z", "time_mapping": "Stream ≈16:11"}) == pytest.approx(
+        100.9, abs=0.05
+    )
+    assert rr.stream_start_min({"time_mapping": {"how": "no clock"}}) is None
+
+
+def test_newest_live_trades_rule():
+    trades = [
+        {"stream": "old", "i": 0, "opened_live": "yes", "asset": "BTC"},
+        {"stream": "new", "i": 0, "opened_live": "yes", "asset": "BTC"},
+        {"stream": "new", "i": 1, "opened_live": "yes", "asset": "ETH"},
+        {"stream": "new", "i": 2, "opened_live": "unknown", "asset": "BTC"},
+        {"stream": "mid", "i": 3, "opened_live": "yes", "asset": "BTC"},
+        {"stream": "later", "i": 0, "opened_live": "yes", "asset": "BTC"},
+    ]
+    dates = {"old": "2026-10-01", "mid": "2026-11-01", "new": "2026-12-01", "later": "2026-12-20"}
+    assert rr.newest_live_trades(trades, dates, "BTC", 2, until="2026-12-10") == [("new", 0), ("mid", 3)]
+    assert rr.newest_live_trades(trades, dates, "BTC", 1) == [("later", 0)]
+
+
+def test_real_labels_batch1_shape():
+    labels = rr.load_labels(rr.DEFAULT_LABELS)
+    assert len(labels) == 360
+    trades = {(r["stream"], r["i"]) for r in labels}
+    assert len(trades) == 40
+    for rule, _ in rr.LABEL_RULES:
+        assert sum(r["rule"] == rule for r in labels) == 40
+    # Every applied / violated label carries a quote or a number from our notes.
+    assert all(r["evidence"].strip() for r in labels if r["label"] != "unknown")
+    # Every applied direction / trigger / level_block label says when its evidence was said.
+    assert all(r["said"] for r in labels if r["rule"] in rr.SAID_RULES and r["label"] == "applied")
+    # Hand labels of the numeric rules agree with their numbers at the base bounds.
+    assert rr.numeric_mismatches(labels) == []
+    res = rr.label_shares(labels)["rules"]
+    got = {k: (b["applied"], b["violated"], b["unknown"]) for k, b in res.items()}
+    assert got == {
+        "direction": (3, 0, 37),
+        "zone_pd": (3, 1, 36),
+        "level_block": (7, 1, 32),
+        "trigger": (8, 6, 26),
+        "stop_size": (28, 1, 11),
+        "stop_place": (14, 0, 26),
+        "target_rr": (20, 3, 17),
+        "be_partfix": (29, 1, 10),
+        "nyse_window": (22, 16, 2),
+    }
+    assert (res["trigger"]["lenient"]["applied"], res["level_block"]["lenient"]["applied"]) == (12, 13)
+
+
+def test_main_writes_rule_labels(tmp_path, monkeypatch):
+    sd = tmp_path / "streams" / "aaa"
+    sd.mkdir(parents=True)
+    (sd / "notes.json").write_text(json.dumps(NOTES_A, ensure_ascii=False), encoding="utf-8")
+    md = tmp_path / "md"
+    md.mkdir()
+    lab = tmp_path / "labels.csv"
+    lab.write_text(
+        HDR + 'aaa,0,stop_size,applied,,0.005,0.005,"63,339 under the low"\naaa,1,stop_size,violated,,,,none\n', encoding="utf-8"
+    )
+    out = tmp_path / "out.json"
+    argv = ["x", "--streams-dir", str(tmp_path / "streams"), "--md-dir", str(md), "--out", str(out), "--labels", str(lab), "--quiet"]
+    monkeypatch.setattr(sys, "argv", argv)
+    rr.main()
+    rl = json.loads(out.read_text(encoding="utf-8"))["rule_labels"]
+    st = rl["rules"]["stop_size"]
+    assert st["applied"] == 1 and st["violated"] == 1
+    assert st["win_of_known_outcome_applied"]["n"] == 1 and st["win_of_known_outcome_applied"]["win"] == 0  # trade 0 is a stop
+    assert st["win_of_known_outcome_violated"]["win"] == 1  # trade 1 is 'TP 1:2'
+    assert rl["numeric_mismatches"] == [] and "sensitivity" in rl
+    # A label row for a trade that is not in the rollup stops the run with the list of problems.
+    lab.write_text(HDR + "aaa,0,stop_size,applied,,,,x\naaa,9,stop_size,applied,,,,x\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="aaa #9"):
+        rr.main()

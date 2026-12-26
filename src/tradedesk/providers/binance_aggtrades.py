@@ -11,7 +11,8 @@ A BTCUSDT day is tens to hundreds of MB zipped, so the archive is never swept: c
 few hours), the provider downloads only the day files covering them, keeps only the 2-hour UTC blocks (``BLOCK_MS``)
 that the windows touch as small ``.npz`` files in a cache outside git (``default_cache_dir()``, under a format version
 ``CACHE_VERSION``: bump it whenever parsing or checks change, old blocks are then never read) and drops the zip. A
-lock file lets one process download at a time (a second one gets ``rate_limited`` at once, it does not queue). One
+lock file lets one process download at a time (a second one gets ``rate_limited`` at once, it does not queue); cached
+blocks are read without it. A cache this process cannot write (another user's) -> ``config`` naming the fix. One
 call holds all its blocks in memory, so it is capped (``MAX_BLOCKS_PER_CALL``, ``MAX_SPAN_MS_PER_CALL``): many events
 are fetched in several calls.
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import io
 import os
 import re
@@ -68,6 +70,12 @@ def default_cache_dir() -> Path:
     """``$TRADEDESK_AGENTS_CACHE_DIR/aggtrades``, by default ``~/.cache/tradedesk-agents/aggtrades`` (outside git)."""
     root = os.environ.get("TRADEDESK_AGENTS_CACHE_DIR") or str(Path.home() / ".cache" / "tradedesk-agents")
     return Path(root) / "aggtrades"
+
+
+def user_lock_dir() -> Path:
+    """``~/.cache/tradedesk/aggtrades-lock``: where this user keeps the download lock of a cache whose own ``.lock``
+    another user created (mode 600, so this process cannot open it)."""
+    return Path.home() / ".cache" / "tradedesk" / "aggtrades-lock"
 
 
 def _bad(detail: str) -> ProviderError:
@@ -284,12 +292,49 @@ class BinanceAggTrades:
     def _block_path(self, market: str, symbol: str, block_ms: int) -> Path:
         return self.cache_dir / CACHE_VERSION / market / symbol / block_name(symbol, block_ms)
 
-    def _acquire_file_lock(self) -> int:
+    def _check_writable(self, market: str, symbol: str) -> None:
+        """``config`` before any request when new blocks could not be saved: the nearest existing path on the way to
+        them is not a directory, or this process cannot write it (a cache another user made)."""
+        d = self._block_path(market, symbol, 0).parent
+        while not os.path.exists(d) and d != d.parent:  # os.path: False on any OSError, never raises
+            d = d.parent
+        if not os.path.isdir(d):
+            raise _cfg(f"the aggTrades cache path is not a directory ({d.name})")
+        if not os.access(d, os.W_OK | os.X_OK):
+            try:
+                owner = f"uid {d.stat().st_uid}"
+            except OSError:
+                owner = "unknown"
+            raise _cfg(
+                f"the aggTrades cache is not writable by this user (uid {os.getuid()}; its directory {d.name!r} "
+                f"belongs to {owner}): missing blocks cannot be saved; point TRADEDESK_AGENTS_CACHE_DIR at a "
+                "directory this user owns"
+            )
+
+    def _open_lock(self) -> int:
+        """The cache's own ``.lock``, shared by every process on this cache that can open it. When it belongs to
+        another user (mode 600), a per-user lock for this cache in ``user_lock_dir()`` instead: processes of one user
+        on one cache still share one lock path, so one of them downloads at a time. Such a process does not exclude
+        the other user's; that only matters if both can write the cache, and blocks are written atomically anyway."""
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.cache_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            return os.open(self.cache_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        except PermissionError:
+            pass
         except OSError as e:
             raise _cfg(f"cannot open the aggTrades cache lock: {type(e).__name__}") from None
+        key = hashlib.sha256(str(self.cache_dir.resolve()).encode()).hexdigest()[:16]
+        try:
+            user_lock_dir().mkdir(parents=True, exist_ok=True)
+            return os.open(user_lock_dir() / f"{key}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as e:
+            raise _cfg(
+                "cannot open the aggTrades download lock: the cache's .lock belongs to another user and "
+                f"~/.cache/tradedesk/aggtrades-lock failed too: {type(e).__name__}"
+            ) from None
+
+    def _acquire_file_lock(self) -> int:
+        fd = self._open_lock()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -324,7 +369,8 @@ class BinanceAggTrades:
         into several calls and drop each result before the next. A missing day (not published yet, symbol not
         listed) -> ``data_unavailable`` for the whole call; with ``skip_missing=True`` the call goes on instead and
         every window touching that day comes back with empty arrays and the day in its ``missing`` (never a partial
-        window). Bad arguments -> ``config`` before any request; another process downloading -> ``rate_limited``;
+        window). Bad arguments, or blocks to download into a cache this process cannot write -> ``config`` before any
+        request; another process downloading -> ``rate_limited``;
         other download or parse failures raise in both modes."""
         _check(market, symbol)
         wins: list[tuple[int, int]] = []
@@ -352,6 +398,7 @@ class BinanceAggTrades:
         ev: Evidence | None = None
         requested = False  # a download was attempted: the evidence must not claim a cache hit even if every day 404s
         if missing:
+            self._check_writable(market, symbol)
             async with self._lock:
                 fd = self._acquire_file_lock()
                 try:

@@ -225,9 +225,28 @@ def block_name(symbol: str, block_ms: int) -> str:
     return f"{symbol}-{datetime.fromtimestamp(block_ms / 1000, UTC).strftime('%Y-%m-%d-%H')}.npz"
 
 
+_FALLBACK_UMASK = 0o022  # block 644: others read, never write
+
+
+def _umask() -> int:
+    """The current umask without touching it: ``Umask:`` of /proc/self/status (Linux 4.7+), read-only and so safe
+    from the worker threads that save blocks; elsewhere the conservative 022. Never ``os.umask``: setting it, even to
+    restore at once, is process-wide, and a file another thread creates meanwhile would get mode 666."""
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8) & 0o777
+    except (OSError, ValueError, IndexError):
+        pass
+    return _FALLBACK_UMASK
+
+
 def _save_block(path: Path, t: dict[str, np.ndarray]) -> None:
     """Atomic write: a temp file unique to this writer, fsync'ed before ``os.replace`` (so a crash never leaves a
-    zero-length block under the final name, and two writers never share a temp file)."""
+    zero-length block under the final name, and two writers never share a temp file). The block gets mode 664 less
+    the umask, like a new cache ``.lock`` (the temp file is created 600): another user of a shared cache can read it
+    instead of downloading the day again and replacing the block with their own."""
     part: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -237,6 +256,7 @@ def _save_block(path: Path, t: dict[str, np.ndarray]) -> None:
             # stored npz alike, so blocks written uncompressed under the same CACHE_VERSION stay valid (no bump).
             np.savez_compressed(fh, **t)
             fh.flush()
+            os.fchmod(fh.fileno(), 0o664 & ~_umask())
             os.fsync(fh.fileno())
         os.replace(part, path)
     except OSError as e:

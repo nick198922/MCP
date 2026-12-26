@@ -609,6 +609,33 @@ def test_strict_vs_lenient_post_entry_words():
     assert (tr["applied"], tr["violated"], tr["unknown"]) == (1, 1, 1) and tr["applied_said_after"] == 1
     assert (tr["lenient"]["applied"], tr["lenient"]["unknown"]) == (2, 0)
     assert res["stop_place"]["applied"] == 1 and "lenient" not in res["stop_place"]
+    assert "symmetric" not in res["stop_place"]
+
+
+def test_symmetric_drops_post_entry_words_both_ways():
+    labels = [
+        _lab("s1", 0, "trigger", "applied", said="before"),
+        _lab("s1", 1, "trigger", "applied", said="after"),
+        _lab("s2", 0, "trigger", "violated", said="after"),
+        _lab("s2", 1, "trigger", "violated", said="at_entry"),
+        _lab("s3", 0, "level_block", "violated", said="after"),
+    ]
+    for r in labels:
+        assert rr.strict_label(r) == ("unknown" if r["label"] == "applied" and r["said"] == "after" else r["label"])
+        assert rr.symmetric_label(r) == ("unknown" if r["said"] == "after" else r["label"])
+    res = rr.label_shares(labels)["rules"]
+    tr = res["trigger"]
+    # strict keeps the post-entry admission of a violation, symmetric drops it
+    assert (tr["applied"], tr["violated"], tr["unknown"]) == (1, 2, 1)
+    assert (tr["symmetric"]["applied"], tr["symmetric"]["violated"], tr["symmetric"]["unknown"]) == (1, 1, 2)
+    assert tr["symmetric"]["share_applied_of_known"] == 0.5
+    assert tr["share_applied_of_known"] == pytest.approx(1 / 3, abs=1e-3)
+    assert tr["violated_said_after"] == 1 and tr["applied_said_after"] == 1
+    lb = res["level_block"]
+    assert (lb["violated"], lb["symmetric"]["violated"], lb["symmetric"]["unknown"]) == (1, 0, 1)
+    # A non-SAID rule is never touched by either variant.
+    r = _lab("s4", 0, "stop_place", "violated", said="after")
+    assert rr.strict_label(r) == rr.symmetric_label(r) == "violated"
 
 
 def test_load_labels_rejects_bad_rows(tmp_path):
@@ -623,6 +650,8 @@ def test_load_labels_rejects_bad_rows(tmp_path):
         "aaa,0,direction,applied,after,,,x\n",  # direction needs a bias said before the entry
         "aaa,0,trigger,applied,,,,x\n",  # applied trigger without 'said' would count as strictly applied
         "aaa,0,level_block,applied,,,,x\n",  # same for level_block
+        "aaa,0,trigger,violated,,,,x\n",  # violated needs 'said' too (the symmetric variant drops 'after')
+        "aaa,0,level_block,violated,,,,x\n",
         "aaa,0,stop_size,applied,,0.005,,x\n",  # x_lo without x_hi
         "aaa,0,stop_size,applied,,0.006,0.005,x\n",  # x_lo > x_hi
         "aaa,0,stop_size,applied,,0,5%,x\n",  # non-numeric x
@@ -715,8 +744,8 @@ def test_real_labels_batch1_shape():
         assert sum(r["rule"] == rule for r in labels) == 40
     # Every applied / violated label carries a quote or a number from our notes.
     assert all(r["evidence"].strip() for r in labels if r["label"] != "unknown")
-    # Every applied direction / trigger / level_block label says when its evidence was said.
-    assert all(r["said"] for r in labels if r["rule"] in rr.SAID_RULES and r["label"] == "applied")
+    # Every known direction / trigger / level_block label says when its evidence was said.
+    assert all(r["said"] for r in labels if r["rule"] in rr.SAID_RULES and r["label"] != "unknown")
     # Hand labels of the numeric rules agree with their numbers at the base bounds.
     assert rr.numeric_mismatches(labels) == []
     res = rr.label_shares(labels)["rules"]
@@ -733,6 +762,55 @@ def test_real_labels_batch1_shape():
         "nyse_window": (22, 16, 2),
     }
     assert (res["trigger"]["lenient"]["applied"], res["level_block"]["lenient"]["applied"]) == (12, 13)
+    # 'said' filled in the batch 2 fix round: 2 of the 6 trigger violations rest on post-entry words.
+    sym = {k: (res[k]["symmetric"]["applied"], res[k]["symmetric"]["violated"]) for k in rr.SAID_RULES}
+    assert sym == {"direction": (3, 0), "level_block": (7, 1), "trigger": (5, 4)}
+
+
+def test_real_labels_batch2_shape():
+    labels = rr.load_labels(rr.DEFAULT_LABELS_BATCH2)
+    assert len(labels) == 360
+    trades = {(r["stream"], r["i"]) for r in labels}
+    assert len(trades) == 40 and len({s for s, _ in trades}) == 22
+    for rule, _ in rr.LABEL_RULES:
+        assert sum(r["rule"] == rule for r in labels) == 40
+    assert all(r["evidence"].strip() for r in labels if r["label"] != "unknown")
+    assert all(r["said"] for r in labels if r["rule"] in rr.SAID_RULES and r["label"] != "unknown")
+    assert rr.numeric_mismatches(labels) == []
+    # Batch 2 = BTC live trades ranked 41..80: no overlap with batch 1, pooling works.
+    b1 = rr.load_labels(rr.DEFAULT_LABELS)
+    pooled = rr.merge_label_files({"b1": b1, "b2": labels})
+    assert len(pooled) == 720
+    res = rr.label_shares(labels)["rules"]
+    got = {k: (b["applied"], b["violated"], b["unknown"]) for k, b in res.items()}
+    assert got == {
+        "direction": (5, 0, 35),
+        "zone_pd": (0, 0, 40),
+        "level_block": (5, 0, 35),
+        "trigger": (1, 6, 33),
+        "stop_size": (19, 0, 21),
+        "stop_place": (3, 0, 37),
+        "target_rr": (7, 6, 27),
+        "be_partfix": (27, 3, 10),
+        "nyse_window": (27, 11, 2),
+    }
+    sym = {k: (res[k]["symmetric"]["applied"], res[k]["symmetric"]["violated"]) for k in rr.SAID_RULES}
+    assert sym == {"direction": (5, 0), "level_block": (5, 0), "trigger": (1, 1)}
+    # Review B batch 2: past tense about his own fill is 'after', never 'at_entry'.
+    by = {(r["stream"], r["i"], r["rule"]): r for r in labels}
+    assert (by[("a6gwGI6wJL8", 0, "trigger")]["label"], by[("a6gwGI6wJL8", 0, "trigger")]["said"]) == ("violated", "after")
+    assert by[("vUpUdROpbjU", 0, "level_block")]["said"] == "after"
+    pooled_res = rr.label_shares(pooled)["rules"]["trigger"]
+    assert (pooled_res["applied"], pooled_res["violated"]) == (6, 12)
+    assert (pooled_res["symmetric"]["applied"], pooled_res["symmetric"]["violated"]) == (6, 5)
+
+
+def test_merge_label_files_rejects_trade_in_two_batches():
+    row = {"stream": "s", "i": 0, "rule": "stop_size", "label": "unknown", "said": "", "x_lo": None, "x_hi": None, "evidence": ""}
+    other = dict(row, rule="target_rr")
+    assert len(rr.merge_label_files({"a": [row], "b": [dict(row, i=1)]})) == 2
+    with pytest.raises(ValueError, match="both a and b"):
+        rr.merge_label_files({"a": [row], "b": [other]})
 
 
 def test_main_writes_rule_labels(tmp_path, monkeypatch):
@@ -759,3 +837,32 @@ def test_main_writes_rule_labels(tmp_path, monkeypatch):
     lab.write_text(HDR + "aaa,0,stop_size,applied,,,,x\naaa,9,stop_size,applied,,,,x\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="aaa #9"):
         rr.main()
+    # Two files are pooled and reported per file; a hand label contradicting its numbers stops the run.
+    lab.write_text(HDR + "aaa,0,stop_size,applied,,0.005,0.005,x\n", encoding="utf-8")
+    lab2 = tmp_path / "labels2.csv"
+    lab2.write_text(HDR + "aaa,1,stop_size,violated,,,,none\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", argv[:-2] + [str(lab), str(lab2), "--quiet"])
+    rr.main()
+    rl = json.loads(out.read_text(encoding="utf-8"))["rule_labels"]
+    assert rl["files"] == ["labels.csv", "labels2.csv"] and rl["rules"]["stop_size"]["known"] == 2
+    assert rl["by_file"]["labels2.csv"]["rules"]["stop_size"]["violated"] == 1
+    lab2.write_text(HDR + "aaa,1,stop_size,applied,,0.02,0.02,x\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="disagree"):
+        rr.main()
+
+
+def test_main_warns_on_missing_explicit_labels(tmp_path, monkeypatch, capsys):
+    sd = tmp_path / "streams" / "aaa"
+    sd.mkdir(parents=True)
+    (sd / "notes.json").write_text(json.dumps(NOTES_A, ensure_ascii=False), encoding="utf-8")
+    md = tmp_path / "md"
+    md.mkdir()
+    lab = tmp_path / "labels.csv"
+    lab.write_text(HDR + "aaa,0,stop_size,applied,,0.005,0.005,x\n", encoding="utf-8")
+    out = tmp_path / "out.json"
+    gone = tmp_path / "nope.csv"
+    argv = ["x", "--streams-dir", str(tmp_path / "streams"), "--md-dir", str(md), "--out", str(out)]
+    monkeypatch.setattr(sys, "argv", argv + ["--labels", str(lab), str(gone), "--quiet"])
+    rr.main()
+    assert f"labels file {gone} not found" in capsys.readouterr().err
+    assert json.loads(out.read_text(encoding="utf-8"))["rule_labels"]["files"] == ["labels.csv"]

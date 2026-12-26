@@ -1,0 +1,1 @@
+- Savage: архів стрімів, крок 2dx — розібрано рядок 376 (`oRGn7s7QgCM`, 24.03.2025, 6 угод наживо) і `notes.json` для рядка 350; нотатка в `docs/library/savage-streams/`.

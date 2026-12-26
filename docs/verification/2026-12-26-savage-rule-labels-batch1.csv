@@ -202,7 +202,7 @@ gbRIxt2yYb8,1,zone_pd,unknown,,,,
 gbRIxt2yYb8,1,level_block,unknown,,,,
 gbRIxt2yYb8,1,trigger,unknown,,,,"'Закрепа пока нет. рассмотрел вот тут вторую попытку' [1:07:37 = 15:47:07] vs entry ≈15:50: notes do not show whether the hold formed in the 3 min before the fill (fix 26.12, review B batch 2, non-blocking 2)"
 gbRIxt2yYb8,1,stop_size,applied,,0.0054,0.0054,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %)"
-gbRIxt2yYb8,1,stop_place,applied,,,,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %)"
+gbRIxt2yYb8,1,stop_place,unknown,,,,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %); registration batch 5: within 0.01 % of the low → unknown (LABEL_RULES); was applied"
 gbRIxt2yYb8,1,target_rr,unknown,,,,targets []
 gbRIxt2yYb8,1,be_partfix,applied,,,,'на одном аке я ещё держу позицию на одном закрыл безубыток' [1:18:17]
 gbRIxt2yYb8,1,nyse_window,applied,,80,80,entry ≈15:50 UTC; NYSE 14:30 UTC (+80 min)
@@ -211,7 +211,7 @@ IesljJ-9rzg,2,zone_pd,unknown,,,,
 IesljJ-9rzg,2,level_block,applied,after,,,"'Вторая попытка 75 ровно' [2:52:48], fill [32:02]"
 IesljJ-9rzg,2,trigger,applied,at_entry,,,'Вот уже инверсия есть можно пробовать по маркету попытка два' [32:02]
 IesljJ-9rzg,2,stop_size,applied,,0.0047,0.0047,"≈74,810 = 0.7 under the 15:05 low 74,810.8; 0.47 %"
-IesljJ-9rzg,2,stop_place,applied,,,,"≈74,810 = 0.7 under the 15:05 low 74,810.8; 0.47 %"
+IesljJ-9rzg,2,stop_place,unknown,,,,"≈74,810 = 0.7 under the 15:05 low 74,810.8; 0.47 %; registration batch 5: within 0.01 % of the low → unknown (LABEL_RULES); was applied"
 IesljJ-9rzg,2,target_rr,applied,,1.44,1.44,"limit part fix 75,678.4 ('75.678' 85 %) ≈+1.44R"
 IesljJ-9rzg,2,be_partfix,applied,,,,'поставим 85 % фиксации' [38:19]; 'две позиции два портфикс' [40:22]
 IesljJ-9rzg,2,nyse_window,applied,,37,37,entry ≈15:07 UTC; NYSE 14:30 UTC (+37 min)

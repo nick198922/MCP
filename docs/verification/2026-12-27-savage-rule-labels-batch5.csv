@@ -1,0 +1,73 @@
+stream,i,rule,label,said,x_lo,x_hi,evidence
+uXiSEGnpZXA,1,direction,applied,before,,,"'лонг по битку как раз-таки в область' [17:22] = 13:53:36; fill 82,720.3 = UM 1m close 13:54 / open 13:55 ('зажал' [21:38]) - long plan ≈1.4 min before the fill"
+uXiSEGnpZXA,1,zone_pd,unknown,,,,
+uXiSEGnpZXA,1,level_block,unknown,,,,'в область' names no level; tool entry price is not a named level
+uXiSEGnpZXA,1,trigger,unknown,,,,
+uXiSEGnpZXA,1,stop_size,applied,,0.0074,0.0074,"tool 'Стоп: 612.3 (0.74%)', red 82,108.0 vs 82,720.3; caveat: the tool is a default R:R 1 drawing (target = stop distance), stop taken as drawn"
+uXiSEGnpZXA,1,stop_place,unknown,,,,"red 82,108.0 of a default R:R 1 drawing; no word about where the stop sits"
+uXiSEGnpZXA,1,target_rr,unknown,,,,"real target '85' [21:38] = 85,000 = 3.72R on 612.3 is a single named target, not a first fix; 'У меня закрылся по тейку… плюс процентик' [1:25:46] names no asset, Notion 122 'TP +0.5 %' is not proven to be this trade (rule 9)"
+uXiSEGnpZXA,1,be_partfix,applied,,,,"outcome: 'BE at [28:11] (14:04:25, переведу в безубыток)'; no word about a fix tied to this trade ('Биток хорошо не перезажал, не успел' [46:55] is about a re-entry, not a fix; the unnamed take [1:25:46] and Notion 122 are not used)"
+uXiSEGnpZXA,1,nyse_window,applied,,23.6,27.9,entry 13:53:36-13:57:52 (spoken window [17:22]-[21:38]; UM 13:54 close); NYSE 13:30 UTC (+23.6..+27.9 min)
+qCbBH49jFfw,0,direction,applied,before,,,"'попробую ... на 05' with 'стоп ... под 84' [04:25] = 14:38:55 (price ≈86,400, so a stop under 84k = long) and the long tool on screen at 14:38:27; fill ≈14:41-14:42 ('на 05' [06:41], 'зажал только что' [07:42])"
+qCbBH49jFfw,0,zone_pd,unknown,,,,
+qCbBH49jFfw,0,level_block,unknown,,,,"entry price not named; '84' is the stop, not the entry level"
+qCbBH49jFfw,0,trigger,unknown,,,,no trigger named for this fill (stream rule 'big resting limits after a sweep' is general)
+qCbBH49jFfw,0,stop_size,violated,,0.0281,0.0281,"red 84,164.1 vs 86,596.1 = 2,432.0 = 2.81 % ('стоп ... под 84'); the blue 83,980.2 would be 3.02 %"
+qCbBH49jFfw,0,stop_place,unknown,,,,"'стоп под 84' names the stop, not an invalidation level; red 84,164.1 sits above 84,000; blue 83,980.2 unexplained"
+qCbBH49jFfw,0,target_rr,unknown,,,,"only the final take is named ('конечный тейк по битку 92' [1:29:22], grey 92,064.6 = 2.25R on 2,432); no first target / fix named and no partial ('я не закрыл' [1:38:14])"
+qCbBH49jFfw,0,be_partfix,unknown,,,,"'биток в безубыток перев' [54:42] ≈15:29 (BE named), but 'я не закрыл у меня без убыток' [1:38:14] follows right after his 1:1-1:1.5 take advice [1:37:10]; the words do not show whether a fix was skipped (fix round 27.12, review B finding 1: the earlier reason used our 1m MFE, which rule 1 forbids)"
+qCbBH49jFfw,0,nyse_window,applied,,11.2,12.2,entry 14:41:11-14:42:12 UTC; NYSE 14:30 UTC (+11.2..+12.2 min)
+E-MwwFvyd-U,6,direction,applied,before,,,"'можно попробовать в принципе перезайти' [2:50:32] = 16:57:16 right after the first long (#4) hit BE at ≈16:57 = re-enter the long; 'в догоном зажать биток' [2:57:58] = 17:04:42; fill 17:05-17:11. 'признаки силы на крипту' [3:01:42] = 17:08:26 is inside the fill window, not used"
+E-MwwFvyd-U,6,zone_pd,unknown,,,,"a chase after the move, but no words about the zone ('высоко' not said)"
+E-MwwFvyd-U,6,level_block,unknown,,,,
+E-MwwFvyd-U,6,trigger,violated,before,,,"'можно типа в догоном зажать биток эфир' [2:57:58] = 17:04:42, before the 17:05-17:11 fill = a chase; 'признаки силы' [3:01:42] (17:08:26) falls inside the fill window, so it is not shown before the fill"
+E-MwwFvyd-U,6,stop_size,applied,,0.0023,0.0023,"red 94,312.7 vs 94,529.3 = 216.6 = 0.23 %"
+E-MwwFvyd-U,6,stop_place,unknown,,,,'стопик тут я ставил чуть ниже' [3:14:50] - 'a bit lower' with no reference level
+E-MwwFvyd-U,6,target_rr,violated,,1.8,1.8,"no earlier fix; full manual close at '1 к 1,8 с риском 05' [3:43:34] (Notion rr 1.8; UM 17:47-17:49 = 1.6-2.1R) = first fix 1.8R; the grey 95,198.5 (3.09R) is a tool top, not used"
+E-MwwFvyd-U,6,be_partfix,unknown,,,,"management 'none spoken'; a full close at 1.8R is neither BE nor a 75-90 % fix, and no explicit miss is said"
+E-MwwFvyd-U,6,nyse_window,violated,,155,161,"entry ≈17:05-17:11 UTC (UM traded 94,529.3 then); NYSE 14:30 UTC (+155..+161 min)"
+E-MwwFvyd-U,4,direction,unknown,,,,"'по 0,5 1% я рассматриваю ... но пока жду' [1:57:42] = 16:04:26 carries no side; the side is only on the tool (WMSTgHuEifk #3 precedent)"
+E-MwwFvyd-U,4,zone_pd,unknown,,,,
+E-MwwFvyd-U,4,level_block,unknown,,,,"tool entry 94,282.7 / 94,278.1 is a tool price, not a named level"
+E-MwwFvyd-U,4,trigger,unknown,,,,'пока жду' [1:57:42] names no trigger; 'пошло' [2:00:27] = 16:07:10 is after the 16:04-16:05 fill
+E-MwwFvyd-U,4,stop_size,applied,,0.0047,0.0053,"entry ≈94,264-94,280; stop 93,785.1 at entry (tool 16:04:31) = 0.51-0.52 %, moved to 93,817.4 = 0.47-0.49 %"
+E-MwwFvyd-U,4,stop_place,unknown,,,,tool red label only; no word about where the stop sits
+E-MwwFvyd-U,4,target_rr,unknown,,,,"grey 96,195.0 (R:R ≈3.8) is a tool top; exit at BE, no fix"
+E-MwwFvyd-U,4,be_partfix,applied,,,,"'эфир с битком поставить ... без убыток' [2:18:50]-[2:19:50], 'всё веду в Б кроме евро' [2:23:48]; no word about a fix"
+E-MwwFvyd-U,4,nyse_window,violated,,94,95,"entry ≈16:04-16:05 UTC (UM traded ≈94,264-94,280 only at 16:04 and the 16:05 open); NYSE 14:30 UTC (+94..+95 min); 4 min past the base bound, applied at -15..+120"
+qDplKPRmT6w,3,direction,applied,before,,,"'есть поглощение пятиминутное можно будет 05 Лонг попробовать' [1:20:30] = 15:31:39; fill ≈15:32-15:33 (UM traded 96,334.9 only then). Not a hedge: short #2 was closed at the flip (red X on the short tool at 15:33:31)"
+qDplKPRmT6w,3,zone_pd,unknown,,,,
+qDplKPRmT6w,3,level_block,unknown,,,,no level named for this entry
+qDplKPRmT6w,3,trigger,applied,before,,,"'есть поглощение пятиминутное' [1:20:30] = 15:31:39, present tense, before the 15:32-15:33 fill; absorption is a named trigger (stream rule: M5 entry on absorption)"
+qDplKPRmT6w,3,stop_size,applied,,0.0068,0.0068,"red 95,679.0 vs 96,334.9 = 655.9 = 0.68 %"
+qDplKPRmT6w,3,stop_place,unknown,,,,tool red label only
+qDplKPRmT6w,3,target_rr,unknown,,,,"grey 97,964.0 (R:R 2.48) is the tool top; held past the stream end, no fix"
+qDplKPRmT6w,3,be_partfix,unknown,,,,no BE / fix words ('биток держим' [2:51:32]; 'в плюс вышел' [2:07:38] is about price); no explicit miss
+qDplKPRmT6w,3,nyse_window,applied,,62,63.5,entry ≈15:32:00-15:33:31 UTC (open on t08222 15:33:31); NYSE 14:30 UTC (+62..+63.5 min)
+qDplKPRmT6w,2,direction,unknown,,,,"'чешется мне зашортить но 05 риска' [1:15:55] = 15:27:04 - inside / after the 15:25-15:27 fill window, not provably before"
+qDplKPRmT6w,2,zone_pd,unknown,,,,'точка входа была неплохая ... но остановила эта зона' [1:33:43] is after the exit and says nothing about premium / discount
+qDplKPRmT6w,2,level_block,unknown,,,,
+qDplKPRmT6w,2,trigger,unknown,,,,
+qDplKPRmT6w,2,stop_size,applied,,0.0059,0.0059,"'Стоп 569,9 (0,59%)', red 96,414.8 vs 95,844.9"
+qDplKPRmT6w,2,stop_place,unknown,,,,tool red label only; the tool stop was not traded (manual exit)
+qDplKPRmT6w,2,target_rr,unknown,,,,"grey 94,668.4 (R:R 2.06) is a tool level; manual loss exit"
+qDplKPRmT6w,2,be_partfix,unknown,,,,
+qDplKPRmT6w,2,nyse_window,applied,,55,57.1,entry ≈15:25:00-15:27:04 UTC; NYSE 14:30 UTC (+55..+57.1 min)
+qDplKPRmT6w,1,direction,applied,before,,,"'если формируется ... блок шортов то можно будет и попробовать шортануть' [31:21] = 14:42:30, 'сформировал блок сейчас вот на откате буду пробовать' [32:21] = 14:43:30; fill ≈14:45-14:51. Not a hedge: long #0 was stopped in the 14:43 minute. 'ещё не уверен даже в шорте' [33:40] (14:44:49) doubts, but does not change the side"
+qDplKPRmT6w,1,zone_pd,unknown,,,,
+qDplKPRmT6w,1,level_block,unknown,,,,"'блок шортов' named, but its price is not in the notes, so entry at the block is not shown"
+qDplKPRmT6w,1,trigger,unknown,,,,"'сформировал блок сейчас вот на откате буду пробовать' [32:21] = a plan to enter on the pullback; the notes do not show the pullback before the fill (entry 96,045.2 is below the 96,068.5 price at 14:43:26), and 'ещё не уверен даже в шорте' [33:40]"
+qDplKPRmT6w,1,stop_size,applied,,0.0058,0.0058,"'Стоп 557,3 (0,58%)', red 96,602.5 vs 96,045.2"
+qDplKPRmT6w,1,stop_place,unknown,,,,"'если пойдёт выше теста этого блока то закрою позицию' [40:43] (14:51:52) names the block as invalidation, but the block price is not in the notes, so stop vs block is not shown"
+qDplKPRmT6w,1,target_rr,unknown,,,,"grey 94,994.3 (R:R 1.89) is a tool level; exit at BE"
+qDplKPRmT6w,1,be_partfix,applied,,,,"'я переведу без убыток' [46:53] = 14:58:02, 'be' mark at the entry, 'без убыток был' [1:15:55]; no word about a fix"
+qDplKPRmT6w,1,nyse_window,applied,,15,21.9,entry ≈14:45:00-14:51:52 UTC; NYSE 14:30 UTC (+15..+21.9 min)
+qDplKPRmT6w,0,direction,unknown,,,,'Ну закрепились ... Ну я попробую' [19:11] = 14:30:20 names no side; the side is only on the tool
+qDplKPRmT6w,0,zone_pd,unknown,,,,
+qDplKPRmT6w,0,level_block,unknown,,,,"the tool's left edge on the NYSE line is a time, not a price level"
+qDplKPRmT6w,0,trigger,unknown,,,,"before entry 'Ну закрепились ... Ну я попробую' [19:11] (14:30:20) reads as a hold; after entry 'зашёл на пробой' [24:27] (14:35:38) says breakout; the tool box appeared at 14:30:21, one second after 'закрепились', so 'hold -> breakout order' fits both and neither proves a violation (fix round 27.12, review B finding 2; was violated/after)"
+qDplKPRmT6w,0,stop_size,applied,,0.0038,0.005,"'Стоп 366,1 (0,38%)' vs 96,454.8; a possible moved stop 95,970.6 = 0.50 %"
+qDplKPRmT6w,0,stop_place,unknown,,,,tool red label only
+qDplKPRmT6w,0,target_rr,unknown,,,,"'Соотношение риск/прибыль 4,46' is the tool; Notion rr 3 row not proven to be this trade; stopped out"
+qDplKPRmT6w,0,be_partfix,unknown,,,,
+qDplKPRmT6w,0,nyse_window,applied,,1,2.5,entry ≈14:31:00-14:32:30 UTC (open on t02122 14:32:30); NYSE 14:30 UTC (+1..+2.5 min)

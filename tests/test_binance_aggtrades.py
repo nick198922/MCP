@@ -541,6 +541,147 @@ async def test_per_user_lock_still_lets_one_process_download_at_a_time(tmp_path,
     await other.aclose()
 
 
+def test_new_lock_file_is_group_writable_and_world_readable(tmp_path):
+    p = _provider(lambda req: httpx.Response(500), tmp_path)
+    old = os.umask(0o002)  # the usual umask of a user with a private group; 022 would give 644, still readable
+    try:
+        fd = p._acquire_file_lock()
+    finally:
+        os.umask(old)
+    try:
+        assert (tmp_path / "cache" / ".lock").stat().st_mode & 0o777 == 0o664  # other users can open it (item 622)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@pytest.mark.skipif(_ROOT, reason="root opens any file")
+async def test_read_only_lock_file_is_shared_across_users_not_per_user(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / ".lock").write_text("")
+    (cache / ".lock").chmod(0o444)  # another user's lock, readable by this one but not writable
+    owner = os.open(cache / ".lock", os.O_RDONLY)
+    fcntl.flock(owner, fcntl.LOCK_EX)  # that user's process is downloading
+    p = _provider(handler, tmp_path)
+    try:
+        with pytest.raises(ProviderError) as e:  # the same lock, not a per-user one beside it
+            await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+        assert e.value.reason == "rate_limited" and seen == []
+        fcntl.flock(owner, fcntl.LOCK_UN)
+        f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)  # released: this user downloads under that lock
+        assert len(f.data["ts_ms"]) == 399 and seen == [UM_PATH]
+        assert not agg.user_lock_dir().exists()
+    finally:
+        os.close(owner)
+        (cache / ".lock").chmod(0o600)
+    await p.aclose()
+
+
+@pytest.mark.skipif(_ROOT, reason="root opens any file")
+async def test_fallback_lock_without_home_is_config_error(tmp_path, monkeypatch):
+    def no_home(cls):
+        raise RuntimeError("Could not determine home directory.")  # Path.home() without HOME and a passwd entry
+
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    _foreign_lock(tmp_path / "cache")
+    p = _provider(handler, tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(no_home))
+    try:
+        with pytest.raises(ProviderError) as e:
+            await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+        assert e.value.reason == "config" and "RuntimeError" in e.value.detail and seen == []
+    finally:
+        (tmp_path / "cache" / ".lock").chmod(0o600)
+    await p.aclose()
+
+
+async def test_fifo_lock_file_is_config_error_not_a_hang(tmp_path):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    fifo = cache / ".lock"
+    os.mkfifo(fifo)
+    fifo.chmod(0o444)  # anyone who writes the cache dir can put it there; O_RDWR is refused, O_RDONLY would block
+    p = _provider(handler, tmp_path)
+    # in a thread so that a blocking open fails the test after 5 s instead of hanging the run (a blocked open in the
+    # event loop itself could not be cancelled)
+    try:
+        with pytest.raises(ProviderError) as e:
+            await asyncio.wait_for(asyncio.to_thread(p._acquire_file_lock), 5)
+    except TimeoutError:
+        fifo.chmod(0o644)
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))  # a writer appears: the blocked open returns
+        pytest.fail("opening a FIFO .lock blocked")
+    assert e.value.reason == "config" and "not a regular file" in e.value.detail
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "config" and seen == []
+    await p.aclose()
+
+
+async def test_symlink_lock_file_is_config_error_and_its_target_is_not_created(tmp_path):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    victim = tmp_path / "victim"
+    (cache / ".lock").symlink_to(victim)  # a co-writer of the cache points the lock at another user's file
+    p = _provider(handler, tmp_path)
+    with pytest.raises(ProviderError) as e:
+        await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    assert e.value.reason == "config" and seen == []
+    assert not victim.exists() and not victim.is_symlink()  # never created (it would be 664 and this user's)
+    await p.aclose()
+
+
+async def test_blocks_are_saved_compressed_and_old_uncompressed_blocks_still_read(tmp_path):
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        return httpx.Response(200, content=UM.read_bytes())
+
+    p = _provider(handler, tmp_path)
+    f = await p.window("um", "BTCUSDT", DAY0, DAY0 + 60_000)
+    block = tmp_path / "cache" / "v1" / "um" / "BTCUSDT" / "BTCUSDT-2026-12-17-00.npz"
+    with zipfile.ZipFile(block) as zf:
+        assert {i.compress_type for i in zf.infolist()} == {zipfile.ZIP_DEFLATED}
+    cols = {c: f.data[c] for c in agg.COLUMNS}
+    assert block.stat().st_size < len(_npz(**cols))
+    # a block written by the previous code (np.savez, stored) under the same CACHE_VERSION: read, not fetched again
+    old = block.with_name("BTCUSDT-2026-12-17-02.npz")
+    part = {**cols, "ts_ms": cols["ts_ms"] + agg.BLOCK_MS}  # the same rows moved into block 02-04
+    old.write_bytes(_npz(**part))
+    with zipfile.ZipFile(old) as zf:
+        assert {i.compress_type for i in zf.infolist()} == {zipfile.ZIP_STORED}
+    f2 = await p.window("um", "BTCUSDT", DAY0 + agg.BLOCK_MS, DAY0 + agg.BLOCK_MS + 60_000)
+    assert seen == [UM_PATH] and f2.data["blocks_cached"] == 1
+    assert np.array_equal(f2.data["price"], f.data["price"]) and np.array_equal(f2.data["ts_ms"], part["ts_ms"])
+    await p.aclose()
+
+
 @pytest.mark.skipif(_ROOT, reason="root writes anywhere")
 async def test_read_only_foreign_cache_serves_cached_blocks_and_names_the_problem(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))

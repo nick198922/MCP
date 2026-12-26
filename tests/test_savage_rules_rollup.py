@@ -874,6 +874,68 @@ def test_real_labels_batch3_shape():
     assert (be["applied"], be["violated"], be["unknown"]) == (87, 6, 27)
 
 
+def test_real_labels_batch4_shape():
+    from datetime import date
+
+    labels = rr.load_labels(rr.DEFAULT_LABELS_BATCH4)
+    assert rr.DEFAULT_LABELS_BATCH4 in rr.DEFAULT_LABEL_FILES
+    assert len(labels) == 360
+    trades = {(r["stream"], r["i"]) for r in labels}
+    assert len(trades) == 40 and len({s for s, _ in trades}) == 31
+    for rule, _ in rr.LABEL_RULES:
+        assert sum(r["rule"] == rule for r in labels) == 40
+    assert all(r["evidence"].strip() for r in labels if r["label"] != "unknown")
+    assert all(r["said"] for r in labels if r["rule"] in rr.SAID_RULES and r["label"] != "unknown")
+    assert rr.numeric_mismatches(labels) == []
+    # Registered list: ranks 121..160 (diV_teoSbXs #0 .. uXiSEGnpZXA #6); rank 161 uXiSEGnpZXA #1 is batch 5.
+    assert ("diV_teoSbXs", 0) in trades and ("uXiSEGnpZXA", 6) in trades and ("uXiSEGnpZXA", 1) not in trades
+    b1, b2, b3 = (rr.load_labels(p) for p in (rr.DEFAULT_LABELS, rr.DEFAULT_LABELS_BATCH2, rr.DEFAULT_LABELS_BATCH3))
+    pooled = rr.merge_label_files({"b1": b1, "b2": b2, "b3": b3, "b4": labels})
+    assert len(pooled) == 1440
+    res = rr.label_shares(labels)["rules"]
+    got = {k: (b["applied"], b["violated"], b["unknown"]) for k, b in res.items()}
+    assert got == {
+        "direction": (9, 0, 31),
+        "zone_pd": (4, 0, 36),
+        "level_block": (2, 0, 38),
+        "trigger": (0, 7, 33),
+        "stop_size": (22, 6, 12),
+        "stop_place": (3, 0, 37),
+        "target_rr": (4, 5, 31),
+        "be_partfix": (16, 0, 24),
+        "nyse_window": (19, 18, 3),
+    }
+    sym = {k: (res[k]["symmetric"]["applied"], res[k]["symmetric"]["violated"]) for k in rr.SAID_RULES}
+    assert sym == {"direction": (9, 0), "level_block": (2, 0), "trigger": (0, 1)}
+    # The post hoc price-fact dict was not extended for batch 4 (registration).
+    assert not any(k[:2] in trades for k in rr.PRICE_FACT_SAID_POST_HOC)
+    # NYSE open in UTC by US DST (13:30 / 14:30), incl. the 12-26.03.2026 US/EU gap and 07.11.2025.
+    by = {(r["stream"], r["i"], r["rule"]): r for r in labels}
+    opens = {
+        ("33H_WQ4oGL4", 0): date(2026, 3, 26),
+        ("Yxeq0BcdgSQ", 0): date(2026, 3, 12),
+        ("ZGzeks5_8dU", 1): date(2026, 2, 27),
+        ("22w_H71CFds", 0): date(2025, 11, 7),
+        ("Rq2w3B-6Llo", 2): date(2025, 10, 14),
+    }
+    for (sid, i), d in opens.items():
+        want = "NYSE 13:30 UTC" if rr.us_dst(d) else "NYSE 14:30 UTC"
+        assert want in by[(sid, i, "nyse_window")]["evidence"], (sid, i)
+    # Presidents' Day 16.02.2026: labelled by the clock like batch 2's Labor Day (Ax8aR_qrlLE), review fix round.
+    hol = by[("9vrHjFWxqpY", 1, "nyse_window")]
+    assert (hol["label"], hol["x_lo"], hol["x_hi"]) == ("applied", 61.0, 61.0)
+    # One standard for the snapshot WG8btfdI: evidence for both QXOWGfSRW4c trades.
+    assert by[("QXOWGfSRW4c", 1, "stop_size")]["label"] == "applied"
+    assert by[("QXOWGfSRW4c", 0, "target_rr")]["label"] == "violated"
+    pr = rr.label_shares(pooled)["rules"]
+    tr, ny = pr["trigger"], pr["nyse_window"]
+    assert (tr["applied"], tr["violated"], tr["symmetric"]["applied"], tr["symmetric"]["violated"]) == (7, 23, 7, 7)
+    assert (ny["applied"], ny["violated"], ny["unknown"]) == (90, 61, 9)
+    st, be = pr["stop_size"], pr["be_partfix"]
+    assert (st["applied"], st["violated"], st["unknown"]) == (85, 9, 66)
+    assert (be["applied"], be["violated"], be["unknown"]) == (103, 6, 51)
+
+
 def test_price_fact_label_overrides_only_listed_rows():
     r = {"stream": "s", "i": 0, "rule": "trigger", "label": "violated", "said": "after"}
     assert rr.symmetric_label(r) == "unknown"

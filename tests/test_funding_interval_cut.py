@@ -9,10 +9,12 @@ from tradedesk.analytics.funding_interval_cut import (
     IntervalChange,
     bar_index_containing,
     classify,
+    cross_venue_duplicate,
     dedup_changes,
     design_effect,
     detect_interval_changes,
     funding_pnl,
+    infer_interval_rows,
     iso_week,
     match_controls,
     sd,
@@ -150,3 +152,68 @@ def test_stats_helpers():
     assert design_effect(0.5, 1.0, 4) == pytest.approx(1.0)
     assert design_effect(None, 1.0, 4) is None
     assert iso_week(1_700_000_000_000) == "2023-W46"
+
+
+def test_infer_interval_rows_from_gaps_matches_the_archive_column():
+    # Bybit-style rows [t, rate]: the inferred interval column must give the same cut as the explicit one
+    full = schedule((5, 8, -0.001), (1, 8, -0.02), (6, 4, -0.01))
+    bare = [[r[0], r[2]] for r in reversed(full)]  # unsorted on purpose
+    inf = infer_interval_rows(bare)
+    assert [r[1] for r in inf] == [0.0] + [8.0] * 5 + [4.0] * 6
+    ch = detect_interval_changes(inf)
+    assert len(ch) == 1
+    assert (ch[0].h_prev, ch[0].h_new, ch[0].trigger_rate) == (8.0, 4.0, -0.02)
+    assert ch[0].t_known == int(full[6][0])
+
+
+def test_infer_interval_rows_data_gap_never_fakes_a_change():
+    # one missing 8h settlement (16 h gap) and then 8h again: no cut 16 -> 8, no lengthening 8 -> 16
+    rows = schedule((4, 8, 0.0001), (1, 16, 0.0001), (4, 8, 0.0001))
+    inf = infer_interval_rows([[r[0], r[2]] for r in rows])
+    assert inf[4][1] == 0.0
+    assert detect_interval_changes(inf) == []
+    # duplicate time stamps are dropped
+    dup = infer_interval_rows([[1.0, 0.1], [1.0, 0.2], [1.0 + 4 * HOUR_MS, 0.3]])
+    assert [r[1] for r in dup] == [0.0, 4.0]
+
+
+def test_infer_interval_rows_transition_gap_keeps_a_lengthening():
+    # Bybit moves a 1h symbol to a 04:00 schedule via a 3 h gap (01:00 -> 04:00): one lengthening, known at the first 4h gap
+    rows = schedule((5, 1, 0.0001), (1, 3, 0.0002), (5, 4, 0.0003))
+    inf = infer_interval_rows([[r[0], r[2]] for r in rows])
+    assert [r[1] for r in inf] == [0.0] + [1.0] * 5 + [4.0] * 5
+    ch = detect_interval_changes(inf)
+    assert len(ch) == 1
+    assert (ch[0].h_prev, ch[0].h_new, ch[0].kind) == (1.0, 4.0, "lengthen")
+    assert ch[0].t_known == int(rows[6][0])
+
+
+def test_infer_interval_rows_transition_gap_keeps_a_cut():
+    # mirror: 4h schedule, a 3 h transition gap, then 1h: one cut, known at the first 1h gap, trigger = transition row
+    rows = schedule((5, 4, -0.001), (1, 3, -0.02), (5, 1, -0.01))
+    inf = infer_interval_rows([[r[0], r[2]] for r in rows])
+    assert [r[1] for r in inf] == [0.0] + [4.0] * 5 + [1.0] * 5
+    ch = detect_interval_changes(inf)
+    assert len(ch) == 1
+    assert (ch[0].h_prev, ch[0].h_new, ch[0].kind, ch[0].trigger_rate) == (4.0, 1.0, "cut", -0.02)
+    assert ch[0].t_known == int(rows[6][0])
+    # causal through the transition, and an odd gap right after a long hole still gives 0
+    for k in range(1, len(rows) + 1):
+        assert infer_interval_rows([[r[0], r[2]] for r in rows[:k]]) == inf[:k]
+    holed = schedule((3, 8, 0.0), (1, 48, 0.0), (1, 3, 0.0), (3, 4, 0.0))
+    assert [r[1] for r in infer_interval_rows([[r[0], r[2]] for r in holed])] == [0.0, 8.0, 8.0, 0.0, 0.0, 4.0, 4.0, 4.0]
+
+
+def test_infer_interval_rows_is_causal():
+    rows = [[r[0], r[2]] for r in schedule((5, 8, -0.001), (1, 8, -0.02), (6, 1, -0.01), (5, 8, 0.0))]
+    full = infer_interval_rows(rows)
+    for k in range(1, len(rows) + 1):
+        assert infer_interval_rows(rows[:k]) == full[:k]
+
+
+def test_cross_venue_duplicate_window():
+    other = {"PEPE": [10 * DAY_MS]}
+    assert cross_venue_duplicate(12 * DAY_MS, "PEPE", other)
+    assert cross_venue_duplicate(7 * DAY_MS, "PEPE", other)
+    assert not cross_venue_duplicate(13 * DAY_MS + 1, "PEPE", other)
+    assert not cross_venue_duplicate(10 * DAY_MS, "WIF", other)

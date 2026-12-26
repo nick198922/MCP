@@ -165,6 +165,54 @@ def part_of(m: int, split_minute: int) -> str:
     return "train" if m < split_minute else "test"
 
 
+@dataclass(frozen=True)
+class ShareCut:
+    day: date  # the test part is t0 >= 00:00 UTC of this day
+    rule: str  # "share" (30 % binds), "n_min" (shifted earlier to N), "fallback" (the old date kept)
+    n_train: int
+    n_test: int
+
+
+def share_cut(
+    t0_minutes: Sequence[int],
+    cut_days: Sequence[date],
+    fallback_day: date,
+    share: float = 0.30,
+    n_min: int = 34,
+    train_min: int = 60,
+) -> ShareCut:
+    """Cut of amendment 21.12 (4): walking back from the latest ``cut_days`` (NYSE days), the first day whose test part
+    (t0 >= its 00:00 UTC; the latest trades) holds >= ``share`` of all trades AND >= ``n_min``; i.e. the 30 % cut,
+    shifted earlier to ``n_min`` when 30 % gives fewer. Kept only if the train part then has >= ``train_min`` trades;
+    otherwise (or if no day qualifies) ``fallback_day`` with its counts. Uses times only (no factor values)."""
+    ts = sorted(t0_minutes)
+    n = len(ts)
+
+    def counts(d: date) -> tuple[int, int]:
+        cut = int(datetime(d.year, d.month, d.day, tzinfo=UTC).timestamp()) // 60
+        n_tr = bisect_left(ts, cut)
+        return n_tr, n - n_tr
+
+    for d in sorted(set(cut_days), reverse=True):
+        n_tr, n_te = counts(d)
+        if n_te >= share * n and n_te >= n_min:
+            if n_tr >= train_min:
+                return ShareCut(d, "share" if _latest_share_day(ts, cut_days, share) == d else "n_min", n_tr, n_te)
+            break
+    n_tr, n_te = counts(fallback_day)
+    return ShareCut(fallback_day, "fallback", n_tr, n_te)
+
+
+def _latest_share_day(ts: Sequence[int], cut_days: Sequence[date], share: float) -> date | None:
+    """Latest day whose test part holds >= ``share`` of the trades (the unshifted 30 % cut)."""
+    n = len(ts)
+    for d in sorted(set(cut_days), reverse=True):
+        cut = int(datetime(d.year, d.month, d.day, tzinfo=UTC).timestamp()) // 60
+        if n - bisect_left(ts, cut) >= share * n:
+            return d
+    return None
+
+
 def far_from_trades(m: int, trade_minutes_sorted: Sequence[int], excl_min: int = EXCL_MIN) -> bool:
     """True if ``m`` is more than ``excl_min`` minutes from every minute in the sorted list."""
     i = bisect_left(trade_minutes_sorted, m - excl_min)

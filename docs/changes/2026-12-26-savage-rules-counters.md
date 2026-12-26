@@ -1,0 +1,3 @@
+- Звід правил Savage: лічильники «с / ф / у / р» на всіх 391 стрімах (472 угоди наживо), у дужках — перші 111 стрімів за новим визначенням «у».
+- `scripts/savage_rules_rollup.py`: `rule_counts`, `rule_coverage`, `trade_context`; тест у `tests/test_savage_rules_rollup.py`.
+- Звіт `docs/verification/2026-12-26-savage-rules-rollup-all.md` і `docs/knowledge/savage-system.md` узгоджено з `rollup-all.json`; критик B: блокерів немає ([рев'ю](../reviews/2026-12-26-savage-rules-counters.md)).

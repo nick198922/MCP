@@ -516,6 +516,21 @@ def test_review_overrides_26_12():
     assert ("gQ--0sgc0DE", 3) not in rr.OUTCOME_OVERRIDES  # 'PROFIT $473.64' is not proven to be this entry
 
 
+def test_review_override_z_sk_alice_reentry_be():
+    # Z_sK-BC9hs0 #2 (0-based; md item 3, ALICE re-entry): our '-> BE (inference)' arrow alone is unknown,
+    # but Notion 299 'два бу, потом перезашел' covers both on-air ALICE entries -> BE by the journal.
+    row = {
+        "opened_on_stream": "True",
+        "result": "near Target 1 at 17:25; after the stream 0.12607 > BE stop -> BE (inference)",
+    }
+    assert rr.outcome(row) == "null"  # our arrow is not his result
+    assert rr.OUTCOME_OVERRIDES[("Z_sK-BC9hs0", 2)][0] == "be"
+    assert ("Z_sK-BC9hs0", 1) not in rr.OUTCOME_OVERRIDES  # #1 is BE by the journal tag already
+    out = rr.rollup({"Z_sK-BC9hs0": {"live_trades": [{}, {}, row]}}, {})
+    by = {(t["stream"], t["i"]): t for t in out["trades"]}
+    assert by[("Z_sK-BC9hs0", 2)]["outcome"] == "be" and by[("Z_sK-BC9hs0", 2)]["overridden"]
+
+
 def test_prop_pattern_skips_propushcheno():
     rx = rr._TOOLS_RX["prop_firms"]
     for s in ("пропущено", "пропуск рядка", "я пропустив вхід", "пропозицію"):

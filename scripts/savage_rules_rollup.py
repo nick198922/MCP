@@ -352,6 +352,13 @@ OUTCOME_OVERRIDES: dict[tuple[str, int], tuple[str, str]] = {
     # Critic reviews 26.12 (item 11) and 22.12 (remainder 13), checked against the md and notes.json.
     ("Ta-0kzhZ1YU", 2): ("win", "'перезаход, стоп отбил с плюсом', closed in plus before 16:38; the 'combined row SL' is #1's Notion 336"),
     ("vUpUdROpbjU", 1): ("win", "'по 90% каждой зафиксировал' [56:45]: notes 'confirms two positions', md 'ведення — те саме'"),
+    # Critic review 26.12 (fixes 2), item 1: the '-> BE (inference)' arrow is ours, but the journal says BE too.
+    ("Z_sK-BC9hs0", 2): (
+        "be",
+        "Notion 299 BE, note 'два бу, потом перезашел все-таки и забрал': the two BEs are the two on-air ALICE "
+        "entries (#1 and this re-entry, 'чуточку выше получилось зайти' [1:21:21]); the profitable third entry "
+        "was after the stream (Target 1 0.12171 never hit, Bybit low 0.12212; BE stop 0.12586 taken at 18:52)",
+    ),
 }
 # R from the notes that is not the R of this trade -> replaced (None = unknown).
 R_OVERRIDES: dict[tuple[str, int], tuple[float | None, str]] = {

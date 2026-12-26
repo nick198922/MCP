@@ -163,3 +163,46 @@ def design_effect(se_cluster: float | None, sd_iid: float | None, n: int) -> flo
     if se_cluster is None or not sd_iid or n <= 0:
         return None
     return (se_cluster / (sd_iid / math.sqrt(n))) ** 2
+
+
+STANDARD_INTERVALS_H: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+
+
+def infer_interval_rows(
+    rows: Sequence[Sequence[float]], *, allowed_h: Sequence[float] = STANDARD_INTERVALS_H, tol_h: float = 0.25
+) -> list[list[float]]:
+    """``[[t_ms, rate], ...]`` (venues without an interval column, e.g. Bybit v5 funding history) ->
+    ``[[t_ms, interval_h, rate], ...]`` for :func:`detect_interval_changes`.
+
+    The interval of row ``i`` is its gap to row ``i-1`` when that gap is within ``tol_h`` of an allowed interval. A short
+    non-standard gap (below ``max(allowed_h) + tol_h``, e.g. the 3 h transition gap Bybit leaves when it moves a symbol
+    from a 01:00 schedule to a 04:00 one) keeps the previous row's interval, so the change is dated at the first gap of
+    the new length instead of being lost. Only the first row, long holes (missing settlements, halts, relistings) and
+    short odd gaps right after such a 0 get 0: :func:`detect_interval_changes` skips any pair with a 0, so a data gap
+    can never fake a cut or a lengthening. Rows are sorted by time and duplicate times dropped; row ``i`` uses rows
+    ``<= i`` only."""
+    srt: list[tuple[int, float]] = []
+    for r in sorted(rows, key=lambda r: r[0]):
+        t = int(r[0])
+        if srt and srt[-1][0] == t:
+            continue
+        srt.append((t, float(r[1])))
+    max_h = max(allowed_h) + tol_h
+    out: list[list[float]] = []
+    for i, (t, rate) in enumerate(srt):
+        h = 0.0
+        if i > 0:
+            gap = (t - srt[i - 1][0]) / HOUR_MS
+            near = [a for a in allowed_h if abs(gap - a) <= tol_h]
+            if near:
+                h = float(near[0])
+            elif gap < max_h and out[-1][1] > 0:
+                h = out[-1][1]  # transition gap between two schedules: the old interval still holds
+        out.append([t, h, rate])
+    return out
+
+
+def cross_venue_duplicate(t_ms: int, asset: str, other: dict[str, Sequence[int]], *, window_ms: int = 3 * DAY_MS) -> bool:
+    """True when ``other`` (asset -> event times on another venue) has an event of the same ``asset`` within
+    ``window_ms`` of ``t_ms``: one market episode seen on two venues counts once in a pooled sample."""
+    return any(abs(int(t_ms) - int(u)) <= window_ms for u in other.get(asset, ()))

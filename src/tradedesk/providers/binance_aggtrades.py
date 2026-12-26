@@ -9,7 +9,7 @@ before). ``is_buyer_maker`` true means the buyer was the resting order, i.e. the
 
 A BTCUSDT day is tens to hundreds of MB zipped, so the archive is never swept: callers ask for windows (events +- a
 few hours), the provider downloads only the day files covering them, keeps only the 2-hour UTC blocks (``BLOCK_MS``)
-that the windows touch as small ``.npz`` files in a cache outside git (``default_cache_dir()``, under a format version
+that the windows touch as small compressed ``.npz`` files in a cache outside git (``default_cache_dir()``, under a format version
 ``CACHE_VERSION``: bump it whenever parsing or checks change, old blocks are then never read) and drops the zip. A
 lock file lets one process download at a time (a second one gets ``rate_limited`` at once, it does not queue); cached
 blocks are read without it. A cache this process cannot write (another user's) -> ``config`` naming the fix. One
@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
 import hashlib
 import io
 import os
 import re
+import stat
 import tempfile
 import zipfile
 from collections.abc import Iterable, Iterator
@@ -74,7 +76,7 @@ def default_cache_dir() -> Path:
 
 def user_lock_dir() -> Path:
     """``~/.cache/tradedesk/aggtrades-lock``: where this user keeps the download lock of a cache whose own ``.lock``
-    another user created (mode 600, so this process cannot open it)."""
+    another user created with mode 600 (so this process cannot open it even read-only)."""
     return Path.home() / ".cache" / "tradedesk" / "aggtrades-lock"
 
 
@@ -84,6 +86,18 @@ def _bad(detail: str) -> ProviderError:
 
 def _cfg(detail: str) -> ProviderError:
     return ProviderError(_NAME, "config", detail)
+
+
+def _regular_lock(fd: int) -> int:
+    """``fd`` if it is a regular file, else close it -> ``config`` (a FIFO or device in place of the cache's .lock)."""
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        regular = False
+    if not regular:
+        os.close(fd)
+        raise _cfg("cannot open the aggTrades cache lock: the cache's .lock is not a regular file")
+    return fd
 
 
 def _check(market: str, symbol: str) -> None:
@@ -219,7 +233,9 @@ def _save_block(path: Path, t: dict[str, np.ndarray]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".part", delete=False) as fh:
             part = Path(fh.name)
-            np.savez(fh, **t)
+            # Deflated: real BTCUSDT blocks shrink 5-7x (a busy USD-M block 14 MB -> 2 MB). np.load reads deflated and
+            # stored npz alike, so blocks written uncompressed under the same CACHE_VERSION stay valid (no bump).
+            np.savez_compressed(fh, **t)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(part, path)
@@ -312,25 +328,43 @@ class BinanceAggTrades:
             )
 
     def _open_lock(self) -> int:
-        """The cache's own ``.lock``, shared by every process on this cache that can open it. When it belongs to
-        another user (mode 600), a per-user lock for this cache in ``user_lock_dir()`` instead: processes of one user
-        on one cache still share one lock path, so one of them downloads at a time. Such a process does not exclude
-        the other user's; that only matters if both can write the cache, and blocks are written atomically anyway."""
+        """The cache's own ``.lock``, shared by every process on this cache that can open it: created with mode 664
+        (less the umask), and opened read-only when this user may not write it (flock works on a read-only
+        descriptor), so one process downloads at a time whichever user runs it. Only when even that is refused (an old
+        ``.lock`` another user made with mode 600; its owner can ``chmod 644`` it) a per-user lock for this cache in
+        ``user_lock_dir()``: processes of one user on one cache still share one lock path, but do not exclude the
+        other user's; that only matters if both can write the cache, and blocks are written atomically anyway.
+        Anyone who can open the cache's ``.lock`` (a 644 one: any user who can reach the cache directory) may hold it
+        for as long as they like, and every download meanwhile gets ``rate_limited``: accepted, it is what a shared
+        lock means. The ``.lock`` is opened with ``O_NOFOLLOW | O_NONBLOCK`` and must be a regular file: a symlink
+        (its target is never created) or a FIFO / device in its place (opening a FIFO would block for ever) ->
+        ``config``; ``O_NONBLOCK`` does not change ``flock`` on a regular file."""
+        path = self.cache_dir / ".lock"
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        fd: int | None = None
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            return os.open(self.cache_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | flags, 0o664)
         except PermissionError:
             pass
-        except OSError as e:
+        except OSError as e:  # ELOOP: a symlink in place of the .lock; EISDIR: a directory
             raise _cfg(f"cannot open the aggTrades cache lock: {type(e).__name__}") from None
-        key = hashlib.sha256(str(self.cache_dir.resolve()).encode()).hexdigest()[:16]
+        if fd is None:
+            try:
+                fd = os.open(path, os.O_RDONLY | flags)
+            except OSError as e:  # absent (a directory this user cannot create files in) or not readable either
+                if e.errno == errno.ELOOP:
+                    raise _cfg("cannot open the aggTrades cache lock: the cache's .lock is a symlink") from None
+        if fd is not None:
+            return _regular_lock(fd)
         try:
+            key = hashlib.sha256(str(self.cache_dir.resolve()).encode()).hexdigest()[:16]
             user_lock_dir().mkdir(parents=True, exist_ok=True)
             return os.open(user_lock_dir() / f"{key}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError as e:
+        except (OSError, RuntimeError) as e:  # Path.home() raises RuntimeError without HOME and a passwd entry
             raise _cfg(
-                "cannot open the aggTrades download lock: the cache's .lock belongs to another user and "
-                f"~/.cache/tradedesk/aggtrades-lock failed too: {type(e).__name__}"
+                "cannot open the aggTrades download lock: this user can neither write nor read the cache's .lock "
+                f"(its owner can chmod 644 it) and ~/.cache/tradedesk/aggtrades-lock failed too: {type(e).__name__}"
             ) from None
 
     def _acquire_file_lock(self) -> int:

@@ -11,7 +11,7 @@ iuemT7HdOaI,1,nyse_window,violated,,137,142,entry ≈16:47-16:52 UTC; NYSE 14:30
 uGfHhgzlCqU,2,direction,unknown,,,,
 uGfHhgzlCqU,2,zone_pd,unknown,,,,
 uGfHhgzlCqU,2,level_block,unknown,,,,
-uGfHhgzlCqU,2,trigger,violated,,,,"stated rule 'Не входити навздогін після відскоку' followed=false: 'trade 3 at ≈42,969 came after a bounce from 42,82x'"
+uGfHhgzlCqU,2,trigger,violated,before,,,"stated rule 'Не входити навздогін після відскоку' followed=false: 'trade 3 at ≈42,969 came after a bounce from 42,82x'"
 uGfHhgzlCqU,2,stop_size,applied,,0.0086,0.0086,"stop ≈42,600 (tool R:R 1.17); risk ≈370 = 0.86 %"
 uGfHhgzlCqU,2,stop_place,unknown,,,,"size only, place not described"
 uGfHhgzlCqU,2,target_rr,applied,,1.17,1.3,"Target 1 43,401.8 R 1.17; moved to 43,480.7 R 1.3"
@@ -28,8 +28,8 @@ uGfHhgzlCqU,1,be_partfix,applied,,,,"red axis label 42,855.5 (entry + 13) - the 
 uGfHhgzlCqU,1,nyse_window,violated,,148,156,entry 16:58-17:06 UTC; NYSE 14:30 UTC (+148 min)
 uGfHhgzlCqU,0,direction,applied,before,,,'Таргет там на midnight' [11:30] - said for the long plan early in the stream
 uGfHhgzlCqU,0,zone_pd,unknown,,,,
-uGfHhgzlCqU,0,level_block,violated,,,,'то что мы не коснулись 500 мы не коснулись конечно 42 то это очень смущает' [2:19:10] (his rule: tap 42.5k/42k)
-uGfHhgzlCqU,0,trigger,violated,,,,stated rule: break of the block + hold above 43k or tap 42.5k/42k; neither before the 16:49 entry ('очень смущает')
+uGfHhgzlCqU,0,level_block,violated,after,,,"his levels 42.5k / 42k named before; entry 42,786.4 at 16:49 with neither touched (Binance 16:49 low 42,746.5); his own words about it '...не коснулись 500... очень смущает' [2:19:10 = 16:50:19] are after the fill, so said=after (the price fact before the fill counts only in the post hoc PRICE_FACT_SAID_POST_HOC variant)"
+uGfHhgzlCqU,0,trigger,violated,after,,,"stated rule: break of the block + hold above 43k or tap 42.5k/42k; neither before the 16:49 entry (Binance 16:49 range 42,746.5-42,968.0); his words about the miss '...не коснулись 500... очень смущает' [2:19:10 = 16:50:19] are after the fill, so said=after (price fact before the fill: post hoc variant only)"
 uGfHhgzlCqU,0,stop_size,applied,,0.0066,0.0066,"42,502.6 = 19.4 under the session low 42,522.0; risk 283.8 = 0.66 %"
 uGfHhgzlCqU,0,stop_place,applied,,,,"42,502.6 = 19.4 under the session low 42,522.0; risk 283.8 = 0.66 %"
 uGfHhgzlCqU,0,target_rr,unknown,,,,only 'midnight' named (main target); first target not read
@@ -200,7 +200,7 @@ wxy534VrAok,0,nyse_window,applied,,87,90,entry ≈15:57-16:00 UTC; NYSE 14:30 UT
 gbRIxt2yYb8,1,direction,applied,before,,,"rule 'with accumulation in limits and such delta there are no shorts' [36:01], entry [1:10:22]; long"
 gbRIxt2yYb8,1,zone_pd,unknown,,,,
 gbRIxt2yYb8,1,level_block,unknown,,,,
-gbRIxt2yYb8,1,trigger,violated,,,,'Закрепа пока нет. рассмотрел вот тут вторую попытку' [1:07:37] (he allows aggressive entries [37:04])
+gbRIxt2yYb8,1,trigger,violated,before,,,'Закрепа пока нет. рассмотрел вот тут вторую попытку' [1:07:37 = 15:47:07; entry ≈15:50] (he allows aggressive entries [37:04])
 gbRIxt2yYb8,1,stop_size,applied,,0.0054,0.0054,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %)"
 gbRIxt2yYb8,1,stop_place,applied,,,,"72,806.0 = 2.3 under the day low 72,808.3; 1R ≈398 (0.54 %)"
 gbRIxt2yYb8,1,target_rr,unknown,,,,targets []
@@ -290,7 +290,7 @@ Q6RjXg_JXYQ,1,nyse_window,applied,,7,12,entry ≈14:37-14:42 UTC; NYSE 14:30 UTC
 Q6RjXg_JXYQ,0,direction,unknown,,,,base long from Tokyo; hedged with a short later
 Q6RjXg_JXYQ,0,zone_pd,unknown,,,,
 Q6RjXg_JXYQ,0,level_block,applied,after,,,"'добор' at 78,017.6 by the 78k level; the level is named [04:27] = 14:36:42, after the 14:32 add"
-Q6RjXg_JXYQ,0,trigger,violated,,,,"rule 'Вхід у лонг — закріплення над 78k' followed 'partly: added long at 78k'; 14:30-14:31 max 77,921.6 (no hold)"
+Q6RjXg_JXYQ,0,trigger,violated,after,,,"rule 'Вхід у лонг — закріплення над 78k' followed 'partly: added long at 78k'; 14:30-14:31 max 77,921.6 (no hold); the rule itself is said at [04:27] = 14:36:42, after the ≈14:32 entry"
 Q6RjXg_JXYQ,0,stop_size,applied,,0.0057,0.0057,"77,569.4; risk 448.2 = 0.57 %"
 Q6RjXg_JXYQ,0,stop_place,unknown,,,,"size only, place not described"
 Q6RjXg_JXYQ,0,target_rr,unknown,,,,tool target 1.7R / 'monthly open'
@@ -317,7 +317,7 @@ _PbD8x3sVQc,0,nyse_window,violated,,162,164,entry ≈16:12-16:14 UTC; NYSE 13:30
 _eJ6hTrqQNQ,0,direction,unknown,,,,
 _eJ6hTrqQNQ,0,zone_pd,unknown,,,,
 _eJ6hTrqQNQ,0,level_block,unknown,,,,
-_eJ6hTrqQNQ,0,trigger,violated,,,,'Может из текущих сделать попыточку... агрессивно тапнуть с текущих' [10:30] (his aggressive variant)
+_eJ6hTrqQNQ,0,trigger,violated,before,,,'Может из текущих сделать попыточку... агрессивно тапнуть с текущих' [10:30 = 15:15:12; entry between 10:30 and the 12:17 tool] (his aggressive variant)
 _eJ6hTrqQNQ,0,stop_size,unknown,,,,order stop not visible
 _eJ6hTrqQNQ,0,stop_place,unknown,,,,order stop not visible
 _eJ6hTrqQNQ,0,target_rr,unknown,,,,
@@ -344,7 +344,7 @@ tYmbA3JJIXg,0,nyse_window,applied,,36,42,entry ≈14:06-14:12 UTC; NYSE 13:30 UT
 2rndA5AJnbk,2,direction,unknown,,,,
 2rndA5AJnbk,2,zone_pd,unknown,,,,
 2rndA5AJnbk,2,level_block,applied,at_entry,,,'на 81 лимитку поставил' [1:56:46]; 'я зашел от этой Maria Level' [2:00:40]
-2rndA5AJnbk,2,trigger,violated,,,,limit entry 'на 81 лимитку... А взялась' [1:56:46]; his rule: market entry after confirmation; limits only for the fix
+2rndA5AJnbk,2,trigger,violated,after,,,limit entry 'на 81 лимитку... А взялась' [1:56:46 = 15:36:06, past tense about the fill]; his rule: market entry after confirmation; limits only for the fix
 2rndA5AJnbk,2,stop_size,unknown,,,,stop null
 2rndA5AJnbk,2,stop_place,unknown,,,,stop null
 2rndA5AJnbk,2,target_rr,unknown,,,,first target level null

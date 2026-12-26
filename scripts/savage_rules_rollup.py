@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -1128,13 +1129,34 @@ def rollup(notes_by_id: dict[str, dict], md_by_id: dict[str, str], batches: dict
 # were set by us from his words; batch 1 has no git proof that they preceded the labels (the
 # definitions, the CSV and the counts were committed together). Descriptive, not a test of an edge.
 DEFAULT_LABELS = Path(__file__).resolve().parent.parent / "docs/verification/2026-12-26-savage-rule-labels-batch1.csv"
+# Batch 2 (BTC live trades ranked 41..80 by stream date) reuses LABEL_RULES and the bounds unchanged;
+# its registration (trade list) is docs/verification/2026-12-26-savage-rule-labels-batch2-registration.md.
+DEFAULT_LABELS_BATCH2 = DEFAULT_LABELS.with_name("2026-12-26-savage-rule-labels-batch2.csv")
+DEFAULT_LABEL_FILES = (DEFAULT_LABELS, DEFAULT_LABELS_BATCH2)
 LABEL_VALUES = ("applied", "violated", "unknown")
 # When the evidence was said relative to the entry (direction / trigger / level_block only):
-# 'after' = told after the fill (self-report); counted as unknown in the strict (primary) shares.
+# 'after' = told after the fill (self-report); an applied label said after counts as unknown in the
+# strict shares, any label said after counts as unknown in the symmetric shares.
 # at_entry = said within the entry's one-minute candle AND describing the market in the present
-# tense; past tense about his own fill ('I tapped it') = after.
+# tense; past tense about his own fill ('I tapped it') = after. 'said' follows his words only;
+# a price fact from our notes (a level not touched, no hold on the 1m) does not set it (that
+# reading is the post hoc PRICE_FACT_SAID_POST_HOC variant below). Required for applied
+# and (since the batch 2 fix round) violated labels of these rules. The batch 2 registration
+# draft widened at_entry to 'a just finished action on the tape'; that wording was never in this
+# definition and was dropped in the fix round (no label rests on it).
 SAID_VALUES = ("", "before", "at_entry", "after")
 SAID_RULES = ("direction", "level_block", "trigger")
+# Post hoc (chosen after the batch 2 counts, exploratory, never the headline): rows where the rule /
+# level was named before the entry and a price fact before the fill shows whether it held, so
+# 'said' is read as 'before' instead of his words. Partial: the five rows found in the batch 2
+# fix round and review; the other applied/after level_block / trigger rows were not re-read.
+PRICE_FACT_SAID_POST_HOC: dict[tuple[str, int, str], str] = {
+    ("uGfHhgzlCqU", 0, "level_block"): "before",  # 42.5k / 42k untouched by the 16:49 fill
+    ("uGfHhgzlCqU", 0, "trigger"): "before",  # no hold above 43k, no tap before the 16:49 fill
+    ("IesljJ-9rzg", 2, "level_block"): "before",  # 75 000 wall named 19:48-21:50, fill at 75k [32:02]
+    ("o8zSPHDr4Uc", 0, "level_block"): "before",  # 86 500 named [25:28], fill on its break
+    ("a6gwGI6wJL8", 1, "trigger"): "before",  # 'close above' named [07:59], fill ~13:50 on the close
+}
 LABEL_REQUIRED_COLUMNS = ("stream", "i", "rule", "label", "evidence")
 LABEL_RULES: tuple[tuple[str, str], ...] = (
     (
@@ -1218,8 +1240,8 @@ def load_labels(path: Path) -> list[dict]:
                 raise ValueError(f"bad said={said!r} in label row {row}")
             if row["rule"] == "direction" and row["label"] == "applied" and said != "before":
                 raise ValueError(f"direction 'applied' needs a bias said before the entry: {row}")
-            if row["rule"] in SAID_RULES and row["label"] == "applied" and not said:
-                raise ValueError(f"{row['rule']} 'applied' needs 'said' (before / at_entry / after): {row}")
+            if row["rule"] in SAID_RULES and row["label"] != "unknown" and not said:
+                raise ValueError(f"{row['rule']} '{row['label']}' needs 'said' (before / at_entry / after): {row}")
             x_lo, x_hi = _opt_float(row, "x_lo"), _opt_float(row, "x_hi")
             if (x_lo is None) != (x_hi is None) or (x_lo is not None and x_hi is not None and x_lo > x_hi):
                 raise ValueError(f"bad x_lo / x_hi in label row {row}")
@@ -1241,6 +1263,19 @@ def check_label_trades(labels: list[dict], trades: list[dict]) -> list[str]:
         elif t.get("opened_live") != "yes":
             probs.append(f"{key[0]} #{key[1]}: opened_live={t.get('opened_live')!r}, not 'yes'")
     return probs
+
+
+def merge_label_files(per_file: dict[str, list[dict]]) -> list[dict]:
+    """Pool the label rows of several batch files; a trade labelled in two files raises ValueError."""
+    owner: dict[tuple[str, int], str] = {}
+    out: list[dict] = []
+    for name, rows in per_file.items():
+        for key in {(r["stream"], r["i"]) for r in rows}:
+            if key in owner:
+                raise ValueError(f"trade {key[0]} #{key[1]} is labelled in both {owner[key]} and {name}")
+            owner[key] = name
+        out.extend(rows)
+    return out
 
 
 def newest_live_trades(
@@ -1298,17 +1333,38 @@ def _share_block(rows: list[tuple[str, str]]) -> dict:
 
 
 def strict_label(r: dict) -> str:
-    """Primary label: an 'applied' trigger / level_block resting only on words said after the fill = unknown."""
+    """Strict label: an 'applied' trigger / level_block resting only on words said after the fill = unknown.
+
+    The asymmetry is deliberate: a post-entry claim of following the rule can be a rationalisation,
+    while a post-entry admission of breaking it is testimony against himself, so it is kept. The
+    price of that choice: the strict share is biased towards 'violated', so it is not a conservative
+    bound; symmetric_label is reported next to it.
+    """
     if r["rule"] in SAID_RULES and r["label"] == "applied" and r["said"] == "after":
         return "unknown"
     return r["label"]
 
 
+def symmetric_label(r: dict) -> str:
+    """Symmetric label: any trigger / level_block / direction label resting only on words said after the fill = unknown."""
+    if r["rule"] in SAID_RULES and r["label"] != "unknown" and r["said"] == "after":
+        return "unknown"
+    return r["label"]
+
+
+def price_fact_label(r: dict, overrides: dict[tuple[str, int, str], str] | None = None) -> str:
+    """Post hoc variant of symmetric_label: 'said' replaced from overrides (default PRICE_FACT_SAID_POST_HOC)."""
+    ov = PRICE_FACT_SAID_POST_HOC if overrides is None else overrides
+    said = ov.get((r["stream"], r["i"], r["rule"]), r["said"])
+    return symmetric_label(r | {"said": said})
+
+
 def label_shares(labels: list[dict], outcomes: dict[tuple[str, int], str] | None = None) -> dict:
     """Per rule: applied / violated / unknown counts and the share applied among known labels.
 
-    Primary counts are strict (strict_label); for direction / trigger / level_block also the lenient
-    counts (post-entry self-reports taken at face value). CIs: Wilson (trade level) and a cluster
+    Primary counts are strict (strict_label: post-entry admissions of a violation kept); for
+    direction / trigger / level_block also the symmetric counts (symmetric_label: any post-entry
+    words = unknown) and the lenient counts (post-entry self-reports taken at face value). CIs: Wilson (trade level) and a cluster
     bootstrap over streams. With outcomes ((stream, i) -> win / be / loss / null) also the win share
     among known outcomes for applied vs violated trades: descriptive only (tiny n, labels from notes
     written after the result); for be_partfix and target_rr it is partly circular, because an exit
@@ -1321,7 +1377,10 @@ def label_shares(labels: list[dict], outcomes: dict[tuple[str, int], str] | None
         block = {"definition": definition, "n_trades": len(rows)} | _share_block([(r["stream"], strict_label(r)) for r in rows])
         if rule in SAID_RULES:
             block["lenient"] = _share_block([(r["stream"], r["label"]) for r in rows])
+            block["symmetric"] = _share_block([(r["stream"], symmetric_label(r)) for r in rows])
+            block["symmetric_price_fact_post_hoc"] = _share_block([(r["stream"], price_fact_label(r)) for r in rows])
             block["applied_said_after"] = sum(r["label"] == "applied" and r["said"] == "after" for r in rows)
+            block["violated_said_after"] = sum(r["label"] == "violated" and r["said"] == "after" for r in rows)
         if outcomes is not None:
             for lab in ("applied", "violated"):
                 ocs = [outcomes[(r["stream"], r["i"])] for r in rows if strict_label(r) == lab]
@@ -1443,7 +1502,13 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--first-rows", type=int, default=0, help="only the first N rows of ids.txt (0 = all; 112 = v1 batch)")
     ap.add_argument("--quiet", action="store_true", help="print only the totals")
-    ap.add_argument("--labels", type=Path, default=DEFAULT_LABELS, help="hand labels CSV 'rule -> trade' (skipped if missing)")
+    ap.add_argument(
+        "--labels",
+        type=Path,
+        nargs="+",
+        default=list(DEFAULT_LABEL_FILES),
+        help="hand labels CSVs 'rule -> trade', pooled (missing files are skipped)",
+    )
     a = ap.parse_args()
     notes, md = load(a.streams_dir, a.md_dir)
     ids = read_ids(a.streams_dir / "ids.txt")
@@ -1456,21 +1521,32 @@ def main() -> None:
     res = rollup(notes, md, batches)
     res["archive_rows"] = len(ids)
     res["gaps"] = gaps(ids, set(notes))
-    if a.labels and a.labels.exists():
-        labels = load_labels(a.labels)
+    label_files = [p for p in (a.labels or []) if p.exists()]
+    explicit = "--labels" in sys.argv[1:]
+    for p in a.labels or []:
+        if explicit and not p.exists():
+            print(f"warning: labels file {p} not found, skipped", file=sys.stderr)
+    if label_files:
+        per_file = {p.name: load_labels(p) for p in label_files}
+        labels = merge_label_files(per_file)
         probs = check_label_trades(labels, res["trades"])
         if probs:
             raise SystemExit("labels CSV does not match the rollup trades:\n  " + "\n  ".join(probs))
         outcomes = {(t["stream"], t["i"]): t["outcome"] for t in res["trades"]}
         res["rule_labels"] = label_shares(labels, outcomes)
+        res["rule_labels"]["files"] = list(per_file)
+        if len(per_file) > 1:
+            res["rule_labels"]["by_file"] = {name: label_shares(rows) for name, rows in per_file.items()}
         lab_streams = {r["stream"] for r in labels}
         starts = {s: stream_start_min(notes[s]) for s in lab_streams}
         res["rule_labels"]["stream_start_min_after_nyse_open"] = starts
         res["rule_labels"]["sensitivity"] = label_sensitivity(labels, starts)
-        res["rule_labels"]["numeric_mismatches"] = numeric_mismatches(labels)
+        res["rule_labels"]["numeric_mismatches"] = mism = numeric_mismatches(labels)
+        if mism:
+            raise SystemExit("hand labels disagree with their x_lo / x_hi at the base bounds:\n  " + "\n  ".join(mism))
         dates = {s: str(n.get("date")) for s, n in notes.items()}
         if not lab_streams:
-            raise SystemExit(f"labels CSV {a.labels} is empty")
+            raise SystemExit(f"labels CSV {[str(p) for p in label_files]} is empty")
         until = max(dates[s][:10] for s in lab_streams)
         pick = set(newest_live_trades(res["trades"], dates, "BTC", len({(r["stream"], r["i"]) for r in labels}), until))
         res["rule_labels"]["selection_matches_newest_btc_live"] = pick == {(r["stream"], r["i"]) for r in labels}
@@ -1569,6 +1645,18 @@ def _print_labels(res: dict) -> None:
             f"  {rule:12s} {b['applied']:3d}/{b['violated']:2d}/{b['unknown']:2d}  {b['share_applied_of_known']}  "
             f"{b['wilson95']}  {b['cluster95']}  {wa.get('win')}/{wa.get('n')}  {wv.get('win')}/{wv.get('n')}"
         )
+        if "symmetric" in b:
+            sy = b["symmetric"]
+            print(
+                f"    symmetric (any post-entry words = unknown, {b['violated_said_after']} violated said after): "
+                f"{sy['applied']}/{sy['violated']}/{sy['unknown']}  {sy['share_applied_of_known']}  {sy['wilson95']}  {sy['cluster95']}"
+            )
+        if "symmetric_price_fact_post_hoc" in b:
+            pf = b["symmetric_price_fact_post_hoc"]
+            print(
+                f"    POST HOC symmetric + price-fact said (partial, {len(PRICE_FACT_SAID_POST_HOC)} rows): "
+                f"{pf['applied']}/{pf['violated']}/{pf['unknown']}  {pf['share_applied_of_known']}  {pf['wilson95']}  {pf['cluster95']}"
+            )
         if "lenient" in b:
             le = b["lenient"]
             print(
@@ -1585,6 +1673,19 @@ def _print_labels(res: dict) -> None:
                     extra = f" -{b['dropped_trades']}" if "dropped_trades" in b else ""
                     line += f"  {name}{extra}: {b['applied']}/{b['violated']}/{b['unknown']} {b['share_applied_of_known']} w{b['wilson95']} c{b['cluster95']}"
             print(line)
+    for name, sub in lab.get("by_file", {}).items():
+        print(f"  by file {name}: trades={sub['n_trades']} streams={sub['n_streams']}")
+        for rule, b in sub["rules"].items():
+            le, sy, pf = b.get("lenient"), b.get("symmetric"), b.get("symmetric_price_fact_post_hoc")
+            extra = f"  lenient {le['applied']}/{le['violated']}/{le['unknown']} {le['share_applied_of_known']}" if le else ""
+            if sy:
+                extra += f"  symmetric {sy['applied']}/{sy['violated']}/{sy['unknown']} {sy['share_applied_of_known']} c{sy['cluster95']}"
+            if pf:
+                extra += f"  post_hoc_price_fact {pf['applied']}/{pf['violated']}/{pf['unknown']} {pf['share_applied_of_known']}"
+            print(
+                f"    {rule:12s} {b['applied']:3d}/{b['violated']:2d}/{b['unknown']:2d}  {b['share_applied_of_known']}  "
+                f"w{b['wilson95']}  c{b['cluster95']}{extra}"
+            )
     print("numeric mismatches (hand vs x at base bounds):", lab.get("numeric_mismatches"))
     print("selection = newest BTC live trades by stream date:", lab.get("selection_matches_newest_btc_live"))
     print("stream start, min after NYSE open:", json.dumps(lab.get("stream_start_min_after_nyse_open"), sort_keys=True))

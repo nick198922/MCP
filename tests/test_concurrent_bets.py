@@ -150,3 +150,22 @@ def test_script_smoke_prints_no_outcome(tmp_path, capsys):
     assert v.main(["--stage", "run", "--db", str(db), "--now", now, "--out", str(path)]) == 0
     text = path.read_text(encoding="utf-8")
     assert "[short] N закритих 4; кластерів n_c 2" in text and "читання ✓" in text
+    # the run header carries the same sample counters as smoke (review 2026-12-25-s16-wording, item 2)
+    assert "закритих із R 5, закритих без скінченного R 0" in text and "золотих рядків 0" in text
+
+
+def test_counter_lines_status_gold_nonfinite_r():
+    book = BOOK + [
+        tr("F", "short", 40, 44, float("nan")),
+        tr("G", "long", 41, None, None, status="open"),
+        tr("H", "short", 42, None, None, status="rejected"),
+        tr("X", "short", 43, 45, 1.0, symbol="XAUT/USDT:USDT"),
+        tr("Z", "short", 200, 210, 1.0),  # opened after NOW: not counted
+    ]
+    lines = v.counter_lines(book, NOW)
+    assert lines[0] == "рядків за статусом (≤ now): closed 7, open 1, rejected 1"
+    assert "позицій (open/closed, opened_ts ≤ now, без золота) 7; із них закритих 6" in lines[1]
+    assert "закритих із R 5, закритих без скінченного R 1, відкритих на зрізі 1" in lines[1]
+    assert lines[2] == "не позиції (інші статуси) 1; золотих рядків 1"
+    assert v.counter_lines(book, NOW) == v.counter_lines(book[:-1], NOW)  # rows after now change nothing
+    assert all(x in v.smoke_lines(book, NOW) for x in lines)  # smoke prints the same counters

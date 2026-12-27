@@ -9,7 +9,13 @@ histogram, share on the fallback rule, balance |dz|, the control-minute list wit
 (i) 15-min gap, (g) K = 10 and (zh) conservative t0 = entry - precision, in ``controls_robust_<freeze>.tsv`` with
 their own sha256 (the main lists and their sha256 do not change). No factor value and no AUC is computed here.
 
-Mode ``--run`` refuses to work (factors are a later, separate step after the selection is committed and the trigger met).
+Mode ``--run`` (amendment 27.12 (7), single run on N = 32): checks the frozen inputs against ``RUN_REG`` (freeze, cut,
+sha256 of the trade table, of select_<freeze>.json and of the main and robustness control lists, 72 / 34, the 32
+paired test ids, the k_i = 0 ids 216, 244 (test) and 142 (train), and the digest of the spot-book files of all trade and
+control days, ``--book-dir``) and refuses on any mismatch or malformed input; the factor stage itself is not implemented
+yet (step 3), so no factor or AUC is computed. The factor stage takes the trades only from ``covered_t0`` of the frozen
+JSON and the controls only from the frozen TSV files; it never re-derives coverage. Power on the frozen structure:
+``scripts/savage_entry_power.py``.
 
 Network only through the runtime providers: ``rt.binance_futures.klines_range`` (1m USD-M, per-day cache) and
 ``rt.binance_vision.list_dir`` (which aggTrades day files exist). The spot-book fold is read from
@@ -26,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -55,6 +62,36 @@ KLINE_FROM_H, KLINE_TO_H = 9, 18  # UTC hours fetched per day: covers 06:30-12:3
 AGG_PREFIX = {"um": "data/futures/um/daily/aggTrades/BTCUSDT/", "spot": "data/spot/daily/aggTrades/BTCUSDT/"}
 AGG_RE = re.compile(r"BTCUSDT-aggTrades-(\d{4}-\d{2}-\d{2})\.zip$")
 SELECT_VERSION = 2  # 2: naive trade times read as UTC, complete-only 1m cache, fold_version check, input digests
+# Amendment 27.12 (7) (owner): the single factor run on N = 32 paired test trades at the 27.12 freeze, registered
+# before any factor value (card item 4, "Реєстрація прогону 27.12"). --run opens only when the frozen inputs match.
+RUN_REG = {
+    "freeze": "2026-12-27",
+    "split": "2026-10-29",
+    "trades_file_sha256": "995e4258aecaea7b0aabece4582eed18976fd0182743d9e0154e76f5bbae2090",
+    "trades_rows_sha256": "32a7056e6fe39efec8eaa36f9993dc58183fec813421c007328636c9ab700df1",
+    "controls_sha256": "ff98608d6c4dbb1d4728e9673de967a688e16e645c3f6ca951981bf19a7b3670",
+    "n_train": 72,
+    "n_test": 34,
+    "n_paired_test": 32,
+    "k0_test_ids": (216, 244),
+    # fix round after critic B 27.12 (non-blocking 4-5, blocker 3): the ids, full file hashes and the book digest
+    "paired_test_ids": tuple(
+        int(x)
+        for x in "204 206 207 209 210 214 215 218 219 221 222 224 226 227 229 230 "
+        "231 233 234 236 237 240 241 248 249 252 254 260 266 272 274 281".split()
+    ),
+    "k0_train_ids": (142,),
+    "select_sha256": "3e6b50e5bec07bac5b64b782910aa607c04b35487be51157f8e82b302a959416",
+    "robust_sha256": "b2c5e1d6779e1df17e5ed1c4caf5a80a70f39a4878f322461604536c60ab5fa7",
+    # sha256 over sorted lines "<day>/<file>\t<sha256 of file>\n" of the top-level files of the spot-book day folders
+    # of all trade and control days (covered_t0, main and robustness lists), see book_digest()
+    "book_digest": "7c74bd73f08fc999476005f4af874eda7e070fe3b81e87c40f2b8bfbd5cc04eb",
+    # record only (blocker 1): scripts/savage_entry_power.py on the frozen structure; fit power at AUC 0.75 >= 0.80
+    # allows a failed gate to be read as a rejection
+    "power_sha256": "1265625c39d945e383b3c890acc6d6f5e122d80f9098a5162c2bcddf535635ad",
+    "power_direct_070": 0.677,
+    "power_fit_075": 0.824,
+}
 
 
 def rss_mb() -> float:
@@ -514,11 +551,119 @@ def run_select(a: argparse.Namespace) -> int:
     return 0
 
 
+def _t0_minute(t0: str) -> int:
+    return int(datetime.strptime(t0, "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp()) // 60
+
+
+def _iso_minute(s: str) -> int:
+    return int(datetime.strptime(s, "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC).timestamp()) // 60
+
+
+def gate_days(sel: dict, *tsv_texts: str) -> list[str]:
+    """UTC days (YYYY-MM-DD) of every covered trade t0 and every control minute of the given lists (book digest scope)."""
+    days = {str(sef.minute_dt(_t0_minute(t0)).date()) for _, t0 in sel.get("covered_t0", [])}
+    for text in tsv_texts:
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) >= 5:
+                days.add(str(sef.minute_dt(_iso_minute(f[4])).date()))
+    return sorted(days)
+
+
+def book_digest(book_dir: Path, days: list[str]) -> tuple[str, int]:
+    """sha256 over sorted lines ``<day>/<file>\\t<sha256 of file>\\n`` of the top-level files of ``book_dir/<day>/``."""
+    lines = []
+    for d in days:
+        p = book_dir / d
+        if p.is_dir():
+            lines += [f"{d}/{f.name}\t{hashlib.sha256(f.read_bytes()).hexdigest()}\n" for f in p.iterdir() if f.is_file()]
+    lines.sort()
+    return hashlib.sha256("".join(lines).encode()).hexdigest(), len(lines)
+
+
+def run_gate(
+    sel: dict,
+    controls_text: str,
+    trades_file_sha256: str,
+    reg: dict = RUN_REG,
+    *,
+    select_sha256: str | None = None,
+    robust_text: str | None = None,
+    book: str | None = None,
+) -> tuple[list[str], dict]:
+    """Check the frozen inputs of the registered run (amendment 27.12 (7)); no factor value is read.
+
+    ``sel`` is ``select_<freeze>.json``, ``controls_text`` the matching ``controls_<freeze>.tsv``, ``select_sha256`` the
+    sha256 of the JSON file, ``robust_text`` ``controls_robust_<freeze>.tsv`` and ``book`` the ``book_digest`` of the
+    trade and control days. Keys of ``reg`` that are absent are not checked; a present key without its input is a
+    mismatch. Malformed inputs are mismatches, never a traceback. Returns the list of mismatches (empty = the gate is
+    open) and the paired test ids (k_i >= 1 under M) with the k_i = 0 test and train ids.
+    """
+    try:
+        return _run_gate(sel, controls_text, trades_file_sha256, reg, select_sha256, robust_text, book)
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError) as e:
+        return [f"malformed frozen input: {type(e).__name__}: {e}"], {}
+
+
+def _run_gate(sel, controls_text, trades_file_sha256, reg, select_sha256, robust_text, book) -> tuple[list[str], dict]:
+    problems = []
+    if not isinstance(sel, dict):
+        raise TypeError("select json is not an object")
+    split_min = int(datetime.fromisoformat(reg["split"]).replace(tzinfo=UTC).timestamp()) // 60
+    optional = {"select_sha256": select_sha256, "book_digest": book}
+    if robust_text is not None:
+        optional["robust_sha256"] = hashlib.sha256(robust_text.encode()).hexdigest()
+    for key, got in optional.items():
+        if key in reg and got != reg[key]:
+            problems.append(f"{key}: {got} != registered {reg[key]}")
+    if "robust_sha256" in reg and robust_text is None:
+        problems.append(f"robust_sha256: None != registered {reg['robust_sha256']}")
+    if "robust_sha256" in reg and (sel.get("robust") or {}).get("sha256_all") != reg["robust_sha256"]:
+        problems.append(f"robust sha256 (json): {(sel.get('robust') or {}).get('sha256_all')} != registered {reg['robust_sha256']}")
+    checks = [
+        ("freeze", sel.get("freeze"), reg["freeze"]),
+        ("split", sel.get("split"), reg["split"]),
+        ("trades file sha256", trades_file_sha256, reg["trades_file_sha256"]),
+        ("trades rows sha256", sel.get("trades_sha256"), reg["trades_rows_sha256"]),
+        ("controls sha256 (json)", sel.get("sha256_all"), reg["controls_sha256"]),
+        ("controls sha256 (tsv)", hashlib.sha256(controls_text.encode()).hexdigest(), reg["controls_sha256"]),
+        ("n_train (M)", sel.get("modes", {}).get("M", {}).get("train", {}).get("n"), reg["n_train"]),
+        ("n_test (M)", sel.get("modes", {}).get("M", {}).get("test", {}).get("n"), reg["n_test"]),
+    ]
+    problems += [f"{name}: {got} != registered {want}" for name, got, want in checks if got != want]
+    ids = {"train": set(), "test": set()}
+    for tid, t0 in sel.get("covered_t0", []):
+        ids["test" if _t0_minute(t0) >= split_min else "train"].add(int(tid))
+    paired = {"train": set(), "test": set()}
+    for line in controls_text.splitlines():
+        f = line.split("\t")
+        if len(f) >= 3 and f[0] == "M" and f[1] in paired:
+            paired[f[1]].add(int(f[2]))
+    k0 = sorted(ids["test"] - paired["test"])
+    k0_train = sorted(ids["train"] - paired["train"])
+    if len(paired["test"]) != reg["n_paired_test"]:
+        problems.append(f"paired test trades: {len(paired['test'])} != registered {reg['n_paired_test']}")
+    if "paired_test_ids" in reg and tuple(sorted(paired["test"])) != tuple(reg["paired_test_ids"]):
+        problems.append(f"paired test ids: {sorted(paired['test'])} != registered {list(reg['paired_test_ids'])}")
+    if tuple(k0) != tuple(reg["k0_test_ids"]):
+        problems.append(f"k_i = 0 test ids: {k0} != registered {list(reg['k0_test_ids'])}")
+    if "k0_train_ids" in reg and tuple(k0_train) != tuple(reg["k0_train_ids"]):
+        problems.append(f"k_i = 0 train ids: {k0_train} != registered {list(reg['k0_train_ids'])}")
+    for part in ("train", "test"):
+        if not paired[part] <= ids[part]:
+            problems.append(f"{part} control ids outside the covered {part} trades: {sorted(paired[part] - ids[part])}")
+    return problems, {"paired_test_ids": sorted(paired["test"]), "k0_test_ids": k0, "k0_train_ids": k0_train}
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--select", action="store_true", help="controls only, no factors")
-    g.add_argument("--run", action="store_true", help="factor run (refuses: not allowed before the trigger)")
+    g.add_argument(
+        "--run",
+        action="store_true",
+        help="registered factor run (amendment 27.12 (7)): checks the frozen inputs (RUN_REG); factor stage not implemented yet",
+    )
     ap.add_argument("--freeze", help="UTC day of the freeze (trades with t0 before its 00:00 UTC); default today")
     ap.add_argument("--split", help=f"UTC day of the train/test cut; default {SPLIT.date()} (amendment 26.12 (6), frozen)")
     ap.add_argument("--trades", help="trade table parquet (verify_savage_trades.py output); required for --select")
@@ -526,20 +671,66 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--book-dir", default=str(BOOK))
     ap.add_argument("--limit-days", type=int, default=0, help="smoke: only the last N NYSE days")
     a = ap.parse_args(argv)
-    if a.select and not a.trades:
-        ap.error("--select needs --trades (e.g. ~/.cache/tradedesk-agents/savage_entry_factors/trades_<day>/savage_trades.parquet)")
+    if not a.trades:
+        ap.error("--select/--run need --trades (e.g. ~/.cache/tradedesk-agents/savage_entry_factors/trades_<day>/savage_trades.parquet)")
     return a
+
+
+def run_registered(a: argparse.Namespace) -> int:
+    """--run: open the gate of the registered single run (amendment 27.12 (7)); the factor stage is step 3."""
+    if a.split or a.limit_days:
+        print("--run refuses: --split / --limit-days are not part of the registered run", file=sys.stderr)
+        return 2
+    problems, ids, _ = open_gate(a)
+    if problems:
+        print("--run refuses: frozen inputs differ from the registration:\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 2
+    log(
+        f"gate open: N = {len(ids['paired_test_ids'])} paired test trades, k_i = 0 reported apart: test "
+        f"{ids['k0_test_ids']}, train {ids['k0_train_ids']}"
+    )
+    # The factor stage (step 3) takes the trade set only from covered_t0 of the frozen select json and the controls only
+    # from the frozen TSV files; it never re-derives coverage (later folds add February ids to the item-3 coverage).
+    print("--run: factor stage not implemented yet (step 3 of amendment 27.12 (7)); no factor computed", file=sys.stderr)
+    return 2
+
+
+def open_gate(a: argparse.Namespace) -> tuple[list[str], dict, dict]:
+    """Read the frozen files of the registered run and check them with ``run_gate`` (also used by
+    ``scripts/savage_entry_power.py``). Returns (mismatches, ids, {"sel": json, "controls": tsv text})."""
+    freeze = a.freeze or RUN_REG["freeze"]
+    cache = Path(a.cache_dir).expanduser()
+    sel_p, ctl_p, rob_p = (cache / f"{n}_{freeze}.{x}" for n, x in (("select", "json"), ("controls", "tsv"), ("controls_robust", "tsv")))
+    tr_p = Path(a.trades).expanduser()
+    missing = [str(p) for p in (sel_p, ctl_p, rob_p, tr_p) if not p.exists()]
+    if missing:
+        return [f"missing {missing}"], {}, {}
+    sel_bytes = sel_p.read_bytes()
+    try:
+        sel = json.loads(sel_bytes)
+        ctl, rob = ctl_p.read_text(), rob_p.read_text()
+    except (ValueError, UnicodeDecodeError) as e:
+        return [f"malformed frozen input: {type(e).__name__}: {e}"], {}, {}
+    try:
+        book, n_files = book_digest(Path(a.book_dir).expanduser(), gate_days(sel, ctl, rob))
+    except (ValueError, TypeError, AttributeError, IndexError, OSError) as e:
+        return [f"malformed frozen input (book days): {type(e).__name__}: {e}"], {}, {}
+    log(f"book digest {book} over {n_files} files")
+    problems, ids = run_gate(
+        sel,
+        ctl,
+        hashlib.sha256(tr_p.read_bytes()).hexdigest(),
+        select_sha256=hashlib.sha256(sel_bytes).hexdigest(),
+        robust_text=rob,
+        book=book,
+    )
+    return problems, ids, {"sel": sel, "controls": ctl}
 
 
 def main() -> int:
     a = parse_args()
     if a.run:
-        print(
-            "--run refuses: the factor run needs the committed control-list sha256 and the trigger "
-            f"(>= {N_TRIGGER} test trades, or the first NYSE day from {FALLBACK_DATE}); not implemented yet",
-            file=sys.stderr,
-        )
-        return 2
+        return run_registered(a)
     return run_select(a)
 
 

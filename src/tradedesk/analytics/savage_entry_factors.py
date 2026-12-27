@@ -15,7 +15,8 @@ Implements the pre-registration of 2026-12-21 (card, item 4, "Контроль M
   >= ``MIN_GAP_MIN`` (5, registration fix 21.12 (3); was 15) min from every taken control, one control per day per
   trade, stop at K = 5; neighbour buckets (earlier, then later) only if k_i < K;
 * naive trade-table times are UTC (``parse_utc_ms``);
-* weighted Mann-Whitney AUC (control weight 1/k_i), day-block bootstrap, sha256 of the control-minute list.
+* weighted Mann-Whitney AUC (control weight 1/k_i), day-block bootstrap, sha256 of the control-minute list;
+* power of the gate on a frozen day / k_i structure (``gate_power``, registration 27.12), simulated scores only.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from bisect import bisect_left, insort
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from statistics import NormalDist
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -451,3 +453,112 @@ def day_block_bootstrap(
         return float("nan"), float("nan"), 1.0
     q = (1 - level) / 2
     return float(np.quantile(vals, q)), float(np.quantile(vals, 1 - q)), dropped / n_boot
+
+
+# ---------------------------------------------------------------- power of the gate on a frozen structure
+# Registration 27.12 (card item 4, critic B blocker 1): both powers are recomputed on the frozen day structure, k_i and
+# weights 1/k_i of the 32 paired test trades, before any factor value. Simulated scores only, no data values.
+
+GATE_AUC, GATE_LO = 0.65, 0.55
+L2_LAMBDA = 0.1
+P_FACTORS, P_SIGNAL = 12, 3
+
+
+@dataclass(frozen=True)
+class PowerPart:
+    """Frozen structure of one part: ``n_days`` NYSE days, day index of every trade with k_i >= 1 (``d1``), day index
+    and weight 1/k_i of every control (``d0``, ``w0``)."""
+
+    n_days: int
+    d1: np.ndarray
+    d0: np.ndarray
+    w0: np.ndarray
+
+
+def fit_l2_logistic(x: np.ndarray, y: np.ndarray, lam: float = L2_LAMBDA, iters: int = 50) -> np.ndarray:
+    """Newton fit of the registered model: mean log-likelihood minus lam/2 * ||beta||^2, intercept unpenalised,
+    no sample weights. Returns [intercept, beta...]."""
+    xa = np.column_stack([np.ones(len(x)), x])
+    b = np.zeros(xa.shape[1])
+    pen = np.full(xa.shape[1], lam)
+    pen[0] = 0.0
+    n = len(y)
+    for _ in range(iters):
+        pr = 1 / (1 + np.exp(-np.clip(xa @ b, -30, 30)))
+        g = xa.T @ (pr - y) / n + pen * b
+        h = (xa * (pr * (1 - pr))[:, None]).T @ xa / n + np.diag(pen)
+        step = np.linalg.solve(h, g)
+        b -= step
+        if np.abs(step).max() < 1e-10:
+            break
+    return b
+
+
+def bootstrap_lower(
+    s1: np.ndarray, d1: np.ndarray, s0: np.ndarray, w0: np.ndarray, d0: np.ndarray, n_days: int, rng: np.random.Generator, n_boot: int
+) -> tuple[float, float]:
+    """Vectorised 2.5 % percentile of the weighted day-block bootstrap AUC (same estimator as ``day_block_bootstrap``);
+    returns (lower bound, share of dropped draws)."""
+    c = (s1[:, None] > s0[None, :]) + 0.5 * (s1[:, None] == s0[None, :])
+    cnt = np.zeros((n_boot, n_days))
+    np.add.at(cnt, (np.repeat(np.arange(n_boot), n_days), rng.integers(0, n_days, n_boot * n_days)), 1.0)
+    m1, m0 = cnt[:, d1], cnt[:, d0] * w0[None, :]
+    den = m1.sum(1) * m0.sum(1)
+    ok = den > 0
+    if not ok.any():
+        return float("nan"), 1.0
+    num = np.einsum("bi,ij,bj->b", m1[ok], c, m0[ok])
+    return float(np.quantile(num / den[ok], 0.025)), float(1 - ok.mean())
+
+
+def _gen(part: PowerPart, mu: np.ndarray, rho: float, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    p = len(mu)
+    u = rng.normal(0, math.sqrt(rho), (part.n_days, p))
+    x1 = mu + u[part.d1] + rng.normal(0, math.sqrt(1 - rho), (len(part.d1), p))
+    x0 = u[part.d0] + rng.normal(0, math.sqrt(1 - rho), (len(part.d0), p))
+    return x1, x0
+
+
+def gate_power(
+    model: str,
+    a_true: float,
+    rho: float,
+    test: PowerPart,
+    train: PowerPart,
+    rng: np.random.Generator,
+    n_sim: int = 2000,
+    n_boot: int = 400,
+) -> tuple[float, float]:
+    """Share of simulations that pass the gate (weighted AUC >= 0.65 and bootstrap lower bound > 0.55) when the true
+    AUC of one factor is ``a_true`` (shift sqrt(2) * Phi^-1(a_true), unit variance, day effect with share ``rho``).
+
+    ``direct``: the factor itself is the score. ``fit``: 12 factors, the signal spread over 3, the registered model
+    (``fit_l2_logistic``, standardised by train mean / SD) fitted on the train structure and scored on the test one.
+    Returns (power, mean share of dropped bootstrap draws)."""
+    if model not in ("direct", "fit"):
+        raise ValueError(f"model {model!r}")
+    delta = math.sqrt(2) * _norm_ppf(a_true)
+    hits, drops = 0, []
+    for _ in range(n_sim):
+        if model == "direct":
+            x1, x0 = _gen(test, np.array([delta]), rho, rng)
+            s1, s0 = x1[:, 0], x0[:, 0]
+        else:
+            mu = np.zeros(P_FACTORS)
+            mu[:P_SIGNAL] = delta / math.sqrt(P_SIGNAL)
+            a1, a0 = _gen(train, mu, rho, rng)
+            xtr = np.vstack([a1, a0])
+            m, sd = xtr.mean(0), xtr.std(0)
+            b = fit_l2_logistic((xtr - m) / sd, np.r_[np.ones(len(a1)), np.zeros(len(a0))])
+            x1, x0 = _gen(test, mu, rho, rng)
+            s1, s0 = ((x1 - m) / sd) @ b[1:], ((x0 - m) / sd) @ b[1:]
+        if weighted_auc(s1, s0, test.w0) < GATE_AUC:
+            continue
+        lo, dr = bootstrap_lower(s1, test.d1, s0, test.w0, test.d0, test.n_days, rng, n_boot)
+        drops.append(dr)
+        hits += lo > GATE_LO
+    return hits / n_sim, (float(np.mean(drops)) if drops else 0.0)
+
+
+def _norm_ppf(p: float) -> float:
+    return NormalDist().inv_cdf(p)

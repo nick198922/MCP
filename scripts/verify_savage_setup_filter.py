@@ -91,7 +91,7 @@ TAU_REG: dict[str, object] = {
 E1_REG: dict[str, object] = {
     "test_book_digest": "3f4eb84dc5600bdf080fc6212f6d487a10ee687f646effa60f81095b857b7376",
     "test_k1m_digest": "94fd7834c6e8f96e83083c149b552f612f1a5cd364de06b11976ee7b467a38fb",
-    "registration_commit": "627f7c7c",
+    "registration_commit": "cd4e37c8",  # last edit of the registration text (critic B 27.12, blocker 1); first was 627f7c7c
 }
 
 
@@ -180,7 +180,7 @@ def as_ohlc(bars: dict[int, list[float]]) -> tuple[ssf.Ohlc, sef.Bars1m]:
     return ssf.Ohlc(o, h, lo, c), sef.Bars1m(c, h, lo, q)
 
 
-def read_day_doc(p: Path) -> dict | None:
+def read_day_doc(p: Path, day: date | None = None) -> dict | None:
     """Cached per-day document of the current ``FACTORS_VERSION``, or None (absent, truncated or unreadable JSON, old
     version): the day is then computed again."""
     if not p.exists():
@@ -189,7 +189,13 @@ def read_day_doc(p: Path) -> dict | None:
         doc = json.loads(p.read_text())
     except (OSError, ValueError):
         return None
-    return doc if isinstance(doc, dict) and doc.get("version") == FACTORS_VERSION else None
+    if not isinstance(doc, dict) or doc.get("version") != FACTORS_VERSION:
+        return None
+    # Test and forward days must come from the current code (critic B 27.12, blocker 2): a restart after a code change
+    # without a version bump must not mix days of two code states. Train (tau) days were cached before this rule.
+    if day is not None and day >= TEST_FROM and doc.get("code") != code_state():
+        return None
+    return doc
 
 
 def archive_absent(e: Exception, d: date, today: date) -> bool:
@@ -206,7 +212,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
     from tradedesk.core.errors import ProviderError
 
     p = cache / "factors" / f"{d}.json"
-    doc = read_day_doc(p)
+    doc = read_day_doc(p, d)
     if doc is not None:
         return doc
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -215,7 +221,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
     except ProviderError as e:
         if not archive_absent(e, d, today or datetime.now(UTC).date()):
             raise
-        doc = {"day": str(d), "version": FACTORS_VERSION, "no_1m": f"{e.reason}: {e.detail}", "events": []}
+        doc = {"day": str(d), "version": FACTORS_VERSION, "no_1m": f"{e.reason}: {e.detail}", "events": [], "code": code_state()}
         v._atomic_write(p, json.dumps(doc))
         return doc
     ohlc, b1 = as_ohlc(bars)
@@ -231,7 +237,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
         rows, walls = book.inputs(e.minute)
         x = ssf.p5_factors(e.minute, e.side, b1, agg["um"][e.minute], agg["spot"][e.minute], rows, walls)
         out.append({"m": e.minute, "side": e.side, "x": x, "snap": ssf.snapshot_row(rows, e.minute), "reasons": ssf.missing_reasons(x)})
-    doc = {"day": str(d), "version": FACTORS_VERSION, "events": out, "book_files_bad": book.n_bad}
+    doc = {"day": str(d), "version": FACTORS_VERSION, "events": out, "book_files_bad": book.n_bad, "code": code_state()}
     v._atomic_write(p, json.dumps(doc))
     return doc
 

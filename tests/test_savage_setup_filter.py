@@ -443,6 +443,22 @@ def test_e_stages_refuse_until_tau_and_digests_are_committed(tmp_path, monkeypat
     assert any("tau_2026-12-27.json is absent" in p for p in r.e_gate(tmp_path, tmp_path))
 
 
+def test_test_day_cache_is_tied_to_code(tmp_path, monkeypatch):
+    """Critic B 27.12, blocker 2: a test/forward day cached by other code is recomputed; train days are not checked."""
+    import json
+
+    r = _runner()
+    monkeypatch.setattr(r, "code_state", lambda: "new")
+    p = tmp_path / "d.json"
+    test_day = r.TEST_FROM
+    train_day = r.TEST_FROM - timedelta(days=1)
+    p.write_text(json.dumps({"version": r.FACTORS_VERSION, "code": "old", "events": []}))
+    assert r.read_day_doc(p, test_day) is None
+    assert r.read_day_doc(p, train_day) is not None
+    p.write_text(json.dumps({"version": r.FACTORS_VERSION, "code": "new", "events": []}))
+    assert r.read_day_doc(p, test_day) is not None
+
+
 def test_day_record_caches_only_archive_absence(tmp_path, monkeypatch):
     """Critic C 27.12, blocker 1: a transient provider failure leaves no cache file (the next call computes the day),
     a 404 of a recent day is not cached either, a truncated cache file is recomputed, and only a 404 of a published

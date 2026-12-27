@@ -1,0 +1,3 @@
+- Savage, марж-шорти (п. 1 картки `IDEA-20261227-savage-margin-shorts`): реєстрація і прогін класу «Margin Data» (473 угоди журналів + 113 шортів зі стрімів), п. 1 закрито.
+- Результат: журнал net +0.205R CI [+0.122; +0.289] (◯), стрім-аудит net +0.222R CI [−0.053; +0.502] (≈); клас не ✗.
+- Чисті функції `analytics/savage_margin_class.py`, рушій `scripts/verify_savage_margin_class.py` (ставки CoinGlass обов'язкові, без них прогін падає), 25 тестів; звіт у `docs/verification/`, рев'ю у `docs/reviews/`.

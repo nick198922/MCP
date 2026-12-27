@@ -148,6 +148,61 @@ def test_stream_margin_shorts_schema_variants():
     assert x.t_ms == entry_time_ms({"entry_time_utc": "14:10"}, "2025-09-04")
 
 
+def test_lead_price_list_takes_first_element():
+    assert lead_price([0.4617, 0.4283, 0.3470]) == pytest.approx(0.4617)
+    assert lead_price(["0.10328 (tool)", 0.09]) == pytest.approx(0.10328)
+    assert lead_price(["T1 58,636.2 (2.1-2.5R)", "T2 59,376"]) is None  # text first: excluded, as registered
+    assert lead_price([]) is None
+
+
+def test_stream_margin_shorts_list_target_real_shape():
+    # shape of streams/vV0lOajTMts/notes.json (targets as a list of numbers, targets_basis text), no notes id
+    t = {
+        "n": 2,
+        "asset": "KAITOUSDT",
+        "side": "short",
+        "label": "KAITO margin short",
+        "entry_price": 0.5038,
+        "entry_time_utc": "16:22",
+        "stop": 0.5501,
+        "targets": [0.4617, 0.4283, 0.3470],
+        "targets_basis": "red label 0.4617 = take-profit order; green Target 1 line 0.4283; tool target 0.3470",
+    }
+    notes = {"date": "2025-06-10", "live_trades": [t]}
+    (x,), why = stream_margin_shorts(notes, set(), stream_id="vV0lOajTMts")
+    assert why == {}
+    assert x.target == pytest.approx(0.4617)
+    assert x.stream_id == "vV0lOajTMts"
+    (y,), _ = stream_margin_shorts({**notes, "id": "own"}, set(), stream_id="dir")
+    assert y.stream_id == "own"
+
+
+def test_borrow_fails_loudly_without_coinglass_files(tmp_path, monkeypatch):
+    import gzip
+    import json
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import verify_savage_margin_class as v
+
+    with pytest.raises(SystemExit):
+        v.Borrow(tmp_path / "absent")
+    with pytest.raises(SystemExit):
+        v.Borrow(tmp_path)  # exists, but no borrow files
+    with gzip.open(tmp_path / "borrow_binance_GALA_1d.json.gz", "wt") as fh:
+        json.dump({"rows": [{"time": v.day_ms("2025-06-10"), "interest_rate": 0.1}]}, fh)
+    b = v.Borrow(tmp_path)
+    assert b.daily("GALA", "2025-06-10") == pytest.approx(0.001)
+    assert b.daily("GALA", "2025-07-30") == pytest.approx(v.FLAT_APR / 365.0)
+    assert b.daily("NOPE", "2025-06-10") == pytest.approx(v.FLAT_APR / 365.0)
+    assert dict(b.stats) == {"coinglass": 1, "flat APR: no rate on date": 1, "flat APR: no coin file": 1}
+    monkeypatch.setenv("TRADEDESK_COINGLASS_DIR", str(tmp_path))
+    assert v.default_coinglass_dir() == str(tmp_path)
+    monkeypatch.delenv("TRADEDESK_COINGLASS_DIR")
+    assert v.default_coinglass_dir() == "/home/tradedesk/private/data/coinglass"
+
+
 def test_norm_asset():
     from tradedesk.analytics.savage_margin_class import norm_asset
 

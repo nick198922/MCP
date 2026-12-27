@@ -25,6 +25,7 @@ import dataclasses
 import gzip
 import json
 import logging
+import os
 import statistics
 import sys
 import time
@@ -115,17 +116,31 @@ def load_stream_trades(sdir: Path, margin_keys: set[tuple[str, str]]) -> tuple[l
         except (OSError, ValueError):
             why["notes unreadable"] += 1
             continue
-        t, w = stream_margin_shorts(notes, margin_keys)
+        t, w = stream_margin_shorts(notes, margin_keys, stream_id=p.parent.name)
         trades += t
         why.update(w)
     return trades, why
 
 
+COINGLASS_DIR_DEFAULT = "/home/tradedesk/private/data/coinglass"
+
+
+def default_coinglass_dir() -> str:
+    """``TRADEDESK_COINGLASS_DIR`` if set, else the fixed server path. Not ``Path.home()``: agents run with another
+    HOME, where ``private/`` does not exist (critic 27.12: every rate silently fell back to the flat APR)."""
+    return os.environ.get("TRADEDESK_COINGLASS_DIR") or COINGLASS_DIR_DEFAULT
+
+
 class Borrow:
-    """CoinGlass Binance borrow rates, one file per coin, loaded on first use."""
+    """CoinGlass Binance borrow rates, one file per coin, loaded on first use. A missing directory or one without
+    any ``borrow_binance_*_1d.json.gz`` file is an error (no silent flat-APR run); a coin without a file or a day
+    without a rate falls back to ``FLAT_APR`` and is counted apart in ``stats``."""
 
     def __init__(self, d: Path) -> None:
+        if not d.is_dir() or next(d.glob("borrow_binance_*_1d.json.gz"), None) is None:
+            raise SystemExit(f"CoinGlass borrow files not found in {d} (pass --coinglass-dir or TRADEDESK_COINGLASS_DIR)")
         self.d, self.rows, self.stats = d, {}, collections.Counter()
+        self.no_file: set[str] = set()
 
     def daily(self, coin: str, date: str) -> float:
         if coin not in self.rows:
@@ -135,9 +150,10 @@ class Borrow:
                     self.rows[coin] = json.load(fh).get("rows") or []
             except (OSError, ValueError):
                 self.rows[coin] = []
+                self.no_file.add(coin)
         v = coinglass_daily_rate(self.rows[coin], day_ms(date))
         if v is None:
-            self.stats["flat APR"] += 1
+            self.stats["flat APR: no coin file" if coin in self.no_file else "flat APR: no rate on date"] += 1
             return FLAT_APR / 365.0
         self.stats["coinglass"] += 1
         return v
@@ -321,6 +337,17 @@ def stream_block(trades: list[StreamTrade], bars_by: dict, borrow: Borrow, jrows
                 continue
             hold = (sim["exit_ms"] - start + MINUTE_MS) / DAY_MS
             rec[k] = {**sim, "hold_d": hold, "net": sim["r"] - cost_r(t.stop_frac, fee_side=FEE_SIDE, borrow_daily=b_daily, hold_days=hold)}
+        # stress (critic 27.12, exploratory, not the verdict): entry bar's high >= stop counts as a stop, and a stop
+        # fills at -1.1R (gap slippage); costs as in primary
+        p = rec["primary"]
+        if p is not None and fill_ms is not None:
+            hit_entry_bar = any(ts == fill_ms and h >= t.stop for ts, h, _ in w)
+            r_st = -1.1 if (hit_entry_bar or p["exit"] == "stop") else p["r"]
+            hold = MINUTE_MS / DAY_MS if hit_entry_bar else p["hold_d"]
+            rec["primary_stress"] = {
+                "entry_bar_stop": hit_entry_bar,
+                "net": r_st - cost_r(t.stop_frac, fee_side=FEE_SIDE, borrow_daily=b_daily, hold_days=hold),
+            }
         js = jmap.get((t.date, t.asset), [])
         rec["journal_rows"] = len(js)
         if len(js) == 1:
@@ -342,6 +369,20 @@ def stream_block(trades: list[StreamTrade], bars_by: dict, borrow: Borrow, jrows
         out["stream"][k] = {"gross": g, "net": n_, "exits": dict(ex)}
         lines.append(f"  {k:12s} gross {fmt(g)}  exits {dict(ex)}")
         lines.append(f"  {'':12s} net   {fmt(n_)}")
+    s = [r for r in ok if r.get("primary_stress")]
+    x = summ([r["primary_stress"]["net"] for r in s], [r["date"] for r in s])
+    out["stream"]["primary_stress"] = {"net": x, "entry_bar_stops": sum(r["primary_stress"]["entry_bar_stop"] for r in s)}
+    lines.append(
+        f"  primary stress (entry-bar stop, stop -1.1R; exploratory) net {fmt(x)}  entry-bar stops {out['stream']['primary_stress']['entry_bar_stops']}"
+    )
+    out["stream_audit_mix"] = {
+        "own_target": sum(r["target"] is not None for r in ok),
+        "default_2R": sum(r["target"] is None for r in ok),
+        "margin_by": dict(collections.Counter(r["margin_by"] for r in ok)),
+        "with_journal_row": sum(r["journal_rows"] > 0 for r in ok),
+        "stream_id_empty": sum(not r["stream"] for r in recs),
+    }
+    lines.append(f"  audit mix {out['stream_audit_mix']}")
     m = [r for r in ok if r.get("journal_outcome")]
     agree = collections.Counter((r["journal_outcome"], r["primary"]["exit"]) for r in m)
     out["stream_vs_journal"] = {f"{a}|{b}": c for (a, b), c in agree.items()}
@@ -357,6 +398,7 @@ def stream_block(trades: list[StreamTrade], bars_by: dict, borrow: Borrow, jrows
 def run(a: argparse.Namespace) -> None:
     t0 = time.time()
     sdir = Path(a.savage_dir).expanduser()
+    borrow = None if a.smoke else Borrow(Path(a.coinglass_dir).expanduser())  # fail before the long bar fetch
     jrows = load_journal_rows(sdir)
     margin_keys = {(r["date"], r["ticker"]) for r in jrows}
     trades, why = load_stream_trades(sdir, margin_keys)
@@ -394,7 +436,7 @@ def run(a: argparse.Namespace) -> None:
     if a.smoke:
         print(f"smoke done: {len(todo)} trades in {time.time() - t0:.0f}s (no outcome metrics printed)")
         return
-    borrow = Borrow(Path(a.coinglass_dir).expanduser())
+    assert borrow is not None
     out: dict[str, Any] = {
         "params": {
             "fee_side": FEE_SIDE,
@@ -427,7 +469,7 @@ def run(a: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--savage-dir", default=str(Path.home() / ".cache/tradedesk-agents/savage"))
-    ap.add_argument("--coinglass-dir", default=str(Path.home() / "private/data/coinglass"))
+    ap.add_argument("--coinglass-dir", default=default_coinglass_dir())
     ap.add_argument("--out", default=str(Path.home() / ".cache/tradedesk-agents/savage_margin_class/result.json"))
     ap.add_argument("--no-net", action="store_true", help="cached 1m bars only")
     ap.add_argument("--smoke", type=int, default=0, help="parse, fetch bars of the first N stream trades, no outcomes")

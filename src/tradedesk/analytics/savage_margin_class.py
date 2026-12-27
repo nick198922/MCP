@@ -170,7 +170,11 @@ class StreamTrade:
 
 def lead_price(x: Any) -> float | None:
     """Price from a notes field: a number, or a string that STARTS with a number ('≈0.02499 (grey label…)').
-    Times ('14:19') and text-first strings give None."""
+    Times ('14:19') and text-first strings give None. A list (``targets: [0.10328, 0.0981]``) gives the price of its
+    FIRST element, read by the same rule (the field's leading number, as registered; a text-first first element
+    gives None)."""
+    if isinstance(x, (list, tuple)):
+        return lead_price(x[0]) if x else None
     if x is None or isinstance(x, bool):
         return None
     if isinstance(x, (int, float)):
@@ -247,10 +251,13 @@ def stream_margin_shorts(
     *,
     min_stop_frac: float = 0.001,
     max_stop_frac: float = 0.30,
+    stream_id: str | None = None,
 ) -> tuple[list[StreamTrade], dict[str, int]]:
     """Alt shorts of one stream's notes that are margin trades (the trade text names margin, or a journal row of the
     same date and ticker carries Margin Data) with a parseable entry, stop above entry within the stop-distance
-    bounds, and an entry time. Returns the trades and the count of every drop reason."""
+    bounds, and an entry time. Returns the trades and the count of every drop reason. ``stream_id`` is used when the
+    notes carry no ``id`` (the caller passes the stream's directory name)."""
+    sid = str(notes.get("id") or stream_id or "")
     out: list[StreamTrade] = []
     why: dict[str, int] = {}
 
@@ -297,7 +304,7 @@ def stream_margin_shorts(
                 target = None
             out.append(
                 StreamTrade(
-                    stream_id=str(notes.get("id") or ""),
+                    stream_id=sid,
                     date=date,
                     asset=asset,
                     n=t.get("n"),

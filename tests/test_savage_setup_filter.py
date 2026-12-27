@@ -588,3 +588,12 @@ def test_linear_score_matches_item4_score():
     o = sef.Obs(1, 1, M, DAY, x)
     assert ssf.linear_score(fit, x) == pytest.approx(float(sef.score(fit, [o])[0]))
     assert not math.isnan(ssf.linear_score(fit, x))
+
+
+def test_code_stamp_is_pinned_during_an_e_run(monkeypatch):
+    """Critic B re-review 27.12, item 6: a commit landing mid-run must not relabel days computed by the loaded code."""
+    r = _runner()
+    monkeypatch.setattr(r, "code_state", lambda: "head2")
+    assert r.code_stamp() == "head2"
+    monkeypatch.setattr(r, "_PINNED_CODE", "head1")
+    assert r.code_stamp() == "head1"

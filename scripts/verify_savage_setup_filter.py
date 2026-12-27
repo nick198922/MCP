@@ -115,6 +115,15 @@ def code_state() -> str:
     return head + ("+dirty" if dirty or untracked else "")
 
 
+_PINNED_CODE: str | None = None  # set once by run_e after the gate: the code this process actually loaded
+
+
+def code_stamp() -> str:
+    """The code state stamped on cached days and on the result: pinned at the start of an E run, so a commit that
+    lands in the shared clone mid-run cannot relabel days computed by the older code (critic B re-review 27.12, item 6)."""
+    return _PINNED_CODE or code_state()
+
+
 def iso(m: int) -> str:
     return sef.minute_dt(m).strftime("%Y-%m-%dT%H:%MZ")
 
@@ -193,7 +202,7 @@ def read_day_doc(p: Path, day: date | None = None) -> dict | None:
         return None
     # Test and forward days must come from the current code (critic B 27.12, blocker 2): a restart after a code change
     # without a version bump must not mix days of two code states. Train (tau) days were cached before this rule.
-    if day is not None and day >= TEST_FROM and doc.get("code") != code_state():
+    if day is not None and day >= TEST_FROM and doc.get("code") != code_stamp():
         return None
     return doc
 
@@ -221,7 +230,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
     except ProviderError as e:
         if not archive_absent(e, d, today or datetime.now(UTC).date()):
             raise
-        doc = {"day": str(d), "version": FACTORS_VERSION, "no_1m": f"{e.reason}: {e.detail}", "events": [], "code": code_state()}
+        doc = {"day": str(d), "version": FACTORS_VERSION, "no_1m": f"{e.reason}: {e.detail}", "events": [], "code": code_stamp()}
         v._atomic_write(p, json.dumps(doc))
         return doc
     ohlc, b1 = as_ohlc(bars)
@@ -237,7 +246,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
         rows, walls = book.inputs(e.minute)
         x = ssf.p5_factors(e.minute, e.side, b1, agg["um"][e.minute], agg["spot"][e.minute], rows, walls)
         out.append({"m": e.minute, "side": e.side, "x": x, "snap": ssf.snapshot_row(rows, e.minute), "reasons": ssf.missing_reasons(x)})
-    doc = {"day": str(d), "version": FACTORS_VERSION, "events": out, "book_files_bad": book.n_bad, "code": code_state()}
+    doc = {"day": str(d), "version": FACTORS_VERSION, "events": out, "book_files_bad": book.n_bad, "code": code_stamp()}
     v._atomic_write(p, json.dumps(doc))
     return doc
 
@@ -464,6 +473,8 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
     if probs:
         print(f"--{stage} refuses:\n  " + "\n  ".join(probs), file=sys.stderr)
         return 2
+    global _PINNED_CODE
+    _PINNED_CODE = code_state()
     out = cache / f"{stage}_{datetime.now(UTC).date()}.json"
     if any(cache.glob(f"{stage}_*.json")):
         print(f"--{stage} refuses: an {stage} output already exists in {cache} (the run is single)", file=sys.stderr)
@@ -493,7 +504,7 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
     if bad:
         print(f"--{stage} refuses: no 1m archive for {', '.join(bad)} (a data failure on an E day, not coverage)", file=sys.stderr)
         return 2
-    res: dict = {"stage": stage, "code": code_state(), "tau": TAU_REG, "coverage": coverage_counts(docs), "rows": {}}
+    res: dict = {"stage": stage, "code": code_stamp(), "tau": TAU_REG, "coverage": coverage_counts(docs), "rows": {}}
     if fwd:
         res["forward_digest"] = v.book_digest(book_dir, [str(d) for d in fwd])[0]
     trades_by: dict[str, list] = {}
@@ -542,6 +553,9 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
         }
         for d, r in trades_by["main"]
     ]
+    if code_state() != _PINNED_CODE:
+        print(f"--{stage} refuses to write: the code changed during the run ({_PINNED_CODE} -> {code_state()})", file=sys.stderr)
+        return 2
     v._atomic_write(out, json.dumps(res, indent=1, default=str))
     for name, row in res["rows"].items():
         c = row["ci"]

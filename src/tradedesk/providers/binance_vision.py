@@ -55,7 +55,11 @@ def parse_klines_zip(blob: bytes) -> list[list[float]]:
         ts = int(row[0])
         if ts > 10**14:  # microseconds
             ts //= 1000
-        out.append([float(ts), float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5]), float(row[7])])
+        try:
+            vals = [float(row[i]) for i in (1, 2, 3, 4, 5, 7)]
+        except ValueError as e:
+            raise ProviderError("binance_vision", "backend_error", f"bad klines csv: {e}") from None
+        out.append([float(ts), *vals])
     out.sort(key=lambda r: r[0])
     return out
 
@@ -258,13 +262,16 @@ class BinanceVision:
         f = await self.http.get_bytes(f"/{UM_KLINES}/monthly/klines/{symbol}/{interval}/{name}", tool="um_klines_monthly")
         return Fetched(parse_klines_zip(f.data), f.evidence)
 
-    async def um_klines_daily(self, symbol: str, interval: str, day: str) -> Fetched:
-        """One UTC day (``YYYY-MM-DD``) of USDT-M klines."""
+    async def um_klines_daily(self, symbol: str, interval: str, day: str, *, expect_404: bool = False) -> Fetched:
+        """One UTC day (``YYYY-MM-DD``) of USDT-M klines; 404 -> ``data_unavailable``. ``expect_404``: a missing day is
+        an expected answer (yesterday not published yet), not a health failure (as in ``um_metrics_daily``)."""
         _check(symbol, interval)
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
             raise ProviderError(self.name, "config", f"bad day {day!r}")
         name = f"{symbol}-{interval}-{day}.zip"
-        f = await self.http.get_bytes(f"/{UM_KLINES}/daily/klines/{symbol}/{interval}/{name}", tool="um_klines_daily")
+        f = await self.http.get_bytes(
+            f"/{UM_KLINES}/daily/klines/{symbol}/{interval}/{name}", tool="um_klines_daily", expect_404=expect_404
+        )
         return Fetched(parse_klines_zip(f.data), f.evidence)
 
     async def um_funding_monthly(self, symbol: str, year: int, month: int) -> Fetched:

@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -88,7 +89,11 @@ TAU_REG: dict[str, object] = {
     "tau_json_sha256": "babc2c420ae44295113cc7c727202f8ae92d79d99420104821cc9ca6f9083578",
 }
 # Filled after the 21-24.12 fold and committed before E1 (sha256 over test-day files; see test_digests()).
-E1_REG: dict[str, object] = {"test_book_digest": None, "test_k1m_digest": None, "registration_commit": "627f7c7c"}
+E1_REG: dict[str, object] = {
+    "test_book_digest": "3f4eb84dc5600bdf080fc6212f6d487a10ee687f646effa60f81095b857b7376",
+    "test_k1m_digest": "94fd7834c6e8f96e83083c149b552f612f1a5cd364de06b11976ee7b467a38fb",
+    "registration_commit": "cd4e37c8",  # last edit of the registration text (critic B 27.12, blocker 1); first was 627f7c7c
+}
 
 
 def log(msg: str) -> None:
@@ -109,6 +114,16 @@ def code_state() -> str:
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
     return head + ("+dirty" if dirty or untracked else "")
+
+
+LOADED_CODE = code_state()  # read once at import, when every CODE_FILES module is loaded (critic B re-review 3, item 8)
+_PINNED_CODE: str | None = None  # set by run_e from LOADED_CODE: the code this process actually loaded
+
+
+def code_stamp() -> str:
+    """The code state stamped on cached days and on the result: pinned at the start of an E run, so a commit that
+    lands in the shared clone mid-run cannot relabel days computed by the older code (critic B re-review 27.12, item 6)."""
+    return _PINNED_CODE or code_state()
 
 
 def iso(m: int) -> str:
@@ -176,7 +191,7 @@ def as_ohlc(bars: dict[int, list[float]]) -> tuple[ssf.Ohlc, sef.Bars1m]:
     return ssf.Ohlc(o, h, lo, c), sef.Bars1m(c, h, lo, q)
 
 
-def read_day_doc(p: Path) -> dict | None:
+def read_day_doc(p: Path, day: date | None = None) -> dict | None:
     """Cached per-day document of the current ``FACTORS_VERSION``, or None (absent, truncated or unreadable JSON, old
     version): the day is then computed again."""
     if not p.exists():
@@ -185,7 +200,13 @@ def read_day_doc(p: Path) -> dict | None:
         doc = json.loads(p.read_text())
     except (OSError, ValueError):
         return None
-    return doc if isinstance(doc, dict) and doc.get("version") == FACTORS_VERSION else None
+    if not isinstance(doc, dict) or doc.get("version") != FACTORS_VERSION:
+        return None
+    # Test and forward days must come from the current code (critic B 27.12, blocker 2): a restart after a code change
+    # without a version bump must not mix days of two code states. Train (tau) days were cached before this rule.
+    if day is not None and day >= TEST_FROM and doc.get("code") != code_stamp():
+        return None
+    return doc
 
 
 def archive_absent(e: Exception, d: date, today: date) -> bool:
@@ -202,7 +223,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
     from tradedesk.core.errors import ProviderError
 
     p = cache / "factors" / f"{d}.json"
-    doc = read_day_doc(p)
+    doc = read_day_doc(p, d)
     if doc is not None:
         return doc
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -211,7 +232,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
     except ProviderError as e:
         if not archive_absent(e, d, today or datetime.now(UTC).date()):
             raise
-        doc = {"day": str(d), "version": FACTORS_VERSION, "no_1m": f"{e.reason}: {e.detail}", "events": []}
+        doc = {"day": str(d), "version": FACTORS_VERSION, "no_1m": f"{e.reason}: {e.detail}", "events": [], "code": code_stamp()}
         v._atomic_write(p, json.dumps(doc))
         return doc
     ohlc, b1 = as_ohlc(bars)
@@ -227,7 +248,7 @@ async def day_record(rt, d: date, cache: Path, book_dir: Path, *, today: date | 
         rows, walls = book.inputs(e.minute)
         x = ssf.p5_factors(e.minute, e.side, b1, agg["um"][e.minute], agg["spot"][e.minute], rows, walls)
         out.append({"m": e.minute, "side": e.side, "x": x, "snap": ssf.snapshot_row(rows, e.minute), "reasons": ssf.missing_reasons(x)})
-    doc = {"day": str(d), "version": FACTORS_VERSION, "events": out, "book_files_bad": book.n_bad}
+    doc = {"day": str(d), "version": FACTORS_VERSION, "events": out, "book_files_bad": book.n_bad, "code": code_stamp()}
     v._atomic_write(p, json.dumps(doc))
     return doc
 
@@ -354,8 +375,11 @@ def e_gate(cache: Path, book_dir: Path) -> list[str]:
     """Everything that must hold before E1 / E2 opens (registration, "Що фіксується sha256 до E1")."""
     probs = [f"TAU_REG[{k!r}] is not committed yet" for k, x in TAU_REG.items() if x is None]
     probs += [f"E1_REG[{k!r}] is not committed yet" for k, x in E1_REG.items() if x is None]
-    if code_state().endswith("+dirty"):
-        probs.append("item-5 code differs from HEAD (commit it first; the run records the commit)")
+    if not re.fullmatch(r"[0-9a-f]{40}", LOADED_CODE) or code_state() != LOADED_CODE:
+        probs.append(
+            f"item-5 code differs from HEAD, is unknown, or changed since this process loaded it (loaded {LOADED_CODE}; "
+            "commit first and restart; the run records the commit)"
+        )
     if probs:
         return probs
     tp = cache / f"tau_{FREEZE}.json"
@@ -454,6 +478,8 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
     if probs:
         print(f"--{stage} refuses:\n  " + "\n  ".join(probs), file=sys.stderr)
         return 2
+    global _PINNED_CODE
+    _PINNED_CODE = LOADED_CODE
     out = cache / f"{stage}_{datetime.now(UTC).date()}.json"
     if any(cache.glob(f"{stage}_*.json")):
         print(f"--{stage} refuses: an {stage} output already exists in {cache} (the run is single)", file=sys.stderr)
@@ -483,7 +509,7 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
     if bad:
         print(f"--{stage} refuses: no 1m archive for {', '.join(bad)} (a data failure on an E day, not coverage)", file=sys.stderr)
         return 2
-    res: dict = {"stage": stage, "code": code_state(), "tau": TAU_REG, "coverage": coverage_counts(docs), "rows": {}}
+    res: dict = {"stage": stage, "code": code_stamp(), "tau": TAU_REG, "coverage": coverage_counts(docs), "rows": {}}
     if fwd:
         res["forward_digest"] = v.book_digest(book_dir, [str(d) for d in fwd])[0]
     trades_by: dict[str, list] = {}
@@ -532,6 +558,9 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
         }
         for d, r in trades_by["main"]
     ]
+    if code_state() != _PINNED_CODE:
+        print(f"--{stage} refuses to write: the code changed during the run ({_PINNED_CODE} -> {code_state()})", file=sys.stderr)
+        return 2
     v._atomic_write(out, json.dumps(res, indent=1, default=str))
     for name, row in res["rows"].items():
         c = row["ci"]

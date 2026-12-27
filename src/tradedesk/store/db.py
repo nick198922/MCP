@@ -564,6 +564,61 @@ class Store:
         cur = await self.conn.execute("SELECT * FROM margin_borrow_snapshot WHERE ts = ? ORDER BY asset", (found[0],))
         return [dict(r) for r in await cur.fetchall()]
 
+    MARGIN_SIGNAL_FILLED = ("entry_px", "entry_px_ts", "px_1d", "px_3d", "px_7d", "ret_1d", "ret_3d", "ret_7d")
+
+    async def insert_margin_signal_events(self, snapshot_ts: int, entry_ts: int, events: list[dict[str, Any]], missing: str) -> int:
+        """Scanner events of one snapshot (analytics/margin_borrow.signal_events), prices still empty. Idempotent per
+        (asset, snapshot_ts): a repeat writes nothing (returns the rows actually inserted)."""
+        payload = [(e["asset"], snapshot_ts, entry_ts, e["borrow_usd"], e["repay_usd"], e["net_usd"], e["ratio"], missing) for e in events]
+        if not payload:
+            return 0
+        async with self._write():
+            before = self.conn.total_changes
+            await self.conn.executemany(
+                "INSERT OR IGNORE INTO margin_signal_event (asset, snapshot_ts, entry_ts, borrow_usd, repay_usd, net_usd, ratio, missing) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                payload,
+            )
+        return self.conn.total_changes - before
+
+    async def margin_signal_last_ts(self) -> tuple[dict[str, int], int]:
+        """(asset -> snapshot ts of its latest stored scanner event, for the 24 h dedup; the number of rows left out).
+        Only integer snapshot_ts count: MAX over mixed types would return another writer's text."""
+        cur = await self.conn.execute(
+            "SELECT asset, MAX(CASE WHEN typeof(snapshot_ts) = 'integer' THEN snapshot_ts END), "
+            "SUM(typeof(snapshot_ts) <> 'integer' OR typeof(asset) <> 'text') FROM margin_signal_event GROUP BY asset"
+        )
+        last, bad = {}, 0
+        for asset, ts, n_bad in await cur.fetchall():
+            bad += n_bad
+            if isinstance(asset, str) and isinstance(ts, int):
+                last[asset] = ts
+        return last, bad
+
+    async def margin_signal_pending(self) -> list[dict[str, Any]]:
+        """Scanner events with a price still to fetch (done = 0), oldest entry first."""
+        cur = await self.conn.execute("SELECT * FROM margin_signal_event WHERE done = 0 ORDER BY entry_ts, asset")
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def update_margin_signal(self, asset: str, snapshot_ts: int, values: dict[str, Any], missing: str, done: bool) -> None:
+        """Fill prices / results of one event (only the MARGIN_SIGNAL_FILLED columns), its `missing` JSON and `done`."""
+        cols = [c for c in self.MARGIN_SIGNAL_FILLED if c in values]
+        sets = "".join(f"{c} = ?, " for c in cols)
+        async with self._write():
+            await self.conn.execute(
+                f"UPDATE margin_signal_event SET {sets}missing = ?, done = ? WHERE asset = ? AND snapshot_ts = ?",
+                (*(values[c] for c in cols), missing, int(done), asset, snapshot_ts),
+            )
+
+    async def margin_signal_events(self, since_ts: int, asset: str | None = None) -> list[dict[str, Any]]:
+        """Scanner events with entry_ts >= ``since_ts`` (optionally one ``asset``), newest first."""
+        sql, args = "SELECT * FROM margin_signal_event WHERE entry_ts >= ?", [since_ts]
+        if asset is not None:
+            sql += " AND asset = ?"
+            args.append(asset)
+        cur = await self.conn.execute(sql + " ORDER BY entry_ts DESC, net_usd DESC", args)
+        return [dict(r) for r in await cur.fetchall()]
+
     PM_CPI_COLUMNS = (
         "created_ts updated_ts status late cf_tries cf_fetches cf_fetch_ts cf_year_ts cf_month_ts cf_year_sha cf_month_sha "
         "cf_year_ref cf_month_ref cf_stamp_year cf_stamp_month cf_last_day_year cf_last_day_month cf_fresh target "

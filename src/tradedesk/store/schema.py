@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 49
 
 # Each migration is a list of SQL statements executed in a single transaction.
 # `PRAGMA user_version` is bumped by Store.init() inside the same explicit transaction,
@@ -1204,5 +1204,37 @@ MIGRATIONS: dict[int, list[str]] = {
             PRIMARY KEY (ts, asset)
         ) WITHOUT ROWID
         """,
+    ],
+    49: [
+        # Live scanner events of Binance margin borrow (collector/margin_signal.py; card IDEA-20261227-savage-margin-shorts,
+        # item 4): an alt of a stored margin_borrow_snapshot with borrow : repay >= 3 and net borrow >= $100k over the
+        # trailing 24 h (analytics/margin_borrow.signal_events), at most one per asset per 24 h. Prices are Binance spot
+        # <asset>/USDT 1m bar opens: at the first minute beginning after the scanner's tick (entry: never a price from
+        # before the decision) and 1 / 3 / 7 days after that minute. ret_* = result of a short
+        # as a decimal fraction of the entry notional after a 0.07 % taker fee per side; borrow interest is NOT in it (no
+        # live source: `missing` says so in every row). Nothing here trades. A few rows a day; never pruned.
+        """
+        CREATE TABLE IF NOT EXISTS margin_signal_event (
+            asset TEXT NOT NULL,                   -- Binance margin asset (cleaned untrusted text)
+            snapshot_ts INTEGER NOT NULL,          -- margin_borrow_snapshot.ts that fired (end of the 24 h window)
+            entry_ts INTEGER NOT NULL,             -- unix s when the scanner saw it; entry = open of the NEXT minute
+            borrow_usd REAL NOT NULL,              -- the snapshot's 24 h borrow / repay / borrow - repay, USDT
+            repay_usd REAL NOT NULL,
+            net_usd REAL NOT NULL,
+            ratio REAL,                            -- borrow / repay; NULL = nothing repaid
+            entry_px REAL,                         -- USDT; NULL until fetched (or given up: see missing)
+            entry_px_ts INTEGER,                   -- unix s of the 1m bar whose open is entry_px
+            px_1d REAL,                            -- 1m bar opens at the entry bar's minute + 1 / 3 / 7 days
+            px_3d REAL,
+            px_7d REAL,
+            ret_1d REAL,                           -- short result after taker fees, decimal (0.02 = +2 %)
+            ret_3d REAL,
+            ret_7d REAL,
+            missing TEXT NOT NULL DEFAULT '{}',    -- JSON {field: reason} of what is not and will not be filled
+            done INTEGER NOT NULL DEFAULT 0,       -- 1 = every price filled or given up: no more requests
+            PRIMARY KEY (asset, snapshot_ts)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS margin_signal_event_pending ON margin_signal_event (done, entry_ts)",
     ],
 }

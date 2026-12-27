@@ -1,23 +1,73 @@
-"""Binance margin borrow / repay flows (live snapshot, compared with the collector's history)."""
+"""Binance margin borrow / repay flows (live snapshot, compared with the collector's history) and the live scanner's
+stored events with the short's later result (collector/margin_signal.py)."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
-from ..analytics.margin_borrow import HIDDEN, parse_snapshot, scan, usd_volumes
+from ..analytics.margin_borrow import (
+    HIDDEN,
+    SIGNAL_DEDUP_HOURS,
+    SIGNAL_HORIZONS_DAYS,
+    SIGNAL_MIN_NET_USD,
+    SIGNAL_MIN_RATIO,
+    SIGNAL_STRONG_NET_USD,
+    SIGNAL_TAKER_FEE,
+    parse_snapshot,
+    scan,
+    usd_volumes,
+)
 from ..core.envelope import Builder
 from ..runtime import Runtime
-from ._util import READ_ONLY, STORE_ERRORS, drop_corrupt_rows, r, reject_nonfinite, store_ready
+from ._util import READ_ONLY, STORE_ERRORS, drop_corrupt_rows, r, reject_nonfinite, store_failed, store_num, store_ready
 
 PROVIDER = "binance_spot:web"
 STALE_MINUTES = 30  # Binance recomputes every 5 min
 MAX_TOLERANCE_S = 3600
 ROUNDING = {"borrow_repay_ratio": 3, "borrow_to_volume": 4, "borrow_change": 4}  # every other number: whole USD
+EVENT_PRICES = ("entry_px", "px_1d", "px_3d", "px_7d")
+EVENT_RETURNS = tuple(f"ret_{h}d" for h in SIGNAL_HORIZONS_DAYS)
+
+
+def _iso(ts: Any) -> str | None:
+    """Unix seconds as ISO UTC; None for a value no datetime holds (another writer's garbage)."""
+    try:
+        return datetime.fromtimestamp(int(ts), UTC).isoformat()
+    except (OverflowError, OSError, ValueError, TypeError):
+        return None
+
+
+def _event_missing(cell: Any) -> dict[str, str]:
+    """The stored `missing` JSON as {field: reason}; anything else as {}."""
+    try:
+        v = json.loads(cell) if isinstance(cell, str) else None
+    except (ValueError, RecursionError):
+        v = None
+    return {str(k)[:40]: x[:300] for k, x in v.items() if isinstance(x, str)} if isinstance(v, dict) else {}
+
+
+def _event_row(e: dict[str, Any]) -> dict[str, Any]:
+    net = float(e["net_usd"])
+    return {
+        "asset": str(e["asset"]),
+        "snapshot_time": _iso(e["snapshot_ts"]),
+        "entry_time": _iso(e["entry_ts"]),
+        "borrow_usd": r(e["borrow_usd"], 0),
+        "repay_usd": r(e["repay_usd"], 0),
+        "net_usd": r(net, 0),
+        "borrow_repay_ratio": r(e["ratio"], 3),
+        "strong": net >= SIGNAL_STRONG_NET_USD,
+        **{k: store_num(e[k]) for k in EVENT_PRICES},
+        **{k: r(e[k], 4) for k in EVENT_RETURNS},
+        "done": e["done"] == 1,
+        "missing": _event_missing(e["missing"]),
+    }
 
 
 async def _previous(b: Builder, rt: Runtime, ts: int, hours: int) -> tuple[int, dict[str, dict[str, Any]]] | None:
@@ -145,5 +195,99 @@ def register(server: MCPServer, rt: Runtime) -> None:
                 "returned": len(shown),
                 "compared_with": compared,
                 "rows": shown,
+            }
+        )
+
+    @server.tool(
+        annotations=READ_ONLY,
+        description=(
+            "Events of the live margin-borrow scanner (collector job margin_signal, hourly snapshots of Binance margin "
+            "borrowing since 2026-12-07) with the result a SHORT of the coin would have had. Rule: an alt (no majors or "
+            f"stablecoins) whose trailing-24 h borrow is >= {SIGNAL_MIN_RATIO:g} x its repay and borrow - repay >= "
+            f"${SIGNAL_MIN_NET_USD:,.0f}; strong = net >= ${SIGNAL_STRONG_NET_USD:,.0f}; at most one event per coin per "
+            f"{SIGNAL_DEDUP_HOURS} h. This is a trader's (Savage) filter, NOT a tested signal: no backtest exists, the forward "
+            "sample is small, there is no control group, and borrowing is also done for hedges, transfers and arbitrage. "
+            "Prices: Binance spot <coin>/USDT 1m bar opens; entry at the open of the first minute that begins after the "
+            "scanner saw the event (entry_time; never a price from before the decision), exits 1 / 3 / 7 days after that "
+            "entry minute (null until due). ret_1d / ret_3d / ret_7d: short result as a decimal fraction of the entry notional "
+            f"(0.02 = +2 %, positive = the price fell) after a {SIGNAL_TAKER_FEE:.2%} taker fee per side; margin borrow "
+            "INTEREST IS NOT INCLUDED (no live rate source; alts can cost tens of % a year, ~0.1-0.4 % over 1-3 days), so "
+            "real results are lower. `missing` per event names what is not and will not be filled and why. summary: count "
+            "and mean of each ret over all matching events of the window (not only the returned rows), and n_given_up = "
+            "events with an entry whose exit at that horizon was given up (delisting, halt): those are NOT in the mean, "
+            "which biases it. Times UTC. Nothing here trades."
+        ),
+    )
+    async def margin_borrow_events(
+        days: Annotated[int, Field(ge=1, le=365, description="Events whose entry is within this many days back.")] = 30,
+        asset: Annotated[
+            str | None, Field(max_length=40, description="Only this Binance margin asset, e.g. 'GALA' (case-insensitive).")
+        ] = None,
+        strong_only: Annotated[bool, Field(description=f"Only events with net borrow >= ${SIGNAL_STRONG_NET_USD:,.0f}.")] = False,
+        limit: Annotated[int, Field(ge=1, le=500, description="Max events returned, newest first.")] = 50,
+    ) -> dict[str, Any]:
+        b = Builder()
+        if not await store_ready(b, rt, "the margin-borrow scanner events"):
+            return b.build(None, ok=False)
+        name = (asset.strip().upper() or None) if asset is not None else None
+        since = int(rt.now().timestamp()) - days * 86_400
+        try:
+            rows = await rt.store.margin_signal_events(since, name)
+        except STORE_ERRORS as e:
+            return store_failed(b, e)
+        rows = drop_corrupt_rows(
+            b,
+            rows,
+            "margin_signal_event",
+            ("ratio", "entry_px_ts", *EVENT_PRICES, *EVENT_RETURNS),
+            required=("snapshot_ts", "entry_ts", "borrow_usd", "repay_usd", "net_usd"),
+            key="snapshot_ts",
+        )
+        if strong_only:
+            rows = [e for e in rows if float(e["net_usd"]) >= SIGNAL_STRONG_NET_USD]
+        summary = {}
+        traded = [_event_missing(e["missing"]) for e in rows if e["entry_px"] is not None]
+        for h, k in zip(SIGNAL_HORIZONS_DAYS, EVENT_RETURNS, strict=True):
+            vals = [float(e[k]) for e in rows if e[k] is not None]
+            summary[f"{h}d"] = {
+                "n": len(vals),
+                "mean_ret": r(sum(vals) / len(vals), 4) if vals else None,
+                "n_given_up": sum(f"px_{h}d" in m for m in traded),
+            }
+        given_up = {h: s["n_given_up"] for h, s in summary.items() if s["n_given_up"]}
+        if given_up:
+            shown = ", ".join(f"{h}: {n}" for h, n in given_up.items())
+            b.warn(
+                f"Exits given up after an entry ({shown}; delisting, trading halt, no bar) are left out of mean_ret. For a "
+                "short such an exit is more likely a large win or a forced close of the loan than a neutral one, so the "
+                "means are biased: see each event's `missing`."
+            )
+        b.warn(
+            "A trader's filter, not a tested signal: no backtest, small forward sample, no control group of random alts "
+            "(the forward verdict is card item 5, at >= 100 events). Means here are not an edge estimate."
+        )
+        b.warn(
+            f"ret_* are after a {SIGNAL_TAKER_FEE:.2%} taker fee per side only: margin borrow interest is not included "
+            "(no live Binance rate source), so a real short earns less."
+        )
+        if not rows:
+            b.warn(
+                "No scanner event in the window: no alt passed the rule, or the job margin_signal is off "
+                "(TRADEDESK_COLLECT_MARGIN_SIGNAL_ENABLED=1; it needs the margin_borrow job too)."
+            )
+        return b.build(
+            {
+                "rule": {
+                    "min_borrow_repay_ratio": SIGNAL_MIN_RATIO,
+                    "min_net_usd": SIGNAL_MIN_NET_USD,
+                    "strong_net_usd": SIGNAL_STRONG_NET_USD,
+                    "dedup_hours": SIGNAL_DEDUP_HOURS,
+                    "taker_fee_per_side": SIGNAL_TAKER_FEE,
+                },
+                "days": days,
+                "matched": len(rows),
+                "returned": min(len(rows), limit),
+                "summary": summary,
+                "events": [_event_row(e) for e in rows[:limit]],
             }
         )

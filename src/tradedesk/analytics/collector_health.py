@@ -212,6 +212,8 @@ SPECS: tuple[Spec, ...] = (
 NOT_CHECKED: dict[str, str] = {
     "TRADEDESK_ASSISTANT_PAPER_ENABLED": "event-driven: a paper trade is booked only on a trigger, no cadence",
     "TRADEDESK_PAPER_PLAN_RESOLVE_ENABLED": "scores stored plans; writes nothing in an hour without a resolution",
+    "TRADEDESK_COLLECT_MARGIN_SIGNAL_ENABLED": "event-driven: a margin_signal_event row only when an alt passes the "
+    "scanner rule; its input, margin_borrow_snapshot, has its own Spec",
 }
 
 

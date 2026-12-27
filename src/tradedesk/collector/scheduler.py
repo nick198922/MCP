@@ -956,6 +956,10 @@ def build_default_scheduler(rt: "Runtime") -> Scheduler | None:
         from .margin_borrow import collect_margin_borrow  # noqa: PLC0415
 
         jobs.append(PeriodicJob(name="margin_borrow", period_seconds=s.collect_margin_borrow_seconds, fn=collect_margin_borrow))
+    if s.collect_margin_signal_enabled:
+        from .margin_signal import collect_margin_signal  # noqa: PLC0415
+
+        jobs.append(PeriodicJob(name="margin_signal", period_seconds=s.collect_margin_signal_seconds, fn=collect_margin_signal))
     if s.collect_flow_snapshot_enabled:
         from .flow_snapshot import collect_flow_snapshot  # noqa: PLC0415
 

@@ -3,7 +3,8 @@ IDEA-20261030-demo-setups-depth, item «S16 — скільки незалежн�
 
 Reads ``demo_trade`` read-only; no network. Stages:
   smoke  row counts by status / side / timeframe, closed with R, gold rows, time-unit check (no overlaps, clusters, R)
-  run    the registered tables: concurrent counts, peaks (15.12 check), clusters, R per trade vs per cluster, ICC,
+  run    the same sample counters in the header (statuses, other statuses, closed without finite R, gold rows),
+         then the registered tables: concurrent counts, peaks (15.12 check), clusters, R per trade vs per cluster, ICC,
          within-cluster pair correlation, effective n and the registered reading. Full text also goes to --out.
 
     uv run python scripts/verify_s16_independent_bets.py --stage smoke
@@ -52,14 +53,32 @@ def _f(x: float | None, nd: int = 3, sign: bool = True) -> str:
     return f"{x:+.{nd}f}" if sign else f"{x:.{nd}f}"
 
 
-def smoke_lines(trades: list[dict[str, Any]], now_ms: int) -> list[str]:
-    seen = [t for t in trades if (cb._num(t.get("opened_ts")) or cb._num(t.get("signal_ts")) or 0) <= now_ms]
-    by = Counter((str(t.get("status")), str(t.get("side")), str(t.get("timeframe"))) for t in seen)
-    out = ["статус | бік | таймфрейм | рядків"]
-    out += [f"{s} | {sd} | {tf} | {k}" for (s, sd, tf), k in sorted(by.items())]
+def _seen(trades: list[dict[str, Any]], now_ms: int) -> list[dict[str, Any]]:
+    return [t for t in trades if (cb._num(t.get("opened_ts")) or cb._num(t.get("signal_ts")) or 0) <= now_ms]
+
+
+def counter_lines(trades: list[dict[str, Any]], now_ms: int) -> list[str]:
+    """Sample counters printed by both stages, so a run report does not lean on a smoke taken at another moment."""
+    seen = _seen(trades, now_ms)
+    st = Counter(str(t.get("status")) for t in seen)
     gold = sum(1 for t in seen if cb.is_gold(t.get("symbol")))
     pos = cb.positions(trades, now_ms, setup=SETUP)
     closed = [p for p in pos if p["closed"]]
+    with_r = sum(1 for p in closed if p["r"] is not None)
+    return [
+        "рядків за статусом (≤ now): " + (", ".join(f"{s} {k}" for s, k in sorted(st.items())) or "—"),
+        f"позицій (open/closed, opened_ts ≤ now, без золота) {len(pos)}; із них закритих {len(closed)}, "
+        f"закритих із R {with_r}, закритих без скінченного R {len(closed) - with_r}, відкритих на зрізі {len(pos) - len(closed)}",
+        f"не позиції (інші статуси) {sum(1 for t in seen if t.get('status') not in cb.POSITION_STATUSES)}; золотих рядків {gold}",
+    ]
+
+
+def smoke_lines(trades: list[dict[str, Any]], now_ms: int) -> list[str]:
+    seen = _seen(trades, now_ms)
+    by = Counter((str(t.get("status")), str(t.get("side")), str(t.get("timeframe"))) for t in seen)
+    out = ["статус | бік | таймфрейм | рядків"]
+    out += [f"{s} | {sd} | {tf} | {k}" for (s, sd, tf), k in sorted(by.items())]
+    pos = cb.positions(trades, now_ms, setup=SETUP)
     bad_units = [
         t.get("link_id")
         for t in seen
@@ -67,12 +86,8 @@ def smoke_lines(trades: list[dict[str, Any]], now_ms: int) -> list[str]:
         and any((v := cb._num(t.get(k))) is not None and v < MS_2026 for k in ("opened_ts", "closed_ts", "signal_ts"))
     ]
     inverted = [p["link_id"] for p in pos if p["closed"] and p["end"] <= p["open"]]
-    out += [
-        f"позицій (open/closed, opened_ts ≤ now, без золота) {len(pos)}; із них закритих {len(closed)}, "
-        f"закритих із R {sum(1 for p in closed if p['r'] is not None)}, відкритих на зрізі {len(pos) - len(closed)}",
-        f"не позиції (інші статуси) {sum(1 for t in seen if t.get('status') not in cb.POSITION_STATUSES)}; золотих рядків {gold}",
-        f"одиниці часу: рядків із часом < 2026-01-01 у мс {len(bad_units)}; закритих з кінцем ≤ відкриття {len(inverted)}",
-    ]
+    out += counter_lines(trades, now_ms)
+    out.append(f"одиниці часу: рядків із часом < 2026-01-01 у мс {len(bad_units)}; закритих з кінцем ≤ відкриття {len(inverted)}")
     return out
 
 
@@ -150,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         lines = head + smoke_lines(trades, now_ms)
     else:
         pos = cb.positions(trades, now_ms, setup=SETUP)
-        lines = head + run_lines(pos, now_ms)
+        lines = head + counter_lines(trades, now_ms) + [""] + run_lines(pos, now_ms)
         gold = cb.positions(trades, now_ms, setup=SETUP, gold=True)
         if len(gold) != len(pos):
             lines += ["", "E. Із золотом"] + [x for side in (None, "short", "long") for x in side_block(gold, side)]

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
 import math
 import sqlite3
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,22 +17,60 @@ from conftest import FakeEx
 from test_server import call
 from tradedesk.analytics import liq_map_model as lm
 from tradedesk.config import Settings
-from tradedesk.providers.binance_vision import parse_metrics_zip
 from tradedesk.runtime import Runtime
 from tradedesk.server import build_server
 from tradedesk.store.db import Store
 
-FIXTURE = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2025-10-10_2100-2135_2026-10-24.zip"
+# Real BTCUSDT 2025-10-10 rows 18:00-23:55 UTC of both archive versions (first version downloaded 2026-10-24, reissued
+# 2026-12-22) and the 1m closes of that day, served as archive zips below.
+REISSUE_FIX = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2025-10-10_18-24_old-vs-reissued_2026-12-24.json"
 DAY_PATH = "/data/futures/um/daily/metrics/BTCUSDT/BTCUSDT-metrics-2025-10-10.zip"
-RUN_TS = 1_760_131_000  # 2025-10-10 21:16:40 UTC, a collector run 23 min before the map time
-AT_TS = 1_760_132_400  # last snapshot of the fixture: created 21:35, observed 21:40
+K1M_PATH = "/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2025-10-10.zip"
+RUN_TS = 1_760_131_000  # 2025-10-10 21:16:40 UTC, a collector run 2 h 38 min before the map time
+AT_TS = 1_760_140_500  # last snapshot of the reissued file: created 23:55, observed 23:55 (stamp lag 0)
+AT_TS_OLD = 1_760_140_800  # last snapshot of the first-version file: created 23:55, observed 24:00 (stamp lag 5 min)
+POINTS = 72
 
 
-def _archive(seen: list[str]):
+def _zip(name: str, text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(name, text)
+    return buf.getvalue()
+
+
+def _metrics_rows(version: str) -> list[list[float]]:
+    return json.loads(REISSUE_FIX.read_text())[f"metrics_{version}"]
+
+
+def _metrics_zip(version: str, shift_ms: int = 0) -> bytes:
+    """``shift_ms`` moves every stamp (e.g. -86 400 000: the same real rows served as the day before)."""
+    lines = ["create_time,symbol,sum_open_interest,sum_open_interest_value"]
+    for t, oi, val in _metrics_rows(version):
+        stamp = datetime.fromtimestamp((t + shift_ms) / 1000, UTC).strftime("%Y-%m-%d %H:%M:%S")
+        lines.append(f"{stamp},BTCUSDT,{oi!r},{val!r}")
+    return _zip("BTCUSDT-metrics-2025-10-10.csv", "\n".join(lines) + "\n")
+
+
+def _k1m_zip(shift_ms: int = 0) -> bytes:
+    # The fixture keeps [open_ms, close]; open / high / low repeat the close (stamp_lag reads closes only).
+    rows = json.loads(REISSUE_FIX.read_text())["k1m"]
+    lines = []
+    for t, c in rows:
+        t = int(t) + shift_ms
+        lines.append(f"{t},{c!r},{c!r},{c!r},{c!r},1.0,{t + 59_999},{c!r},1,0,0,0")
+    return _zip("BTCUSDT-1m-2025-10-10.csv", "\n".join(lines) + "\n")
+
+
+def _archive(seen: list[str], version: str = "reissued", k1m: int = 200):
+    blobs = {DAY_PATH: _metrics_zip(version), K1M_PATH: _k1m_zip()}
+
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append(req.url.path)
-        if req.url.path == DAY_PATH:
-            return httpx.Response(200, content=FIXTURE.read_bytes())
+        if req.url.path == K1M_PATH and k1m != 200:
+            return httpx.Response(k1m, text="maintenance")
+        if req.url.path in blobs:
+            return httpx.Response(200, content=blobs[req.url.path])
         return httpx.Response(404, text="<Error><Code>NoSuchKey</Code></Error>")
 
     return handler
@@ -79,23 +120,24 @@ async def test_happy_path_model_on_real_sample_and_hyperliquid_from_the_store(mi
     env = await call(srv, "liquidation_map", coin="btc", date_utc="2025-10-10", lookback_days=1)
     await rt.aclose()
     assert env["ok"] is True and env["missing"] == [], env["missing"]
-    assert seen == [DAY_PATH]
+    assert seen == [DAY_PATH, K1M_PATH]
     d = env["data"]
     assert d["coin"] == "BTC" and d["symbol"] == "BTCUSDT" and d["date"] == "2025-10-10" and d["days_loaded"] == 1
-    assert d["at_ts"] == AT_TS
-    ts, oi, px = lm.series_from_metrics(parse_metrics_zip(FIXTURE.read_bytes()))
+    # the reissued file's own stamp lag (0) times its rows: the first-version rule would put at_ts 5 min later
+    rows = _metrics_rows("reissued")
+    ts, oi, px = lm.series_from_metrics(rows, lag_ms=0)
+    assert d["at_ts"] == AT_TS == int(ts[-1]) and lm.series_from_metrics(rows)[0][-1] == AT_TS + 300
     expect = lm.model_map(ts, oi, px, now=AT_TS)
     assert d["price"] == pytest.approx(px[-1], abs=0.01)
     m = d["model"]
-    assert m["points"] == 8 and m["start_ts"] == int(ts[0])
+    assert m["points"] == POINTS and m["start_ts"] == int(ts[0])
     assert m["total_long_usd"] == pytest.approx(expect["total_long_usd"], abs=1)
     assert m["total_short_usd"] == pytest.approx(expect["total_short_usd"], abs=1)
     assert [x["k"] for x in m["bins"]] == [x["k"] for x in expect["bins"]]
-    l10 = lm.liq_price(px[2], 10.0, "long")  # the 10x longs opened at 21:15 survive the 21:20 drop
-    assert any(x["lo"] <= l10 < x["hi"] and x["long_usd"] > 0 for x in m["bins"])
+    assert [x["long_usd"] for x in m["bins"]] == pytest.approx([x["long_usd"] for x in expect["bins"]], abs=1)
     assert m["top"] and m["top"][0]["long_usd"] + m["top"][0]["short_usd"] == max(x["long_usd"] + x["short_usd"] for x in m["bins"])
     assert m["leverage_weights"] == {"5x": 0.15, "10x": 0.25, "25x": 0.35, "50x": 0.15, "100x": 0.1}
-    assert m["untracked_share"] > 0.99
+    assert m["untracked_share"] == pytest.approx(expect["untracked_share"], abs=1e-4)
     # Hyperliquid: `a`'s day-old long and `b`'s new short, binned on the model's price; `gone` was not polled at the run
     h = d["hyperliquid"]
     assert h["run_ts"] == RUN_TS and h["accounts"] == 2 and h["intended"] == 2 and h["positions"] == 2
@@ -108,8 +150,168 @@ async def test_happy_path_model_on_real_sample_and_hyperliquid_from_the_store(mi
     text = " ".join(env["warnings"])
     assert "Modelled, not observed" in text and "not calibrated" in text and "Binance USD-M only" in text
     assert "small part of Hyperliquid" in text
-    assert [(e["provider"], e["args"]) for e in env["evidence"]] == [("binance_vision", {"symbol": "BTCUSDT", "day": "2025-10-10"})]
+    day_args = {"symbol": "BTCUSDT", "day": "2025-10-10"}
+    assert [(e["provider"], e["tool"], e["args"]) for e in env["evidence"]] == [
+        ("binance_vision", "um_metrics_daily", day_args),
+        ("binance_vision", "um_klines_daily", day_args),
+    ]
     assert not any("did not answer" in w for w in env["warnings"])
+
+
+async def test_each_file_is_timed_by_its_own_stamp_lag():
+    """Item 625: the first-version file (lag 5 min) and the reissued one (lag 0) of the same day hold the same snapshots
+    stamped 5 min apart. Each timed by its own measured lag, the map time is the observation time of its last row, and
+    on the common times the two series carry the same OI (the bug: the first-version rule put every reissued row 5 min
+    late, so at_ts / start_ts of new days were 5 min late)."""
+    out = {}
+    for version in ("old", "reissued"):
+        rt = _rt(_archive([], version))
+        srv, _ = build_server(rt)
+        out[version] = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
+        await rt.aclose()
+    old, new = out["old"]["data"], out["reissued"]["data"]
+    assert out["old"]["ok"] and out["reissued"]["ok"]
+    assert old["at_ts"] == AT_TS_OLD and new["at_ts"] == AT_TS
+    assert old["model"]["start_ts"] == 1_760_119_500 and new["model"]["start_ts"] == 1_760_119_200  # 18:05 vs 18:00
+    ts_o, oi_o, _ = lm.series_from_metrics(_metrics_rows("old"), lag_ms=300_000)
+    ts_n, oi_n, _ = lm.series_from_metrics(_metrics_rows("reissued"), lag_ms=0)
+    a, b = dict(zip(ts_o, oi_o, strict=True)), dict(zip(ts_n, oi_n, strict=True))
+    common = sorted(set(a) & set(b))
+    assert len(common) == POINTS - 1 and sum(a[t] == b[t] for t in common) / len(common) > 0.95
+
+
+DAY = 86_400_000
+DAY9_PATH = DAY_PATH.replace("10-10", "10-09")
+K1M9_PATH = K1M_PATH.replace("10-10", "10-09")
+
+
+def _utc(s: str) -> int:
+    return int(datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp())
+
+
+@pytest.mark.parametrize(
+    ("day9", "day10", "start_ts", "at_ts"),
+    [
+        # 2025-10-09 first version (created 18:00, observed 18:05), 2025-10-10 reissued (last row observed 23:55)
+        ("old", "reissued", "2025-10-09 18:05", "2025-10-10 23:55"),
+        # the reverse pair: 2025-10-09 reissued (observed 18:00), 2025-10-10 first version (last row observed 24:00)
+        ("reissued", "old", "2025-10-09 18:00", "2025-10-11 00:00"),
+    ],
+)
+async def test_two_archive_versions_in_one_call_are_each_timed_by_their_own_lag(day9, day10, start_ts, at_ts):
+    """Review 2026-12-27 finding 2: days of different archive versions in one lookback. The real rows and 1m closes are
+    served once as 2025-10-10 and once shifted back a day as 2025-10-09; if every day were timed by one file's lag (the
+    last, say), start_ts or at_ts would be 5 min off."""
+    blobs = {
+        DAY9_PATH: _metrics_zip(day9, -DAY),
+        K1M9_PATH: _k1m_zip(-DAY),
+        DAY_PATH: _metrics_zip(day10),
+        K1M_PATH: _k1m_zip(),
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=blobs[req.url.path]) if req.url.path in blobs else httpx.Response(404)
+
+    rt = _rt(handler)
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=2)
+    await rt.aclose()
+    assert env["ok"] is True and [m["field"] for m in env["missing"]] == ["store"], env["missing"]  # db_path "": no store
+    d = env["data"]
+    assert d["days_loaded"] == 2 and d["model"]["start_ts"] == _utc(start_ts) and d["at_ts"] == _utc(at_ts)
+    assert _utc(at_ts) in (AT_TS, AT_TS_OLD) and d["model"]["points"] == 2 * POINTS
+
+
+async def test_klines_404_is_missing_but_not_a_health_failure():
+    """Review 2026-12-27 finding 1: yesterday's metrics can be out before its 1m klines. The klines 404 stays in
+    `missing`, but is not a binance_vision failure in system_health (as for metrics, review 2026-12-11 finding 5);
+    a klines 503 still is (test_klines_failure_leaves_the_day_out_and_never_raises)."""
+    seen: list[str] = []
+    rt = _rt(_archive(seen, k1m=404))
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
+    await rt.aclose()
+    assert env["ok"] is False and env["data"] is None
+    assert [(m["field"], m["provider"], m["reason"]) for m in env["missing"]] == [
+        ("klines_1m", "binance_vision", "data_unavailable"),
+        ("model", "binance_vision", "data_unavailable"),
+    ]
+    assert seen == [DAY_PATH, K1M_PATH]  # no retry of the 404
+    h = rt.health.snapshot()["providers"]["binance_vision"]
+    assert (h["calls"], h["failures"], h["consecutive_failures"], h["status"]) == (2, 0, 0, "ok")
+
+
+@pytest.mark.parametrize("bad_row", ["1760054400000,,,,,,,,,,,", "1760054400000,abc,1,1,1,1,0,1,1,0,0,0"])
+async def test_malformed_klines_row_is_missing_not_an_exception(bad_row):
+    """Review 2026-12-27-2 blocker: a bad price field in the 1m klines csv must be a ProviderError (-> `missing`)."""
+    blobs = {DAY_PATH: _metrics_zip("reissued"), K1M_PATH: _zip("k.csv", bad_row + "\n")}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=blobs[req.url.path]) if req.url.path in blobs else httpx.Response(404)
+
+    rt = _rt(handler)
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
+    await rt.aclose()
+    assert env["ok"] is False and env["data"] is None
+    assert ("klines_1m", "binance_vision", "backend_error") in [(m["field"], m["provider"], m["reason"]) for m in env["missing"]]
+
+
+async def test_klines_failure_leaves_the_day_out_and_never_raises():
+    seen: list[str] = []
+    rt = _rt(_archive(seen, k1m=503))
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
+    await rt.aclose()
+    assert env["ok"] is False and env["data"] is None
+    assert [(m["field"], m["provider"], m["reason"]) for m in env["missing"]] == [
+        ("klines_1m", "binance_vision", "backend_error"),
+        ("model", "binance_vision", "data_unavailable"),
+    ]
+    assert "1 day(s) 2025-10-10" in env["missing"][0]["detail"] and "1m klines unavailable" in env["missing"][1]["detail"]
+    assert K1M_PATH in seen
+    assert rt.health.snapshot()["providers"]["binance_vision"]["failures"] == 1  # a 503, unlike a 404, is a failure
+
+
+async def test_earlier_day_without_klines_is_left_out_but_the_map_is_built():
+    """A lookback day whose 1m klines fail is left out (named in `missing`); the map at the end of the last day stays."""
+    day9 = DAY_PATH.replace("10-10", "10-09")
+    blobs = {DAY_PATH: _metrics_zip("reissued"), day9: _metrics_zip("reissued"), K1M_PATH: _k1m_zip()}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path in blobs:
+            return httpx.Response(200, content=blobs[req.url.path])
+        return httpx.Response(503, text="maintenance")  # the 2025-10-09 klines
+
+    rt = _rt(handler)
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=2)
+    await rt.aclose()
+    assert env["ok"] is True and env["data"]["days_loaded"] == 1 and env["data"]["at_ts"] == AT_TS
+    miss = {m["field"]: m for m in env["missing"]}
+    assert "1 day(s) 2025-10-09" in miss["klines_1m"]["detail"] and "model" not in miss
+    assert any("1 of 2 archive days are missing" in w for w in env["warnings"])
+
+
+async def test_undecided_stamp_lag_leaves_the_day_out():
+    """Ten rows give too few votes: the lag is undecided and the day is left out, never timed by the first-version
+    rule (``lag_ms=None``)."""
+    rows = _metrics_rows("reissued")[:10]
+    lines = ["create_time,symbol,sum_open_interest,sum_open_interest_value"] + [
+        f"{datetime.fromtimestamp(t / 1000, UTC):%Y-%m-%d %H:%M:%S},BTCUSDT,{oi!r},{val!r}" for t, oi, val in rows
+    ]
+    blobs = {DAY_PATH: _zip("m.csv", "\n".join(lines)), K1M_PATH: _k1m_zip()}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=blobs[req.url.path]) if req.url.path in blobs else httpx.Response(404)
+
+    rt = _rt(handler)
+    srv, _ = build_server(rt)
+    env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
+    await rt.aclose()
+    assert env["ok"] is False and env["data"] is None
+    assert [(m["field"], m["provider"]) for m in env["missing"]] == [("stamp_lag", "tradedesk"), ("model", "tradedesk")]
+    assert "1 day(s) 2025-10-10" in env["missing"][0]["detail"] and "lag undecided" in env["missing"][1]["detail"]
 
 
 async def test_archive_failure_lands_in_missing_and_never_raises():
@@ -133,7 +335,7 @@ async def test_missing_earlier_day_warns_and_store_off_is_named():
     env = await call(srv, "liquidation_map", coin="BTC", date_utc="2025-10-10", lookback_days=2)
     await rt.aclose()
     assert env["ok"] is True and env["data"]["days_loaded"] == 1 and env["data"]["hyperliquid"] is None
-    assert len(seen) == 2
+    assert len(seen) == 3  # two metrics days, 1m klines for the one loaded
     miss = {m["field"]: m for m in env["missing"]}
     assert miss["metrics"]["reason"] == "data_unavailable" and "2025-10-09" in miss["metrics"]["detail"]
     assert miss["store"]["reason"] == "config"
@@ -148,13 +350,14 @@ async def test_archive_404_days_are_missing_but_not_health_failures():
     rt = _rt(_archive(seen))
     srv, _ = build_server(rt)
     env = await call(srv, "liquidation_map", coin="BTC", date_utc="2025-10-10", lookback_days=5)
-    assert env["ok"] is True and env["data"]["days_loaded"] == 1 and len(seen) == 5  # one request per day: no retry
+    # one request per day plus the 1m klines of the loaded day: no retry
+    assert env["ok"] is True and env["data"]["days_loaded"] == 1 and len(seen) == 6
     miss = {m["field"]: m for m in env["missing"]}
     assert miss["metrics"]["provider"] == "binance_vision" and miss["metrics"]["reason"] == "data_unavailable"
     assert "4 day(s) 2025-10-06..2025-10-09" in miss["metrics"]["detail"]
     assert any("4 of 5 archive days are missing" in w for w in env["warnings"])
     h = rt.health.snapshot()["providers"]["binance_vision"]
-    assert (h["calls"], h["failures"], h["consecutive_failures"], h["status"]) == (5, 0, 0, "ok")
+    assert (h["calls"], h["failures"], h["consecutive_failures"], h["status"]) == (6, 0, 0, "ok")
 
     health = await call(srv, "system_health", include_details=True)
     assert health["data"]["health"]["providers"]["binance_vision"]["status"] == "ok"
@@ -345,7 +548,7 @@ async def test_store_query_error_keeps_the_model(migrated_db):
     rt.store.trader_positions_as_of = broken
     env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
     await rt.aclose()
-    assert env["ok"] is True and env["data"]["model"]["points"] == 8 and env["data"]["hyperliquid"] is None
+    assert env["ok"] is True and env["data"]["model"]["points"] == POINTS and env["data"]["hyperliquid"] is None
     assert [(m["field"], m["reason"], m["detail"]) for m in env["missing"]] == [
         ("store", "backend_error", "OperationalError: disk I/O error")
     ]
@@ -359,7 +562,7 @@ async def test_corrupt_store_file_keeps_the_model(tmp_path):
     srv, _ = build_server(rt)
     env = await call(srv, "liquidation_map", date_utc="2025-10-10", lookback_days=1)
     await rt.aclose()
-    assert env["ok"] is True and env["data"]["model"]["points"] == 8 and env["data"]["hyperliquid"] is None
+    assert env["ok"] is True and env["data"]["model"]["points"] == POINTS and env["data"]["hyperliquid"] is None
     assert [m["field"] for m in env["missing"]] == ["store"] and "file is not a database" in env["missing"][0]["detail"]
 
 

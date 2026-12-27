@@ -163,3 +163,16 @@ def test_series_from_metrics_drops_bad_rows_and_duplicates():
     # a reissued file (2026-12) is observed at its stamp; the default is the first-version rule (+5 min after 2024-03-04)
     ts0, oi0, px0 = lm.series_from_metrics(rows, lag_ms=0)
     assert ts0 == [1_760_000_000.0] and oi0 == [20.0] and px0 == [110.0]
+
+
+def test_series_from_metrics_takes_per_file_times():
+    """Item 625: rows of two daily files with different stamp lags (first version +5 min, reissued 0), each timed by
+    its own lag; ``obs_ms`` wins over ``lag_ms`` and bad rows drop with their times."""
+    day = 86_400_000
+    old = [[1_760_054_100_000.0, 10.0, 1000.0]]  # first-version file, 2025-10-09 23:55 -> observed 24:00
+    new = [[1_760_054_400_000.0 + 300_000, 11.0, 1210.0], [1_760_054_400_000.0 + 600_000, 0.0, 1.0]]  # reissued, lag 0
+    obs = [old[0][0] + 300_000, new[0][0], new[1][0]]
+    ts, oi, px = lm.series_from_metrics(old + new, lag_ms=day, obs_ms=obs)
+    assert ts == [1_760_054_400.0, 1_760_054_700.0] and oi == [10.0, 11.0] and px == [100.0, 110.0]
+    with pytest.raises(ValueError, match="one time per row"):
+        lm.series_from_metrics(old + new, obs_ms=obs[:2])

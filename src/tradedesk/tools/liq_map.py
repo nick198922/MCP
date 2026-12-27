@@ -6,10 +6,11 @@ import asyncio
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any
 
+import numpy as np
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
-from ..analytics import hl_liq_map, liq_map_model
+from ..analytics import hl_liq_map, liq_map_model, oi_flush
 from ..core.envelope import Builder, Fetched
 from ..core.errors import ProviderError
 from ..runtime import Runtime
@@ -47,10 +48,22 @@ async def _metrics_day(rt: Runtime, symbol: str, day: str) -> Fetched | Provider
         return e
 
 
-def _record_days(b: Builder, symbol: str, days: list[str], got: list[Fetched | ProviderError]) -> int:
+async def _klines_day(rt: Runtime, symbol: str, day: str) -> Fetched | ProviderError:
+    try:
+        # Yesterday's 1m klines can be published after its metrics: a 404 is `missing`, not a health failure.
+        return await rt.binance_vision.um_klines_daily(symbol, "1m", day, expect_404=True)
+    except ProviderError as e:
+        return e
+
+
+def _span(days: list[str]) -> str:
+    return f"{len(days)} day(s) " + (days[0] if len(days) == 1 else f"{days[0]}..{days[-1]}")
+
+
+def _record_days(b: Builder, field: str, symbol: str, days: list[str], got: list[Fetched | ProviderError]) -> int:
     """Evidence of the oldest and the newest loaded day, each naming its symbol and day (the other days come from the
-    same archive), and one `missing` entry per failure reason naming its days, instead of one entry per day. Returns
-    the days loaded."""
+    same archive), and one `missing` entry (under ``field``) per failure reason naming its days, instead of one entry
+    per day. Returns the days loaded."""
     ok = [(d, g) for d, g in zip(days, got, strict=True) if isinstance(g, Fetched)]
     for d, f in dict(ok[:1] + ok[-1:]).items():
         b.add(f.evidence.model_copy(update={"args": {"symbol": symbol, "day": d}}))
@@ -59,9 +72,16 @@ def _record_days(b: Builder, symbol: str, days: list[str], got: list[Fetched | P
         if isinstance(g, ProviderError):
             failed.setdefault((g.provider or "binance_vision", g.reason), []).append((d, g.detail))
     for (provider, reason), items in failed.items():
-        span = items[0][0] if len(items) == 1 else f"{items[0][0]}..{items[-1][0]}"
-        b.miss("metrics", provider, reason, f"{len(items)} day(s) {span}: {items[-1][1]}")
+        b.miss(field, provider, reason, f"{_span([d for d, _ in items])}: {items[-1][1]}")
     return len(ok)
+
+
+def _file_times(rows: list[list[float]], k1m: list[list[float]]) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Observation times (epoch ms) of one daily metrics file from its own stamp lag against the day's 1m closes, or
+    None when the lag is undecided (first-version and reissued files differ by 5 min; never guessed)."""
+    c = [x[0] for x in rows]
+    lag = oi_flush.stamp_lag(c, [x[1] for x in rows], [x[2] for x in rows], [x[0] for x in k1m], [x[4] for x in k1m])
+    return oi_flush.file_obs_times(c, lag), lag
 
 
 def _weights() -> str:
@@ -145,7 +165,10 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "position is removed when the price crosses its liquidation price. Liquidation price: isolated margin with a "
             f"maintenance margin rate of {liq_map_model.MAINT_MARGIN:.1%}: long entry*(1-1/L)/(1-mmr), short "
             "entry*(1+1/L)/(1+mmr). OI held before the lookback has unknown entries and is not mapped (untracked_share). "
-            "Price = OI value / OI from the archive (about the mark price). "
+            "Price = OI value / OI from the archive (about the mark price). Snapshot times follow each daily file's own "
+            "stamp lag, measured against that day's 1m klines (Binance reissued the archive in 2026-12 and the two versions "
+            "stamp the same snapshot 5 min apart); a day whose lag is undecided or whose klines fail is left out and named "
+            "in `missing`. "
             "Output: per bin of `bin_frac` of the price at the map time within +-`window`, long_usd (longs liquidated if the "
             "price falls there) and short_usd (shorts liquidated if it rises there); USD = coins x liquidation price; "
             "beyond_below / beyond_above sum farther levels; top = the largest bins; liquidated_in_lookback = modelled "
@@ -210,17 +233,55 @@ def register(server: MCPServer, rt: Runtime) -> None:
         symbol = SYMBOLS[base]
         days = [(day - timedelta(days=i)).isoformat() for i in range(lookback_days - 1, -1, -1)]
         got = await asyncio.gather(*(_metrics_day(rt, symbol, d) for d in days))
-        loaded = _record_days(b, symbol, days, got)
+        _record_days(b, "metrics", symbol, days, got)
         if not isinstance(got[-1], Fetched):
             b.miss("model", "binance_vision", "data_unavailable", f"no {symbol} metrics for {day.isoformat()}: nothing to map at its end")
             return b.build(None, ok=False)
-        if loaded < len(days):
-            b.warn(
-                f"{len(days) - loaded} of {len(days)} archive days are missing (see `missing`): the OI change across a gap is "
-                "taken as one step at the price after it"
+        # Each file's own stamp lag (Binance reissued the archive file by file in 2026-12: a reissued row stamped T is the
+        # snapshot at T, a first-version row from 2024-03-04 on the snapshot at T + 5 min), measured against 1m closes.
+        have = [(d, g) for d, g in zip(days, got, strict=True) if isinstance(g, Fetched)]
+        k1m = await asyncio.gather(*(_klines_day(rt, symbol, d) for d, _ in have))
+        _record_days(b, "klines_1m", symbol, [d for d, _ in have], k1m)
+        rows: list[list[float]] = []
+        times: list[np.ndarray] = []
+        undecided: list[tuple[str, dict[str, Any]]] = []
+        used: list[str] = []
+        for (d, g), k in zip(have, k1m, strict=True):
+            if not isinstance(k, Fetched):
+                continue
+            obs, lag = _file_times(g.data, k.data)
+            if obs is None:
+                undecided.append((d, lag))
+                continue
+            rows += g.data
+            times.append(obs)
+            used.append(d)
+        if undecided:
+            last = undecided[-1][1]
+            share = "-" if last["share"] is None else f"{last['share']:.2f}"
+            b.miss(
+                "stamp_lag",
+                "tradedesk",
+                "data_unavailable",
+                f"{_span([d for d, _ in undecided])}: metrics stamp lag against 1m closes undecided (last: {last['n_votes']} "
+                f"votes, top share {share}); a first-version and a reissued file differ by 5 min, so the day is left out",
             )
-        rows = [row for part in got if isinstance(part, Fetched) for row in part.data]
-        ts, oi, price = liq_map_model.series_from_metrics(rows)
+        if not used or used[-1] != day.isoformat():
+            failed = isinstance(k1m[-1], ProviderError)
+            b.miss(
+                "model",
+                "binance_vision" if failed else "tradedesk",
+                "data_unavailable",
+                f"no {symbol} metrics with a known stamp lag for {day.isoformat()} "
+                f"({'1m klines unavailable' if failed else 'lag undecided'}): nothing to map at its end",
+            )
+            return b.build(None, ok=False)
+        if len(used) < len(days):
+            b.warn(
+                f"{len(days) - len(used)} of {len(days)} archive days are missing (see `missing`): the OI change across a gap "
+                "is taken as one step at the price after it"
+            )
+        ts, oi, price = liq_map_model.series_from_metrics(rows, obs_ms=np.concatenate(times))
         end = datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(days=1)
         now_ts = end.timestamp()
         try:
@@ -252,7 +313,7 @@ def register(server: MCPServer, rt: Runtime) -> None:
             "bin_frac": bin_frac,
             "window": window,
             "lookback_days": lookback_days,
-            "days_loaded": loaded,
+            "days_loaded": len(used),
             "model": {
                 "bins": _bins_out(m),
                 "top": _top(m, window),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import time
@@ -336,7 +337,160 @@ def test_runner_defaults_frozen_cut_and_required_trades():
     assert a.split is None and a.trades == "/tmp/t.parquet"
     with pytest.raises(SystemExit):
         mod.parse_args(["--select"])
-    assert mod.parse_args(["--run"]).run is True
+    with pytest.raises(SystemExit):
+        mod.parse_args(["--run"])
+    assert mod.parse_args(["--run", "--trades", "/tmp/t.parquet"]).run is True
+
+
+def _gate_inputs():
+    """Synthetic select json + controls tsv: 3 test trades (ids 5, 6, 7; id 7 without controls), 1 train trade."""
+    sel = {
+        "freeze": "2026-12-27",
+        "split": "2026-10-29",
+        "trades_sha256": "rows",
+        "covered_t0": [[1, "2026-10-28 15:00"], [5, "2026-10-29 14:00"], [6, "2026-11-02 15:10"], [7, "2026-11-03 15:20"]],
+        "modes": {"M": {"train": {"n": 1}, "test": {"n": 3}}},
+    }
+    ctl = (
+        "M\ttrain\t1\t+1\t2026-05-06T15:42Z\nM\ttest\t5\t+1\t2026-11-10T15:00Z\nM\ttest\t6\t-1\t2026-11-11T15:00Z\n"
+        "C1\ttest\t7\t+1\t2026-11-12T15:00Z\n"
+    )
+    reg = {
+        "freeze": "2026-12-27",
+        "split": "2026-10-29",
+        "trades_file_sha256": "file",
+        "trades_rows_sha256": "rows",
+        "controls_sha256": hashlib.sha256(ctl.encode()).hexdigest(),
+        "n_train": 1,
+        "n_test": 3,
+        "n_paired_test": 2,
+        "k0_test_ids": (7,),
+    }
+    sel["sha256_all"] = reg["controls_sha256"]
+    return sel, ctl, reg
+
+
+def test_run_gate_opens_only_on_registered_inputs():
+    """Amendment 27.12 (7): --run opens only when freeze, cut, hashes, 72/34-style counts and k_i = 0 ids match."""
+    mod = _runner()
+    sel, ctl, reg = _gate_inputs()
+    problems, ids = mod.run_gate(sel, ctl, "file", reg)
+    assert problems == []
+    assert ids == {"paired_test_ids": [5, 6], "k0_test_ids": [7], "k0_train_ids": []}  # a C1-only control does not pair under M
+    assert mod.run_gate(sel, ctl, "other", reg)[0]  # trade table changed
+    assert mod.run_gate({**sel, "freeze": "2026-12-28"}, ctl, "file", reg)[0]
+    assert mod.run_gate(sel, ctl + "M\ttest\t7\t+1\t2026-11-12T15:05Z\n", "file", reg)[0]  # controls changed
+    assert mod.run_gate(sel, ctl, "file", {**reg, "n_paired_test": 3})[0]
+    assert mod.run_gate(sel, ctl, "file", {**reg, "k0_test_ids": (6,)})[0]
+    assert mod.run_gate(sel, ctl, "file", {**reg, "paired_test_ids": (5, 6)})[0] == []
+    assert mod.run_gate(sel, ctl, "file", {**reg, "paired_test_ids": (5, 7)})[0]
+    assert mod.run_gate(sel, ctl, "file", {**reg, "k0_train_ids": (1,)})[0]
+
+
+def test_run_gate_checks_select_robust_and_book_digest():
+    """Critic B 27.12, blocker 3 and note 4: select json file sha256, robustness lists and the spot-book digest are
+    pinned; a registered key without its input refuses."""
+    mod = _runner()
+    sel, ctl, reg = _gate_inputs()
+    rob = "M_gap15\ttest\t5\t+1\t2026-11-10T15:30Z\n"
+    sel["robust"] = {"sha256_all": hashlib.sha256(rob.encode()).hexdigest()}
+    reg = {**reg, "select_sha256": "sel", "robust_sha256": sel["robust"]["sha256_all"], "book_digest": "book"}
+    kw = {"select_sha256": "sel", "robust_text": rob, "book": "book"}
+    assert mod.run_gate(sel, ctl, "file", reg, **kw)[0] == []
+    assert mod.run_gate(sel, ctl, "file", reg, **{**kw, "book": "refolded"})[0]
+    assert mod.run_gate(sel, ctl, "file", reg, **{**kw, "book": None})[0]
+    assert mod.run_gate(sel, ctl, "file", reg, **{**kw, "select_sha256": "x"})[0]
+    assert mod.run_gate(sel, ctl, "file", reg, **{**kw, "robust_text": rob + rob})[0]
+    assert mod.run_gate(sel, ctl, "file", reg, **{**kw, "robust_text": None})[0]
+
+
+def test_run_gate_refuses_malformed_inputs_cleanly():
+    """Critic B 27.12, note 6: a non-numeric id in the TSV or a broken JSON is a mismatch, not a traceback."""
+    mod = _runner()
+    sel, ctl, reg = _gate_inputs()
+    problems, ids = mod.run_gate(sel, ctl + "M\ttest\tabc\t+1\t2026-11-12T15:05Z\n", "file", reg)
+    assert problems and problems[0].startswith("malformed") and ids == {}
+    assert mod.run_gate({**sel, "covered_t0": [[1, "not a time"]]}, ctl, "file", reg)[0][0].startswith("malformed")
+    assert mod.run_gate([], ctl, "file", reg)[0][0].startswith("malformed")
+
+
+def test_book_digest_scope_and_change(tmp_path):
+    """book_digest hashes the top-level files of the trade and control day folders only; a refold changes it."""
+    mod = _runner()
+    sel, ctl, _ = _gate_inputs()
+    days = mod.gate_days(sel, ctl)
+    assert days == ["2026-05-06", "2026-10-28", "2026-10-29", "2026-11-02", "2026-11-03", "2026-11-10", "2026-11-11", "2026-11-12"]
+    (tmp_path / "2026-11-10").mkdir()
+    (tmp_path / "2026-11-10" / "15.json").write_text('{"fold_version": 2}')
+    (tmp_path / "2026-12-01").mkdir()  # outside the scope
+    (tmp_path / "2026-12-01" / "15.json").write_text("x")
+    d1, n1 = mod.book_digest(tmp_path, days)
+    line = "2026-11-10/15.json\t" + hashlib.sha256(b'{"fold_version": 2}').hexdigest() + "\n"
+    assert (d1, n1) == (hashlib.sha256(line.encode()).hexdigest(), 1)
+    (tmp_path / "2026-12-01" / "15.json").write_text("y")
+    assert mod.book_digest(tmp_path, days)[0] == d1
+    (tmp_path / "2026-11-10" / "15.json").write_text('{"fold_version": 3}')
+    assert mod.book_digest(tmp_path, days)[0] != d1
+
+
+def test_run_registration_pins_n32():
+    """The registered run of 27.12: 32 paired test trades, ids 216 and 244 with k_i = 0 apart, controls ff98608d."""
+    mod = _runner()
+    r = mod.RUN_REG
+    assert (r["freeze"], r["split"], r["n_train"], r["n_test"], r["n_paired_test"]) == ("2026-12-27", "2026-10-29", 72, 34, 32)
+    assert r["k0_test_ids"] == (216, 244) and r["controls_sha256"].startswith("ff98608d")
+    assert r["n_test"] - len(r["k0_test_ids"]) == r["n_paired_test"]
+    assert len(r["paired_test_ids"]) == 32 and len(set(r["paired_test_ids"])) == 32
+    assert not set(r["paired_test_ids"]) & set(r["k0_test_ids"]) and r["k0_train_ids"] == (142,)
+    assert r["select_sha256"].startswith("3e6b50e5") and r["robust_sha256"].startswith("b2c5e1d6")
+    assert r["book_digest"] == "7c74bd73f08fc999476005f4af874eda7e070fe3b81e87c40f2b8bfbd5cc04eb"
+    assert r["power_fit_075"] >= 0.80 and r["power_sha256"].startswith("1265625c")
+
+
+def test_power_script_builds_frozen_structure():
+    """savage_entry_power.build_parts: k_i = 0 trades left out, weights 1/k_i, test days = NYSE days cut .. freeze-1."""
+    path = Path(__file__).resolve().parents[1] / "scripts" / "savage_entry_power.py"
+    spec = importlib.util.spec_from_file_location("savage_entry_power_script", path)
+    pw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pw)
+    sel, ctl, _ = _gate_inputs()
+    ctl += "M\ttest\t5\t+1\t2026-11-12T15:00Z\n"
+    test, train, info = pw.build_parts(sel, ctl, date(2026, 10, 29), date(2026, 12, 27))
+    assert info["test"]["trades"] == 2 and info["train"]["trades"] == 1  # id 7 (C1 only) has k_i = 0 under M
+    assert test.n_days == len(pw.v.nyse_days(date(2026, 10, 29), date(2026, 12, 26)))
+    assert sorted(test.w0.tolist()) == [0.5, 0.5, 1.0] and test.d1.tolist() == [0, 2]
+    assert train.d0.tolist() == [0] and train.d1[0] == train.n_days - 1  # first train day = the control day 2026-05-06
+
+
+def test_gate_power_analytic_limits():
+    """gate_power: with no signal the gate almost never passes; with a huge one it always does; the vectorised
+    bootstrap lower bound agrees with day_block_bootstrap on the same draws' estimator."""
+    rng = np.random.default_rng(1)
+    d1 = np.repeat(np.arange(16), 2)
+    d0 = np.repeat(np.arange(32), 5)
+    part = sef.PowerPart(40, d1, d0, np.full(160, 0.2))
+    p0, _ = sef.gate_power("direct", 0.5, 0.3, part, part, np.random.default_rng(2), n_sim=200, n_boot=100)
+    p1, _ = sef.gate_power("direct", 0.99, 0.0, part, part, np.random.default_rng(3), n_sim=50, n_boot=100)
+    pf, _ = sef.gate_power("fit", 0.99, 0.0, part, part, np.random.default_rng(4), n_sim=20, n_boot=100)
+    assert p0 < 0.05 and p1 == 1.0 and pf == 1.0
+    s1, s0 = rng.normal(1, 1, 32), rng.normal(0, 1, 160)
+    lo_v, dr = sef.bootstrap_lower(s1, d1, s0, part.w0, d0, 40, np.random.default_rng(5), 4000)
+    lo_l, _, _ = sef.day_block_bootstrap(s1, d1, s0, part.w0, d0, 40, np.random.default_rng(6), 4000)
+    assert dr == 0.0 and abs(lo_v - lo_l) < 0.02
+    with pytest.raises(ValueError):
+        sef.gate_power("other", 0.7, 0.3, part, part, rng, n_sim=1)
+
+
+def test_fit_l2_logistic_matches_penalised_optimum():
+    """At the optimum the gradient of mean log-lik - lam/2 ||beta||^2 vanishes; the intercept is not penalised."""
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(300, 3))
+    y = (x[:, 0] + rng.normal(size=300) > 0).astype(float)
+    b = sef.fit_l2_logistic(x, y, lam=0.1)
+    xa = np.column_stack([np.ones(300), x])
+    pr = 1 / (1 + np.exp(-(xa @ b)))
+    g = xa.T @ (pr - y) / 300 + np.r_[0.0, 0.1 * b[1:]]
+    assert np.abs(g).max() < 1e-8 and b[1] > 0.5
 
 
 class _FakeFutures:

@@ -160,6 +160,7 @@ NO_NETWORK: set[str] = {
     "journal_list",
     "journal_stats",
     "liquidations_summary",
+    "margin_borrow_events",  # the margin_signal collector's table; ok=true with no event (a warning says so)
     "paper_carry_status",
     "plan_add",
     "plan_link",

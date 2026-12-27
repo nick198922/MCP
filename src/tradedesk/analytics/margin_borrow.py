@@ -120,3 +120,72 @@ def scan(
         return v, row["borrow_usd"]
 
     return sorted(out, key=key, reverse=True)
+
+
+# ---------- live scanner (card IDEA-20261227-savage-margin-shorts, item 4; collector/margin_signal.py) ----------
+# Savage's filter for a margin short of an alt: borrow : repay >= 3 and net borrow >= $100k over the trailing 24 h
+# ("від 100 тис., краще 500 тис.", stream k5KaTeYyagU 1:16:45; docs/knowledge/savage-system.md "≈ 1 : 3"). Constants in
+# code, not environment switches: the forward verdict (card item 5) needs one rule over the whole sample.
+SIGNAL_MIN_RATIO = 3.0  # borrow_usd >= 3 x repay_usd (nothing repaid passes when the net is large enough)
+SIGNAL_MIN_NET_USD = 100_000.0  # borrow_usd - repay_usd, USD
+SIGNAL_STRONG_NET_USD = 500_000.0  # the author's "better" tier: a flag on the event, not a second rule
+# One event per asset per 24 h: a borrow burst stays in the trailing 24 h window for up to 24 h, so hourly snapshots
+# would fire the same flows again and again. After 24 h the window no longer holds the flows of the earlier event.
+SIGNAL_DEDUP_HOURS = 24
+SIGNAL_HORIZONS_DAYS = (1, 3, 7)
+SIGNAL_TAKER_FEE = 0.0007  # per side, decimal (0.07 %), as in the card's cost estimate
+
+
+def signal_events(rows: Sequence[Mapping[str, Any]], ts: int, last_event_ts: Mapping[str, int]) -> list[dict[str, Any]]:
+    """Scanner events of one snapshot (``ts``, unix s), largest net borrow first.
+
+    A row passes when its asset is not HIDDEN (majors, stablecoins, wrapped), ``net_usd`` = borrow_usd - repay_usd >=
+    SIGNAL_MIN_NET_USD and borrow_usd >= SIGNAL_MIN_RATIO x repay_usd. ``last_event_ts``: asset -> snapshot ts of its latest
+    stored event; an asset whose latest event is less than SIGNAL_DEDUP_HOURS before ``ts`` (or not before it) is skipped.
+    A row with an unusable number (another writer's text, NaN) is skipped. Event: ``{"asset", "borrow_usd", "repay_usd",
+    "net_usd", "ratio" (borrow / repay, None when nothing was repaid), "strong" (net >= SIGNAL_STRONG_NET_USD)}``."""
+    out = []
+    for r in rows:
+        asset, borrow, repay = r.get("asset"), _value(r.get("borrow_usd")), _value(r.get("repay_usd"))
+        if not isinstance(asset, str) or not asset or asset in HIDDEN or borrow is None or repay is None:
+            continue
+        net = borrow - repay
+        if net < SIGNAL_MIN_NET_USD or borrow < SIGNAL_MIN_RATIO * repay:
+            continue
+        last = last_event_ts.get(asset)
+        if last is not None and ts < last + SIGNAL_DEDUP_HOURS * 3600:
+            continue
+        out.append(
+            {
+                "asset": asset,
+                "borrow_usd": borrow,
+                "repay_usd": repay,
+                "net_usd": net,
+                "ratio": _ratio(borrow, repay),
+                "strong": net >= SIGNAL_STRONG_NET_USD,
+            }
+        )
+    return sorted(out, key=lambda e: (-e["net_usd"], e["asset"]))
+
+
+def short_net_return(entry_px: Any, exit_px: Any, fee_side: float = SIGNAL_TAKER_FEE) -> float | None:
+    """Result of a short opened at ``entry_px`` and covered at ``exit_px`` as a decimal fraction of the entry notional,
+    after a taker fee on both sides: ``(1 - x) - fee_side * (1 + x)`` with ``x = exit / entry`` (the cover's fee is on
+    its own notional). Borrow interest is NOT in it. None for a missing, non-positive or non-finite price."""
+    e, x = _value(entry_px), _value(exit_px)
+    if not e or not x:  # None or 0
+        return None
+    q = x / e
+    return (1.0 - q) - fee_side * (1.0 + q)
+
+
+def bar_open_at(bars: Any, target_ms: int, window_ms: int) -> tuple[int, float] | None:
+    """``(open time ms, open)`` of the first ccxt OHLCV bar ``[ts_ms, open, ...]`` with ``target_ms <= ts < target_ms +
+    window_ms`` and a positive finite open, else None (no such bar, or an answer that is not a list of bars)."""
+    for bar in bars if isinstance(bars, list | tuple) else ():
+        if not isinstance(bar, list | tuple) or len(bar) < 2 or not isinstance(bar[0], int) or isinstance(bar[0], bool):
+            continue
+        px = _value(bar[1])
+        if target_ms <= bar[0] < target_ms + window_ms and px:
+            return bar[0], px
+    return None

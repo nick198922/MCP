@@ -1,0 +1,113 @@
+{
+ "_source": "LIVE: our table margin_borrow_snapshot (collector margin_borrow, Binance website endpoint 24h-borrow-and-repay), snapshot ts 1798373099 = 2026-12-27 12:04:59 UTC (calculationTime), fetched 12:10:40 UTC; read from the server DB 2026-12-27; trimmed from 513 assets to 15 (the three that pass borrow:repay >= 3 and net >= 100k USD, near misses, majors and stables), values as stored.",
+ "ts": 1798373099,
+ "fetched_ts": 1798373440,
+ "assets_total": 513,
+ "rows": [
+  {
+   "asset": "BTC",
+   "borrow": 516.67998682,
+   "repay": 474.50911857,
+   "borrow_usd": 25578343.96687806,
+   "repay_usd": 23461040.825219177
+  },
+  {
+   "asset": "COW",
+   "borrow": 777355.55535738,
+   "repay": 234659.36841646,
+   "borrow_usd": 93707.34244130175,
+   "repay_usd": 26256.436873822662
+  },
+  {
+   "asset": "ENJ",
+   "borrow": 2912438.6,
+   "repay": 46782.16048125,
+   "borrow_usd": 44507.9890095614,
+   "repay_usd": 715.4929971932941
+  },
+  {
+   "asset": "EUL",
+   "borrow": 6937.25,
+   "repay": 0.0,
+   "borrow_usd": 4990.62445387857,
+   "repay_usd": 0.0
+  },
+  {
+   "asset": "FET",
+   "borrow": 4481194.48165057,
+   "repay": 1786084.69370995,
+   "borrow_usd": 352192.7326295703,
+   "repay_usd": 141325.25318579006
+  },
+  {
+   "asset": "GALA",
+   "borrow": 287969836.6928673,
+   "repay": 41149081.1630418,
+   "borrow_usd": 249082.04377504787,
+   "repay_usd": 35434.66863603984
+  },
+  {
+   "asset": "GPS",
+   "borrow": 16552683.81419838,
+   "repay": 2088722.83470413,
+   "borrow_usd": 117167.64343528578,
+   "repay_usd": 14635.063265507604
+  },
+  {
+   "asset": "LTC",
+   "borrow": 18670.6971306,
+   "repay": 8055.27328649,
+   "borrow_usd": 787234.590673836,
+   "repay_usd": 339507.9314738128
+  },
+  {
+   "asset": "NOT",
+   "borrow": 421947470.51,
+   "repay": 132530022.65,
+   "borrow_usd": 123062.2891147231,
+   "repay_usd": 38667.58693467696
+  },
+  {
+   "asset": "ORCA",
+   "borrow": 133274.90999885,
+   "repay": 13690.11323596,
+   "borrow_usd": 137307.48130414888,
+   "repay_usd": 14355.401541466928
+  },
+  {
+   "asset": "STRK",
+   "borrow": 19922040.66518585,
+   "repay": 15058136.70435534,
+   "borrow_usd": 1277560.836419001,
+   "repay_usd": 963634.8928453102
+  },
+  {
+   "asset": "TAO",
+   "borrow": 5532.1975122,
+   "repay": 4417.59058462,
+   "borrow_usd": 1013268.136534426,
+   "repay_usd": 810335.9905983026
+  },
+  {
+   "asset": "U",
+   "borrow": 1981884.54715479,
+   "repay": 1296032.42343074,
+   "borrow_usd": 1983192.7761196422,
+   "repay_usd": 1296896.307159506
+  },
+  {
+   "asset": "USDT",
+   "borrow": 163393087.45646203,
+   "repay": 177500690.3335949,
+   "borrow_usd": 163393087.45646203,
+   "repay_usd": 177500690.3335949
+  },
+  {
+   "asset": "WLD",
+   "borrow": 3223701.53796629,
+   "repay": 1773656.95588674,
+   "borrow_usd": 822976.9476167456,
+   "repay_usd": 452649.6929963333
+  }
+ ]
+}

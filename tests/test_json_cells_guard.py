@@ -52,6 +52,8 @@ LOADS_SITES = {
     "tools/rules.py::rules_presets_load#1": "json.load of the bundled package presets, not a DB cell",
     "tools/calendar.py::_load_macro#1": "json.load of the bundled package calendar, not a DB cell",
     "tools/macro.py::_load_seed#1": "json.load of the bundled package seed, not a DB cell",
+    "tools/margin.py::_event_missing#1": "margin_signal_event.missing; RecursionError -> {}; only the string values of a "
+    "top-level object reach the reply (depth 1, cut to 300 characters)",
 }
 
 # Store methods whose rows carry a decoded JSON cell, and the cells.

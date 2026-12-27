@@ -59,6 +59,7 @@ QUERY_GUARDED = {
     "journal_stats",
     "liquidation_map",
     "liquidations_summary",
+    "margin_borrow_events",
     "margin_borrow_scan",
     "market_regime",
     "ohlcv_history",

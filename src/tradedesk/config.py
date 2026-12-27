@@ -162,6 +162,11 @@ class Settings:
     collect_margin_borrow_enabled: bool = False
     collect_margin_borrow_seconds: int = 600
     retention_margin_borrow_days: int = 0
+    # Live scanner on those snapshots (collector/margin_signal.py, table margin_signal_event, tool margin_borrow_events):
+    # alts with borrow : repay >= 3 and net >= $100k, then the short's result 1 / 3 / 7 days later from Binance spot 1m
+    # bars. No request in a tick without a new event or a due price. Needs the margin_borrow job. Off by default.
+    collect_margin_signal_enabled: bool = False
+    collect_margin_signal_seconds: int = 600
     # Hourly flow snapshot (collector/flow_snapshot.py; IDEA-20261028-market-flow-reader, step 2): book depth +-0.1/0.5/1 %,
     # OI, funding and long/short of BTC/ETH on Binance/Bybit/OKX (spot + perp) and Hyperliquid, ~40 requests an hour, 14
     # rows. Ticks every `_seconds`, fetches only the keys the current hour lacks. No retention (forward-only history).
@@ -295,6 +300,8 @@ class Settings:
             collect_margin_borrow_enabled=os.environ.get("TRADEDESK_COLLECT_MARGIN_BORROW_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_margin_borrow_seconds=int(_float("TRADEDESK_COLLECT_MARGIN_BORROW_SECONDS", 600)),
             retention_margin_borrow_days=int(_float("TRADEDESK_RETENTION_MARGIN_BORROW_DAYS", 0)),
+            collect_margin_signal_enabled=os.environ.get("TRADEDESK_COLLECT_MARGIN_SIGNAL_ENABLED", "").lower() in ("1", "true", "yes"),
+            collect_margin_signal_seconds=int(_float("TRADEDESK_COLLECT_MARGIN_SIGNAL_SECONDS", 600)),
             collect_flow_snapshot_enabled=os.environ.get("TRADEDESK_COLLECT_FLOW_SNAPSHOT_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_flow_snapshot_seconds=int(_float("TRADEDESK_COLLECT_FLOW_SNAPSHOT_SECONDS", 600)),
             collect_cycle_regime_enabled=os.environ.get("TRADEDESK_COLLECT_CYCLE_REGIME_ENABLED", "").lower() in ("1", "true", "yes"),

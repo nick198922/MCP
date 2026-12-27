@@ -12,10 +12,20 @@ their own sha256 (the main lists and their sha256 do not change). No factor valu
 Mode ``--run`` (amendment 27.12 (7), single run on N = 32): checks the frozen inputs against ``RUN_REG`` (freeze, cut,
 sha256 of the trade table, of select_<freeze>.json and of the main and robustness control lists, 72 / 34, the 32
 paired test ids, the k_i = 0 ids 216, 244 (test) and 142 (train), and the digest of the spot-book files of all trade and
-control days, ``--book-dir``) and refuses on any mismatch or malformed input; the factor stage itself is not implemented
-yet (step 3), so no factor or AUC is computed. The factor stage takes the trades only from ``covered_t0`` of the frozen
-JSON and the controls only from the frozen TSV files; it never re-derives coverage. Power on the frozen structure:
+control days, ``--book-dir``) and refuses on any mismatch or malformed input. Then the factor stage (step 3): trades
+only from ``covered_t0`` of the frozen JSON, controls only from the frozen TSV files (coverage is never re-derived);
+factors P1-P12 / Q1-Q5 (``sef.entry_factors``) from the 1m USD-M daily archive (``rt.binance_vision.um_klines_daily``,
+cache ``k1m_full/``), aggTrades windows [t0-60, t0) (``rt.binance_aggtrades.windows``, USD-M and spot) and the spot-book
+fold; model P fitted on train M, weighted AUC with the day-block CI on the 32 paired test trades, verdict, robustness
+(a)-(i) and the mandatory rows; output ``run_<freeze>.json`` in the cache and ``docs/verification/<day>-savage-entry-
+factors-run.md`` (neither is overwritten: the run is single). Power on the frozen structure:
 ``scripts/savage_entry_power.py``.
+
+Mode ``--train-dry`` (critic C 27.12, blocker 2): the same gate and data path on the train part only (events before
+the cut, every read checked against it): coverage per factor and list, 1m gaps, aggTrades missing windows, 'warm'
+share, bad book files and the train fit of model P (beta, n); no test-part number, no AUC. ``--day-range FROM:TO``
+warms the caches for a chunk of days. Output ``train_dry_<freeze>.txt/.json`` in the cache. Mode
+``--report-from-json run_<freeze>.json`` rebuilds a report the run wrote into its JSON (must match byte for byte).
 
 Network only through the runtime providers: ``rt.binance_futures.klines_range`` (1m USD-M, per-day cache) and
 ``rt.binance_vision.list_dir`` (which aggTrades day files exist). The spot-book fold is read from
@@ -35,6 +45,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
 import re
 import resource
 import subprocess
@@ -662,8 +673,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g.add_argument(
         "--run",
         action="store_true",
-        help="registered factor run (amendment 27.12 (7)): checks the frozen inputs (RUN_REG); factor stage not implemented yet",
+        help="registered single factor run (amendment 27.12 (7)): checks the frozen inputs (RUN_REG), then the factor stage",
     )
+    g.add_argument(
+        "--train-dry",
+        action="store_true",
+        help="data path of the factor stage on the train part only (critic review before --run): coverage, gaps, beta; no test number",
+    )
+    g.add_argument("--report-from-json", metavar="RUN_JSON", help="rebuild the report of a written run from its run_<freeze>.json")
+    ap.add_argument("--day-range", help="--train-dry only: FROM:TO UTC days, cache warm-up chunk (data counters only)")
     ap.add_argument("--freeze", help="UTC day of the freeze (trades with t0 before its 00:00 UTC); default today")
     ap.add_argument("--split", help=f"UTC day of the train/test cut; default {SPLIT.date()} (amendment 26.12 (6), frozen)")
     ap.add_argument("--trades", help="trade table parquet (verify_savage_trades.py output); required for --select")
@@ -671,17 +689,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--book-dir", default=str(BOOK))
     ap.add_argument("--limit-days", type=int, default=0, help="smoke: only the last N NYSE days")
     a = ap.parse_args(argv)
+    if a.day_range and not a.train_dry:
+        ap.error("--day-range is for --train-dry only")
+    if a.report_from_json:
+        return a
     if not a.trades:
-        ap.error("--select/--run need --trades (e.g. ~/.cache/tradedesk-agents/savage_entry_factors/trades_<day>/savage_trades.parquet)")
+        ap.error(
+            "--select/--run/--train-dry need --trades (e.g. ~/.cache/tradedesk-agents/savage_entry_factors/trades_<day>/savage_trades.parquet)"
+        )
     return a
 
 
 def run_registered(a: argparse.Namespace) -> int:
-    """--run: open the gate of the registered single run (amendment 27.12 (7)); the factor stage is step 3."""
+    """--run: open the gate of the registered single run (amendment 27.12 (7)), then the factor stage."""
     if a.split or a.limit_days:
         print("--run refuses: --split / --limit-days are not part of the registered run", file=sys.stderr)
         return 2
-    problems, ids, _ = open_gate(a)
+    problems, ids, frozen = open_gate(a)
     if problems:
         print("--run refuses: frozen inputs differ from the registration:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 2
@@ -689,10 +713,815 @@ def run_registered(a: argparse.Namespace) -> int:
         f"gate open: N = {len(ids['paired_test_ids'])} paired test trades, k_i = 0 reported apart: test "
         f"{ids['k0_test_ids']}, train {ids['k0_train_ids']}"
     )
-    # The factor stage (step 3) takes the trade set only from covered_t0 of the frozen select json and the controls only
-    # from the frozen TSV files; it never re-derives coverage (later folds add February ids to the item-3 coverage).
-    print("--run: factor stage not implemented yet (step 3 of amendment 27.12 (7)); no factor computed", file=sys.stderr)
-    return 2
+    # The factor stage takes the trade set only from covered_t0 of the frozen select json and the controls only from the
+    # frozen TSV files; it never re-derives coverage (later folds add February ids to the item-3 coverage).
+    return run_factor_stage(a, frozen)
+
+
+# ---------------------------------------------------------------- factor stage (step 3 of amendment 27.12 (7))
+
+ROBUST_CUTS = ("2026-11-03", "2026-11-16")  # robustness (д)
+REPORT_DIR = Path(__file__).resolve().parents[1] / "docs" / "verification"
+AGG_WINDOWS_PER_CALL = 40  # 40 one-hour windows = 40 h < the provider's 48 h per call
+ROBUST_LABELS = {
+    "a_C1": "(а) пробійна підвибірка проти C1",
+    "b_C2_P": "(б) контроль C2, модель P",
+    "b_C2_Q": "(б) контроль C2, модель Q",
+    "v_live": "(в) лише угоди наживо (модель з навчання)",
+    "g_K10": "(г) K = 10",
+    "d_cut_2026-11-03": "(д) розріз 2026-11-03",
+    "d_cut_2026-11-16": "(д) розріз 2026-11-16",
+    "e_no_book": "(е) без факторів стакана P8–P12",
+    "zh_t0cons": "(ж) консервативний t0",
+    "z_dedup15": "(з) дедуплікація 15 хв",
+    "i_gap15": "(и) відстань між контролями 15 хв",
+    "top2_days": "без двох днів з найбільшою кількістю угод",
+    "own_bucket": "(6б) лише контролі з власного кошика ET (описово)",
+    "PQ_M": "P + Q3–Q5 під M (третинна)",
+}
+
+
+def parse_lists(*texts: str) -> dict[str, dict[int, dict]]:
+    """Control lists (TSV lines mode, part, trade id, side, minute) -> mode -> trade id -> {part, side, minutes}."""
+    out: dict[str, dict[int, dict]] = {}
+    for text in texts:
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) < 5:
+                continue
+            e = out.setdefault(f[0], {}).setdefault(int(f[2]), {"part": f[1], "side": int(f[3]), "minutes": []})
+            if e["part"] != f[1] or e["side"] != int(f[3]):
+                raise ValueError(f"trade {f[2]} has two parts or sides in list {f[0]}")
+            e["minutes"].append(_iso_minute(f[4]))
+    return out
+
+
+def frozen_trades(sel: dict, rows: list[dict], lists: dict[str, dict[int, dict]], split_min: int) -> dict[int, dict]:
+    """Trades of the run: only ``covered_t0`` of the frozen select json; side, live flag and the conservative t0 from
+    the trade table (rows of ``load_trades``). A covered id absent from the table, or a t0 that differs, refuses."""
+    by_id = {int(r["id"]): r for r in rows}
+    out = {}
+    for tid, t0s in sel["covered_t0"]:
+        tid = int(tid)
+        r = by_id.get(tid)
+        if r is None:
+            raise ValueError(f"covered trade {tid} is not in the trade table")
+        t0 = _t0_minute(t0s)
+        if sef.trade_t0(r["fill_ms"], r["entry_ms"]) != t0:
+            raise ValueError(f"trade {tid}: t0 of the table differs from the frozen {t0s}")
+        side = {"long": 1, "short": -1}.get(r["side"])
+        if side is None:
+            raise ValueError(f"trade {tid}: side {r['side']!r} is neither 'long' nor 'short'")
+        for mode, lst in lists.items():
+            if tid in lst and lst[tid]["side"] != side:
+                raise ValueError(f"trade {tid}: side {side:+d} of the table differs from list {mode}")
+        cons = lists.get("M_t0cons", {}).get(tid)
+        out[tid] = {
+            "t0": t0,
+            "side": side,
+            "part": "test" if t0 >= split_min else "train",
+            "live": bool(r["live"]),
+            "ann": r.get("ann"),
+            "t0cons": sef.conservative_t0(r["entry_ms"], r["fill_ms"], int(r["prec"])) if cons else None,
+        }
+    return out
+
+
+def needed_events(trades: dict[int, dict], lists: dict[str, dict[int, dict]]) -> dict[int, set[int]]:
+    """Minute -> sides at which factors are needed: every trade t0 (and conservative t0) and every control minute."""
+    ev: dict[int, set[int]] = {}
+    for t in trades.values():
+        ev.setdefault(t["t0"], set()).add(t["side"])
+        if t["t0cons"] is not None:
+            ev.setdefault(t["t0cons"], set()).add(t["side"])
+    for lst in lists.values():
+        for e in lst.values():
+            for m in e["minutes"]:
+                ev.setdefault(m, set()).add(e["side"])
+    return ev
+
+
+class BookStore:
+    """Hour files of the spot-book fold, read on demand. Rows count from files of the current ``fold_version``; wall
+    events only from files that are also free of ``missing`` / ``bad`` (as the coverage of ``--select``)."""
+
+    def __init__(self, book_dir: Path, cutoff_min: int | None = None):
+        self.dir, self.files, self.n_bad, self.cutoff = book_dir, {}, 0, cutoff_min
+
+    def _hour(self, h: int) -> tuple[bool, dict[int, dict], list[dict]]:
+        if h not in self.files:
+            if self.cutoff is not None and h + 60 > self.cutoff:
+                raise AssertionError(f"--train-dry would read the book hour {fmt_m(h)} at/after the cut")
+            dt = sef.minute_dt(h)
+            p = self.dir / str(dt.date()) / f"{dt.hour:02d}.json"
+            ok, rows, walls = False, {}, []
+            if p.exists():
+                doc = json.loads(p.read_text())
+                if doc.get("fold_version") == FOLD_VERSION:
+                    rows = {int(r["ts"]) // 60: r for r in doc.get("rows") or []}
+                    ok = not doc.get("missing") and not doc.get("bad")
+                    walls = list(doc.get("walls") or []) if ok else []
+            self.n_bad += not ok
+            self.files[h] = (ok, rows, walls)
+        return self.files[h]
+
+    def inputs(self, m: int) -> tuple[dict[int, dict], list[dict] | None]:
+        rows: dict[int, dict] = {}
+        for h in sorted({x // 60 * 60 for x in range(m - 31, m)}):
+            rows.update({k: v for k, v in self._hour(h)[1].items() if m - 31 <= k < m})
+        walls: list[dict] | None = []
+        for h in range((m - 30) // 60 * 60, m // 60 * 60 + 1, 60):
+            ok, _, ws = self._hour(h)
+            if not ok:
+                walls = None
+                break
+            walls += ws  # type: ignore[operator]
+        return rows, walls
+
+    def drop_before(self, m: int) -> None:
+        self.files = {h: v for h, v in self.files.items() if h >= m - 120}
+
+
+async def k1m_full_day(rt, d: date, cache: Path) -> list[list[float]]:
+    """1m USD-M BTCUSDT of a whole UTC day from the immutable Binance Vision archive (per-day JSON cache):
+    rows [open_ms, open, high, low, close, base volume, quote volume]."""
+    d_dir = cache / "k1m_full"
+    d_dir.mkdir(parents=True, exist_ok=True)
+    p = d_dir / f"{d}.json"
+    rows = cached_day_rows(p)
+    if rows is None:
+        f = await rt.binance_vision.um_klines_daily("BTCUSDT", "1m", str(d))
+        rows = [[int(r[0]), *map(float, r[1:7])] for r in f.data]
+        p.write_text(json.dumps({"day": str(d), "complete": True, "source": "binance_vision daily", "rows": rows}))
+    return rows
+
+
+async def agg_windows(rt, market: str, minutes: list[int]) -> tuple[dict[int, dict | None], int]:
+    """aggTrades of [m-60, m) per minute (None if the archive lacks a day of the window); calls of at most
+    ``AGG_WINDOWS_PER_CALL`` windows, waiting while another process downloads. Returns (by minute, blocks downloaded)."""
+    from tradedesk.core.errors import ProviderError
+
+    out: dict[int, dict | None] = {}
+    downloaded = 0
+    for i in range(0, len(minutes), AGG_WINDOWS_PER_CALL):
+        chunk = minutes[i : i + AGG_WINDOWS_PER_CALL]
+        wins = [((m - 60) * 60_000, m * 60_000) for m in chunk]
+        for attempt in range(40):
+            try:
+                f = await rt.binance_aggtrades.windows(market, "BTCUSDT", wins, skip_missing=True)
+                break
+            except ProviderError as e:
+                if e.reason != "rate_limited" or attempt == 39:
+                    raise
+                log(f"aggTrades {market}: another process is downloading, waiting 30 s")
+                await asyncio.sleep(30)
+        for m, w in zip(chunk, f.data, strict=True):
+            out[m] = None if w["missing"] else {c: w[c] for c in ("ts_ms", "price", "qty", "is_buyer_maker")}
+        downloaded += f.data[0]["blocks_downloaded"] if f.data else 0
+    return out, downloaded
+
+
+async def collect_factors(
+    rt, events: dict[int, set[int]], trades: dict[int, dict], cache: Path, book_dir: Path, cutoff_min: int | None = None
+):
+    """Factors of every (minute, side) of ``events``, one UTC day at a time (bars of the needed days, aggTrades windows
+    and book files of that day only; nothing kept but the factor values). Also the price state z and the breakout flag
+    (robustness (а)) of every trade, the 1m gaps of every archive day read (minutes short of 1440) and the share of
+    'warm' fold rows per event minute. No value is printed here. ``cutoff_min`` (``--train-dry``): every read must end
+    before this minute (a 00:00 UTC cut) - a 1m day, an aggTrades window or a book hour at/after it raises."""
+    if cutoff_min is not None and events and max(events) >= cutoff_min:
+        raise AssertionError("--train-dry: an event minute lies at/after the cut")
+    cut_day = sef.minute_dt(cutoff_min).date() if cutoff_min is not None else None
+    table: dict[tuple[int, int], dict] = {}
+    by_day: dict[date, list[int]] = {}
+    for m in events:
+        by_day.setdefault(sef.minute_dt(m).date(), []).append(m)
+    bars_days: dict[date, list[list[float]]] = {}
+    book = BookStore(book_dir, cutoff_min)
+    cov = {"k1m_days": 0, "k1m_gaps": {}, "agg_missing": Counter(), "agg_blocks_downloaded": 0, "warm_by_minute": {}}
+    trade_at = {}
+    for tid, t in trades.items():
+        trade_at.setdefault(t["t0"], []).append(tid)
+    t_start = time.time()
+    for n_day, d in enumerate(sorted(by_day)):
+        ms = sorted(by_day[d])
+        first = sef.minute_dt(ms[0] - sef.RV_WIN_MIN - sef.RV_PRIOR_MIN - 2).date()
+        need = [first + timedelta(days=i) for i in range((d - first).days + 1)]
+        for x in need:
+            if x not in bars_days:
+                if cut_day is not None and x >= cut_day:
+                    raise AssertionError(f"--train-dry would read the 1m day {x} at/after the cut")
+                bars_days[x] = await k1m_full_day(rt, x, cache)
+                cov["k1m_days"] += 1
+                n_min = len({int(r[0]) // 60_000 for r in bars_days[x]})
+                if n_min != 1440:
+                    cov["k1m_gaps"][str(x)] = 1440 - n_min
+        bars_days = {x: v for x, v in bars_days.items() if x >= first}
+        close, high, low, qv = {}, {}, {}, {}
+        for x in need:
+            for r in bars_days[x]:
+                k = int(r[0]) // 60_000
+                high[k], low[k], close[k], qv[k] = r[2], r[3], r[4], r[6]
+        bars = sef.Bars1m(close, high, low, qv)
+        agg = {}
+        if cutoff_min is not None and ms[-1] >= cutoff_min:  # windows [m-60, m) end at m
+            raise AssertionError("--train-dry would read an aggTrades window at/after the cut")
+        for market in ("um", "spot"):
+            agg[market], dl = await agg_windows(rt, market, ms)
+            cov["agg_blocks_downloaded"] += dl
+            cov["agg_missing"][market] += sum(v is None for v in agg[market].values())
+        for m in ms:
+            rows, walls = book.inputs(m)
+            cov["warm_by_minute"][m] = sef.warm_row_share(rows, m)
+            for side in sorted(events[m]):
+                table[(m, side)] = sef.entry_factors(m, side, bars, agg["um"][m], agg["spot"][m], rows, walls)
+            for tid in trade_at.get(m, []):
+                t = trades[tid]
+                t["z"] = sef.price_state(close, m, t["side"])
+                t["brk"] = any(sef.c1_situation(high, low, close, x) == t["side"] for x in range(m - 5, m + 1))
+        del agg, close, high, low, qv, bars
+        book.drop_before(ms[-1])
+        if (n_day + 1) % 10 == 0 or n_day + 1 == len(by_day):
+            log(f"factors: day {n_day + 1}/{len(by_day)} ({d}), events {len(table)}, {time.time() - t_start:.0f}s")
+    cov["book_files_bad_or_absent"] = book.n_bad
+    cov["days"] = len(by_day)
+    return table, cov
+
+
+def build_obs(trades: dict[int, dict], lst: dict[int, dict], table: dict, split_min: int, t0_key: str = "t0") -> dict[str, list[sef.Obs]]:
+    """Rows of one control list per part: every trade of the list (part by its t0 vs ``split_min``) and its controls.
+    Trades of the list without a t0 under ``t0_key`` are skipped."""
+    out: dict[str, list[sef.Obs]] = {"train": [], "test": []}
+    for tid in sorted(lst):
+        t, e = trades[tid], lst[tid]
+        t0 = t.get(t0_key)
+        if t0 is None:
+            continue
+        part = "test" if t["t0"] >= split_min else "train"
+        b0 = sef.bucket_of(t0)
+        day = lambda m: sef.et_day_and_minute(m)[0]  # noqa: E731
+        out[part].append(sef.Obs(tid, 1, t0, day(t0), table[(t0, t["side"])]))
+        for m in e["minutes"]:
+            out[part].append(sef.Obs(tid, 0, m, day(m), table[(m, e["side"])], own=sef.bucket_of(m) == b0))
+    return out
+
+
+class MainRowError(RuntimeError):
+    """The main row of the registered run could not be computed: exit 2, write nothing."""
+
+
+def warm_shares(obs: dict[str, list[sef.Obs]], warm: dict[int, float]) -> dict[str, float | None]:
+    """Mean share of 'warm' fold rows over t0-31 .. t0-1, for trades and controls of each part (registration 27.12)."""
+    out: dict[str, float | None] = {}
+    for part, rows in obs.items():
+        for y, who in ((1, "trades"), (0, "controls")):
+            v = [warm[o.minute] for o in rows if o.y == y and o.minute in warm]
+            out[f"{part}_{who}"] = float(np.mean(v)) if v else None
+    return out
+
+
+def _res(r: sef.AucResult) -> dict:
+    return dataclasses.asdict(r)
+
+
+def _safe(f):
+    try:
+        return f()
+    except ValueError as e:
+        return {"status": f"not computed: {e}"}
+
+
+def coverage_table(obs: dict[str, list[sef.Obs]], names) -> dict:
+    """Missing share of every factor for trades and controls per part (registered: reported, never filled)."""
+    out = {}
+    for part, rows in obs.items():
+        for y, who in ((1, "trades"), (0, "controls")):
+            rs = [o for o in rows if o.y == y]
+            out[f"{part}_{who}"] = {"n": len(rs), **{n: sum(o.x.get(n) is None for o in rs) for n in names}}
+    return out
+
+
+def analyse(
+    trades: dict[int, dict],
+    lists: dict[str, dict[int, dict]],
+    table: dict,
+    *,
+    split: date,
+    freeze: date,
+    power_fit_075: float,
+    sd: tuple[float, float] | None = None,
+    seed: int = sef.SEED,
+    n_boot: int = sef.N_BOOT_RUN,
+    warm: dict[int, float] | None = None,
+) -> dict:
+    """Every registered number of the run from the factor table (pure: no I/O). Main: model P fitted on train M,
+    weighted AUC on the paired test rows with the day-block CI over the NYSE days split .. freeze - 1, verdict.
+    A main row that cannot be computed (an error or no finite AUC) raises ``MainRowError``: nothing is written then
+    (critic C 27.12, item 5: a code or data error must not read as the registered ◯)."""
+    P = list(sef.P_NAMES)
+    split_min = int(datetime(split.year, split.month, split.day, tzinfo=UTC).timestamp()) // 60
+    days_test = nyse_days(split, freeze - timedelta(days=1))
+    main = build_obs(trades, lists["M"], table, split_min)
+    for part, rows in main.items():
+        bad = {o.tid for o in rows if o.y == 1 and lists["M"][o.tid]["part"] != part}
+        if bad:
+            raise ValueError(f"trades {sorted(bad)} lie in another part than in the frozen list")
+    res: dict = {"split": str(split), "freeze": str(freeze), "bootstrap_days": [str(days_test[0]), str(days_test[-1]), len(days_test)]}
+    res["coverage"] = coverage_table(main, list(sef.P_NAMES) + list(sef.Q_NAMES))
+    test_rows = sef.paired(sef.complete(main["test"], P))
+    res["warm_share"] = warm_shares(main, warm) if warm is not None else None
+    try:
+        fit, r = sef.model_auc(main["train"], main["test"], P, days_test, seed, n_boot)
+    except ValueError as e:
+        raise MainRowError(f"main row not computed: {e}") from e
+    if not np.isfinite(r.auc):
+        raise MainRowError("main row not computed: no paired complete test rows")
+    res["main"] = _res(r)
+    res["model"] = {"names": P, "beta": fit.beta.tolist(), "train_trades": fit.n_trades, "train_controls": fit.n_controls}
+    res["n_paired_test_complete"] = r.n_trades
+    res["dropped_test_ids"] = sorted({o.tid for o in main["test"] if o.y == 1} - {o.tid for o in test_rows if o.y == 1})
+    res["orphan_test_controls"] = sef.orphan_controls(test_rows)
+    live_rows = sef.paired([o for o in test_rows if trades[o.tid]["live"]])
+    live = sef.evaluate(sef.score(fit, live_rows), live_rows, days_test, seed, n_boot) if live_rows else sef.NAN_RESULT
+    res["verdict"] = list(sef.gate_verdict(r.auc, r.lo, power_fit_075, live.auc))
+    rob: dict = {"v_live": _res(live)}
+    ob = sef.own_bucket(test_rows)
+    rob["own_bucket"] = _res(sef.evaluate(sef.score(fit, ob), ob, days_test, seed, n_boot)) if ob else _res(sef.NAN_RESULT)
+    top = sef.top_trade_days(test_rows)
+    wd = sef.without_days(test_rows, top)
+    rob["top2_days"] = {**_res(sef.evaluate(sef.score(fit, wd), wd, days_test, seed, n_boot)), "days": [str(x) for x in top]}
+
+    def refit(obs, names=P, days=days_test):
+        _, r2 = sef.model_auc(obs["train"], obs["test"], names, days, seed, n_boot)
+        return _res(r2)
+
+    brk = {tid: e for tid, e in lists.get("C1", {}).items() if trades[tid].get("brk")}
+    rob["a_C1"] = _safe(lambda: refit(build_obs(trades, brk, table, split_min)))
+    c2 = build_obs(trades, lists.get("C2", {}), table, split_min)
+    rob["b_C2_P"] = _safe(lambda: refit(c2))
+    rob["b_C2_Q"] = _safe(lambda: refit(c2, list(sef.Q_NAMES)))
+    rob["g_K10"] = _safe(lambda: refit(build_obs(trades, lists.get("M_K10", {}), table, split_min)))
+    for cut in ROBUST_CUTS:
+        cd = date.fromisoformat(cut)
+        cm = int(datetime(cd.year, cd.month, cd.day, tzinfo=UTC).timestamp()) // 60
+        obs_d, dropped_d = sef.drop_cross_cut(build_obs(trades, lists["M"], table, cm), cd)
+        rob[f"d_cut_{cut}"] = {
+            **_safe(lambda obs_d=obs_d, cd=cd: refit(obs_d, P, nyse_days(cd, freeze - timedelta(days=1)))),
+            "cross_cut_dropped": dropped_d,
+        }
+    rob["e_no_book"] = _safe(lambda: refit(main, [n for n in P if n not in sef.BOOK_P]))
+    rob["zh_t0cons"] = _safe(lambda: refit(build_obs(trades, lists.get("M_t0cons", {}), table, split_min, "t0cons")))
+    rob["z_dedup15"] = {
+        "status": "not computed: no control list for the 15-min dedup was frozen before factors, and the factor stage never re-derives coverage or controls"
+    }
+    rob["i_gap15"] = _safe(lambda: refit(build_obs(trades, lists.get("M_gap15", {}), table, split_min)))
+    rob["PQ_M"] = _safe(lambda: refit(main, P + list(sef.Q_UNDER_M)))
+    res["robust"] = rob
+    names_m = P + list(sef.Q_UNDER_M)
+    res["single"] = {n: sef.single_factor(main["train"], main["test"], n) for n in names_m}
+    res["single_C2"] = {n: sef.single_factor(c2["train"], c2["test"], n) for n in ("Q1", "Q2")}
+    res["stable"] = [n for n in names_m if res["single"][n]["stable"]]
+    res["false_stable_any"] = sef.false_stable_any(len(names_m))
+    k0 = []
+    for tid, t in sorted(trades.items()):
+        if tid not in lists["M"]:
+            z = t.get("z")
+            zsd = None if z is None or sd is None else [z[0] / sd[0], z[1] / sd[1]]
+            k0.append({"id": tid, "part": t["part"], "t0": fmt_m(t["t0"]), "side": t["side"], "z_sd": zsd})
+    res["k0"] = k0
+    res["z_rest_sd"] = {}
+    for p in ("train", "test"):
+        zz = [trades[tid]["z"] for tid in lists["M"] if trades[tid]["part"] == p and trades[tid].get("z") is not None]
+        res["z_rest_sd"][p] = (
+            None if not zz or sd is None else [float(np.mean([z[0] for z in zz])) / sd[0], float(np.mean([z[1] for z in zz])) / sd[1]]
+        )
+    res["live_test_trades"] = sum(1 for o in test_rows if o.y == 1 and trades[o.tid]["live"])
+    res["announced"] = {p: sum(1 for t in trades.values() if t["part"] == p and t.get("ann")) for p in ("train", "test")}
+    return res
+
+
+def _f(x, nd: int = 3) -> str:
+    return "—" if x is None or (isinstance(x, float) and not np.isfinite(x)) else f"{x:.{nd}f}"
+
+
+def _row(label: str, r: dict) -> str:
+    if "status" in r:
+        return f"| {label} | — | — | — | — | {r['status']} |"
+    return (
+        f"| {label} | {r['n_trades']} / {r['n_controls']} | {_f(r['auc'])} | [{_f(r['lo'])}; {_f(r['hi'])}] | "
+        f"{r['n_trade_days']} | {_f(r['dropped'], 4)} |"
+    )
+
+
+def write_report(res: dict, meta: dict) -> str:
+    """Markdown report (Ukrainian) of the registered run from ``analyse`` output and run metadata; pure."""
+    sym, why = res["verdict"]
+    m = res.get("main", {})
+    lines = [
+        f"# Savage п. 4: єдиний прогін факторів (N = 32), {meta['run_day']}",
+        "",
+        "Картка: [IDEA-20261219-savage-system](../ideas/IDEA-20261219-savage-system.md), п. 4, «Реєстрація прогону 27.12». "
+        f"Код `{meta['code']}`, команда: `{meta['command']}`.",
+        "",
+        "## Вердикт",
+        "",
+        f"**{sym}** — {why}. Ворота: AUC ≥ 0.65 і нижня межа 95 % CI > 0.55 (зважений AUC, контроль угоди i — вага 1/k_i, "
+        f"блоковий бутстреп за {res['bootstrap_days'][2]} днями NYSE {res['bootstrap_days'][0]} … {res['bootstrap_days'][1]}, "
+        f"{meta['n_boot']} повторень, зерно {meta['seed']}).",
+        "",
+        f"Зареєстрована потужність на фактичній структурі: пряма модель при AUC 0.70 — **{meta['power_direct_070']}** "
+        "(а не 0.808 на 34 і не довідкові 0.790 з `mde_v3.txt`; тобто AUC ≈ 0.70 ворота пропускають лише в ≈ 2 / 3 випадків), "
+        f"«з навчанням» при AUC 0.75 — **{meta['power_fit_075']}** "
+        "(≥ 0.80, тож непроходження воріт читається як ✗ «AUC ≥ 0.75 відкинуто, 0.70 не виключено»).",
+        "",
+        "AUC стосується входів поза екстремальним ціновим станом: угоди з k_i = 0 до нього не входять (нижче). ✓ означав би "
+        "«фактори розрізняють *опубліковані* угоди й контролі», з можливим відбором днів (контролі лежать > 60 хв від його угод).",
+        "",
+        "| Рядок | угоди / контролі | AUC | 95 % CI | днів з угодами | частка відкинутих повторень |",
+        "|---|---|---|---|---|---|",
+        _row("**Основний: модель P, контроль M**", m) if m else "| основний | — | — | — | — | — |",
+    ]
+    for key, label in ROBUST_LABELS.items():
+        if key in res.get("robust", {}):
+            lines.append(_row(label, res["robust"][key]))
+    lines += [
+        "",
+        f"Фактичне n парних угод перевірки з повними факторами: **{res.get('n_paired_test_complete', '—')}** з 32"
+        + (f"; випали через відсутній фактор (без заміни): {res['dropped_test_ids']}" if res.get("dropped_test_ids") else "")
+        + f". Контролів перевірки, чия угода випала, але які лишились в AUC (правило `paired`): {res.get('orphan_test_controls', '—')}. "
+        f"Угод наживо в перевірці (рядок (в)): {res.get('live_test_trades', '—')}. Без двох днів: "
+        f"{', '.join(res.get('robust', {}).get('top2_days', {}).get('days', []))}.",
+        "",
+        "Рядки (д) (правка 27.12 (8), правило зафіксовано до будь-якого значення фактора): після переділу угод за новим "
+        "розрізом відкинуто контролі перевірки з ET-днем раніше розрізу і контролі навчання з ET-днем не раніше розрізу, ваги "
+        "1/k_i — після цього; відкинуто (навчання / перевірка): "
+        + "; ".join(
+            f"{cut}: {d.get('train', '—')} / {d.get('test', '—')}"
+            for cut in ROBUST_CUTS
+            for d in [res.get("robust", {}).get(f"d_cut_{cut}", {}).get("cross_cut_dropped", {})]
+        )
+        + ".",
+        "",
+        "Рядок (6б) описовий, без воріт: запасне правило сусідніх кошиків вжито для 20 / 34 = 59 % угод перевірки проти "
+        "4 / 72 = 6 % навчання, тож розбіжність (6б) з основним AUC могла б указувати на фактор з добовою сезонністю: "
+        + _own_bucket_comment(m, res.get("robust", {}).get("own_bucket", {})),
+        "",
+        "## Угоди з k_i = 0 (правка 26.12 (6), п. (6а))",
+        "",
+        "| id | частина | t0 UTC | бік | d·r15, SD | d·r60, SD |",
+        "|---|---|---|---|---|---|",
+    ]
+    for k in res.get("k0", []):
+        z = k.get("z_sd") or [None, None]
+        lines.append(f"| {k['id']} | {k['part']} | {k['t0']} | {k['side']:+d} | {_f(z[0], 2)} | {_f(z[1], 2)} |")
+    zr = res.get("z_rest_sd", {})
+    lines += [
+        "",
+        "Решта угод (з контролями), середнє: "
+        + "; ".join(
+            f"{p} d·r15 {_f((zr.get(p) or [None])[0], 2)}, d·r60 {_f((zr.get(p) or [None, None])[1], 2)} SD" for p in ("train", "test")
+        ),
+        "",
+        "## Однофакторні AUC (дослідницьке, без воріт)",
+        "",
+        "Орієнтація з навчання; «стабільний» = ≥ 0.58 на навчанні і ≥ 0.55 на перевірці в тому ж напрямку. Q1 / Q2 під M "
+        "не оцінюються (збалансовані відбором), лише під C2.",
+        "",
+        "| фактор | n навч. / перев. | AUC навч. | AUC перев. | орієнт. навч. | орієнт. перев. | стабільний |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for name, s in list(res.get("single", {}).items()) + [(f"{k} (C2)", v) for k, v in res.get("single_C2", {}).items()]:
+        lines.append(
+            f"| {name} | {s['n_train']} / {s['n_test']} | {_f(s['auc_train'])} | {_f(s['auc_test'])} | "
+            f"{_f(s['oriented_train'])} | {_f(s['oriented_test'])} | {'так' if s['stable'] else 'ні'} |"
+        )
+    p5 = res.get("single", {}).get("P5", {})
+    lines += [
+        "",
+        f"P5 (обсяг, фактор рівня дня) однофакторно на перевірці: AUC {_f(p5.get('auc_test'))} (орієнтований {_f(p5.get('oriented_test'))}) "
+        f"проти AUC моделі {_f(m.get('auc'))}.",
+        "",
+        f"Стабільні: {', '.join(res.get('stable', [])) or 'немає'}. Імовірність, що бодай один з "
+        f"{len(res.get('single', {}))} факторів «стабільний» випадково (H0, 0.8 % на фактор): {_f(res.get('false_stable_any'), 2)}. "
+        "Фактори, відібрані з участю перевірки, п. 5 на тому ж періоді не перевіряє.",
+        "",
+        "## Покриття факторів (відсутні значення, без заміни)",
+        "",
+        "| група | n | " + " | ".join(list(sef.P_NAMES) + list(sef.Q_NAMES)) + " |",
+        "|---|---|" + "---|" * (len(sef.P_NAMES) + len(sef.Q_NAMES)),
+    ]
+    for g, c in res.get("coverage", {}).items():
+        lines.append(f"| {g} | {c['n']} | " + " | ".join(str(c[n]) for n in list(sef.P_NAMES) + list(sef.Q_NAMES)) + " |")
+    dc = meta.get("data", {})
+    gaps = dc.get("k1m_gaps") or {}
+    ws = res.get("warm_share") or {}
+    lines += [
+        "",
+        f"Дані: днів з подіями {dc.get('days')}, денних архівів 1m {dc.get('k1m_days')}, з них з пропусками хвилин "
+        f"{len(gaps)}"
+        + (f" ({', '.join(f'{d}: −{n}' for d, n in sorted(gaps.items()))})" if gaps else "")
+        + ", вікон aggTrades без дня в архіві "
+        f"{dict(dc.get('agg_missing', {}))}, блоків aggTrades завантажено {dc.get('agg_blocks_downloaded')}, годинних файлів "
+        f"стакана відсутніх або з `missing`/`bad` {dc.get('book_files_bad_or_absent')}.",
+        "",
+        "Частка рядків згортки з джерела 'warm' (глибина там — нижня межа) у хвилинах t0−31 … t0−1, контроль M: "
+        + "; ".join(f"{g} {_pct(ws.get(g))}" for g in ("train_trades", "train_controls", "test_trades", "test_controls"))
+        + ".",
+        "",
+        "## Застереження",
+        "",
+        "- P12 бачить лише стіни `withdrawn` (зняті далі ніж 10 б.п. від mid), що прожили ≥ 5 с; зняті біля ціни (`pulled_near`) не входять.",
+        "- Перцентильний CI за ≈ 20 днями з угодами злегка занижує покриття.",
+        "- (з) не обчислено: список контролів для дедуплікації 15 хв до факторів не заморожено, а етап факторів покриття й контролі наново не виводить.",
+        "- (д) переділяє заморожені угоди M на рівні угоди; контролі вибиралися в старих частинах, тож ті, що опинились по інший бік "
+        "нового розрізу, відкинуто (правка 27.12 (8)), а контролі пересунутих угод лишаються з їхніх старих кошиків.",
+        "- (е) рахується не на всіх угодах, як писала картка, а лише на угодах з покриттям стакана: для угод без згортки "
+        "контролів не заморожено (правка 27.12 (8)).",
+        f"- Угод «оголошено до руху» (навчання / перевірка): {res.get('announced')} — для AUC замало, лише описово.",
+        "- Коефіцієнти β для P1/P2/P4 і для P8/P9 не тлумачаться окремо: P4 = P2 − P1 (лінійна залежність), "
+        "значущі лише прогноз моделі й AUC.",
+        "- Асиметрія 'warm' (частка рядків згортки з джерела 'warm' у угод і контролів, див. вище; на навчанні ≈ 35 % у угод проти "
+        "≈ 42 % у контролів) може зміщувати P8–P12; читати разом із рядком (е).",
+        "- Прогін єдиний: другого погляду нема, повтор — лише за правилом повтору (помилка коду, підтверджена критиком). "
+        "Перезапуск після падіння до запису результату (жодне значення не надруковано) повтором не є (правка 27.12 (8)).",
+        "",
+        "## Сирий вивід",
+        "",
+        "```",
+        *meta.get("raw", []),
+        "```",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _own_bucket_comment(m: dict, ob: dict) -> str:
+    if not m or "auc" not in m or "auc" not in ob or not np.isfinite(ob["auc"]) or not np.isfinite(m["auc"]):
+        return "рядок не обчислено."
+    d = ob["auc"] - m["auc"]
+    both = (
+        f"AUC (6б) {_f(ob['auc'])} [{_f(ob.get('lo'))}; {_f(ob.get('hi'))}] проти основного {_f(m['auc'])} "
+        f"[{_f(m.get('lo'))}; {_f(m.get('hi'))}] (Δ {d:+.3f}): "
+    )
+    if abs(d) < 0.03:
+        return both + "Δ у межах шуму; сезонність не виключено (CI обох рядків широкі, рядки перекриваються)."
+    return both + (
+        "без сусідніх кошиків розрізнення слабше; частина основного AUC може йти від часу доби (читати разом із CI обох рядків)."
+        if d < 0
+        else "без сусідніх кошиків розрізнення не слабше; сезонність не виключено."
+    )
+
+
+def _pct(x) -> str:
+    return "—" if x is None else f"{x:.1%}"
+
+
+def run_factor_stage(a: argparse.Namespace, frozen: dict) -> int:
+    """I/O of the registered run after the gate: frozen trades and lists, factors from the archives and the fold,
+    ``analyse``, then the JSON in the cache and the report in docs/verification (neither is ever overwritten)."""
+    t_start = time.time()
+    if git_head().endswith("+dirty"):
+        print("--run refuses: item-4 code differs from HEAD (commit it first; the run records the commit)", file=sys.stderr)
+        return 2
+    cache = Path(a.cache_dir).expanduser()
+    freeze, split = date.fromisoformat(RUN_REG["freeze"]), date.fromisoformat(RUN_REG["split"])
+    run_day = datetime.now(UTC).date()
+    out_json = cache / f"run_{freeze}.json"
+    report = REPORT_DIR / f"{run_day}-savage-entry-factors-run.md"
+    for p in (out_json, report):
+        if p.exists():
+            print(
+                f"--run refuses: {p} exists (the run is single; a repeat needs a critic-confirmed code bug). A JSON without"
+                f" its report: --report-from-json {out_json}",
+                file=sys.stderr,
+            )
+            return 2
+    split_min = int(datetime(split.year, split.month, split.day, tzinfo=UTC).timestamp()) // 60
+    lists = parse_lists(frozen["controls"], frozen["robust"])
+    rows, _ = load_trades(Path(a.trades).expanduser())
+    trades = frozen_trades(frozen["sel"], rows, lists, split_min)
+    for mode, lst in lists.items():
+        if set(lst) - set(trades):
+            print(f"--run refuses: list {mode} has trades outside covered_t0: {sorted(set(lst) - set(trades))}", file=sys.stderr)
+            return 2
+    events = needed_events(trades, lists)
+    log(
+        f"factor stage: {len(trades)} trades, lists {sorted(lists)}, {len(events)} minutes, {sum(len(s) for s in events.values())} (minute, side)"
+    )
+
+    from tradedesk.server import build_server
+
+    _, rt = build_server()
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    book_dir = Path(a.book_dir).expanduser()
+
+    async def go():
+        try:
+            return await collect_factors(rt, events, trades, cache, book_dir)
+        finally:
+            await rt.aclose()
+
+    table, data_cov = asyncio.run(go())
+    warm = data_cov.pop("warm_by_minute")
+    sd = tuple(frozen["sel"]["sd"])
+    try:
+        res = analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=RUN_REG["power_fit_075"], sd=sd, warm=warm)  # type: ignore[arg-type]
+    except MainRowError as e:
+        print(f"--run stops, nothing written (not a registered ◯): {e}", file=sys.stderr)
+        return 2
+    meta = {
+        "run_day": str(run_day),
+        "code": git_head(),
+        "command": "uv run python scripts/verify_savage_entry_factors.py --run --freeze 2026-12-27 --trades "
+        "~/.cache/tradedesk-agents/savage_entry_factors/trades_2026-12-27/savage_trades.parquet --cache-dir "
+        "~/.cache/tradedesk-agents/savage_entry_factors",
+        "n_boot": sef.N_BOOT_RUN,
+        "seed": sef.SEED,
+        "power_direct_070": RUN_REG["power_direct_070"],
+        "power_fit_075": RUN_REG["power_fit_075"],
+        "data": {**data_cov, "agg_missing": dict(data_cov["agg_missing"])},
+    }
+    summary = [f"verdict {res['verdict'][0]} {res['verdict'][1]}"]
+    if "auc" in res.get("main", {}):
+        mm = res["main"]
+        summary.append(f"main: AUC {mm['auc']:.3f} CI [{mm['lo']:.3f}; {mm['hi']:.3f}] n {mm['n_trades']} / {mm['n_controls']}")
+    for key, r in res.get("robust", {}).items():
+        summary.append(
+            f"{key}: " + (r["status"] if "status" in r else f"AUC {_f(r['auc'])} CI [{_f(r['lo'])}; {_f(r['hi'])}] n {r['n_trades']}")
+        )
+    meta["raw"] = summary
+    meta["report_path"] = str(report.relative_to(REPORT_DIR.parents[1]))
+    finish_run(res, meta, trades, table, out_json, report)
+    for ln in summary:
+        print(ln)
+    log(f"wrote {out_json} and {report}; {time.time() - t_start:.0f}s")
+    return 0
+
+
+def _atomic_write(p: Path, text: str) -> None:
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, p)
+
+
+def finish_run(res: dict, meta: dict, trades: dict, table: dict, out_json: Path, report: Path) -> str:
+    """Write the run (critic C 27.12, blocker 3): the report text is built first (an exception there writes nothing),
+    then the JSON (with the report text inside) and the report, each via a temp name + ``os.replace``. A process killed
+    between the two leaves the JSON only; ``--report-from-json`` then restores the report byte for byte."""
+    # the report is built from the JSON form of res / meta, so --report-from-json sees exactly the same input
+    res_j, meta_j = json.loads(json.dumps(_jsonable(res))), json.loads(json.dumps(_jsonable(meta)))
+    text = write_report(res_j, meta_j)
+    table_out = [[mi, side, f] for (mi, side), f in sorted(table.items())]
+    doc = {"meta": meta_j, "result": res_j, "trades": _jsonable(trades), "factors": _jsonable(table_out), "report_text": text}
+    body = json.dumps(doc)
+    _atomic_write(out_json, body)
+    _atomic_write(report, text)
+    return text
+
+
+def _jsonable(x):
+    """Plain JSON types (numpy scalars -> Python, tuples -> lists, dates -> ISO, keys -> str); anything else raises
+    in json.dumps before a file is written."""
+    if isinstance(x, dict):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, list | tuple):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return _jsonable(x.tolist())
+    if isinstance(x, np.generic):
+        return x.item()
+    if isinstance(x, date):
+        return x.isoformat()
+    return x
+
+
+def report_from_json(path: Path, report: Path | None = None) -> int:
+    """--report-from-json: rebuild the report of a written run from its JSON with the same ``write_report``; it must
+    equal the stored text byte for byte (else the code changed after the run: refuse). Writes the report only if it
+    is absent (no overwrite)."""
+    doc = json.loads(path.read_text())
+    text = write_report(doc["result"], doc["meta"])
+    if text != doc.get("report_text"):
+        print("--report-from-json refuses: the rebuilt report differs from the stored text (code changed after the run)", file=sys.stderr)
+        return 2
+    report = report or REPORT_DIR.parents[1] / doc["meta"]["report_path"]
+    if report.exists():
+        print(
+            f"{report} exists and matches nothing to do"
+            if report.read_text() == text
+            else f"{report} exists and differs: refusing to overwrite"
+        )
+        return 0 if report.read_text() == text else 2
+    _atomic_write(report, text)
+    log(f"report restored from {path}: {report}")
+    return 0
+
+
+def train_part(trades: dict[int, dict], lists: dict[str, dict[int, dict]], split_min: int):
+    """Trades with t0 before the cut and the train entries of every list; a list entry whose part disagrees with the
+    trade's part, or any event minute at/after the cut, raises (checked before any download)."""
+    tr = {tid: t for tid, t in trades.items() if t["t0"] < split_min}
+    ls = {mode: {tid: e for tid, e in lst.items() if e["part"] == "train"} for mode, lst in lists.items()}
+    for mode, lst in ls.items():
+        if set(lst) - set(tr):
+            raise AssertionError(f"list {mode}: train entries of trades at/after the cut {sorted(set(lst) - set(tr))}")
+    ev = needed_events(tr, ls)
+    if ev and max(ev) >= split_min:
+        raise AssertionError("--train-dry: an event minute lies at/after the cut")
+    return tr, ls, ev
+
+
+def run_train_dry(a: argparse.Namespace) -> int:
+    """--train-dry (critic C 27.12, blocker 2): the data path of the factor stage on the train part only. Same gate as
+    ``--run``; events only before the cut (asserted before any download, and every read is checked against the cut in
+    ``collect_factors``); prints per-factor coverage of trades and controls of every list, 1m gaps by day, aggTrades
+    missing windows, the 'warm' share and bad book files, then fits model P on train M (beta and n only). No test-part
+    number and no AUC. ``--day-range FROM:TO`` only warms the caches for those UTC days (data counters only)."""
+    if a.split or a.limit_days:
+        print("--train-dry refuses: --split / --limit-days are not part of the registered run", file=sys.stderr)
+        return 2
+    problems, _, frozen = open_gate(a)
+    if problems:
+        print("--train-dry refuses: frozen inputs differ from the registration:\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 2
+    cache = Path(a.cache_dir).expanduser()
+    freeze, split = RUN_REG["freeze"], date.fromisoformat(RUN_REG["split"])
+    split_min = int(datetime(split.year, split.month, split.day, tzinfo=UTC).timestamp()) // 60
+    lists_all = parse_lists(frozen["controls"], frozen["robust"])
+    rows, _ = load_trades(Path(a.trades).expanduser())
+    trades, lists, events = train_part(frozen_trades(frozen["sel"], rows, lists_all, split_min), lists_all, split_min)
+    partial = bool(a.day_range)
+    if partial:
+        d0, d1 = (date.fromisoformat(x) for x in a.day_range.split(":"))
+        events = {m: s for m, s in events.items() if d0 <= sef.minute_dt(m).date() <= d1}
+    n_days = len({sef.minute_dt(m).date() for m in events})
+    log(
+        f"train-dry: {len(trades)} train trades, {len(events)} minutes on {n_days} UTC days, last {fmt_m(max(events)) if events else '—'} < cut {split}"
+    )
+    if not events:
+        return 0
+
+    from tradedesk.server import build_server
+
+    _, rt = build_server()
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    book_dir = Path(a.book_dir).expanduser()
+
+    async def go():
+        try:
+            return await collect_factors(rt, events, trades, cache, book_dir, cutoff_min=split_min)
+        finally:
+            await rt.aclose()
+
+    t_start = time.time()
+    table, cov = asyncio.run(go())
+    warm = cov.pop("warm_by_minute")
+    out = [
+        f"train-dry {'PARTIAL ' + a.day_range if partial else 'full'}: {n_days} days, {time.time() - t_start:.0f}s, rss {rss_mb():.0f} MB",
+        f"1m archive days {cov['k1m_days']}, days with missing minutes {len(cov['k1m_gaps'])}: {cov['k1m_gaps']}",
+        f"aggTrades windows without an archive day {dict(cov['agg_missing'])}, blocks downloaded {cov['agg_blocks_downloaded']}",
+        f"book hour files absent or with missing/bad {cov['book_files_bad_or_absent']}",
+    ]
+    doc: dict = {"partial": partial, "data": {**cov, "agg_missing": dict(cov["agg_missing"])}}
+    if not partial:
+        names = list(sef.P_NAMES) + list(sef.Q_NAMES)
+        out.append("missing values per factor (train; registered: reported, never filled): " + " ".join(names))
+        doc["coverage"] = {}
+        for mode in sorted(lists):
+            obs = build_obs(trades, lists[mode], table, split_min, "t0cons" if mode == "M_t0cons" else "t0")
+            if obs["test"]:
+                raise AssertionError(f"list {mode}: test rows in --train-dry")
+            c = coverage_table({"train": obs["train"]}, names)
+            doc["coverage"][mode] = c
+            n_cp = len(sef.paired(sef.complete(obs["train"], list(sef.P_NAMES))))
+            for g, v in c.items():
+                out.append(f"  {mode:8s} {g:15s} n {v['n']:4d}: " + " ".join(str(v[n]) for n in names))
+            out.append(f"  {mode:8s} rows complete on P and paired: {n_cp}")
+        main = build_obs(trades, lists["M"], table, split_min)
+        # degeneracy check on pooled train M rows (trades and controls together, no comparison between them)
+        spread = []
+        for n in names:
+            v = np.array([o.x[n] for o in main["train"] if o.x.get(n) is not None], dtype=float)
+            spread.append(f"{n} sd {np.std(v):.3g} zero {np.mean(v == 0):.0%}" if len(v) else f"{n} —")
+        out.append("spread of pooled train M rows (degeneracy check): " + "; ".join(spread))
+        ws = warm_shares({"train": main["train"]}, warm)
+        out.append(f"'warm' fold rows t0-31 .. t0-1, M: trades {_pct(ws['train_trades'])}, controls {_pct(ws['train_controls'])}")
+        k0 = sorted(set(trades) - set(lists["M"]))
+        out.append(f"train trades without M controls (k_i = 0): {k0}")
+        fit = sef.fit_model(sef.paired(sef.complete(main["train"], list(sef.P_NAMES))), list(sef.P_NAMES))
+        out.append(f"model P on train M: {fit.n_trades} trades / {fit.n_controls} controls; beta (standardised) "
+                   + " ".join(f"{n} {b:+.3f}" for n, b in zip(("const", *fit.names), fit.beta, strict=True)))  # fmt: skip
+        doc.update({"warm_share": ws, "k0_train": k0, "beta": dict(zip(("const", *fit.names), fit.beta.tolist(), strict=True))})
+        doc["factors"] = [[mi, side, f] for (mi, side), f in sorted(table.items())]
+    for ln in out:
+        print(ln)
+    tag = f"_{a.day_range.replace(':', '_')}" if partial else ""
+    _atomic_write(cache / f"train_dry_{freeze}{tag}.txt", "\n".join(out) + "\n")
+    _atomic_write(cache / f"train_dry_{freeze}{tag}.json", json.dumps(_jsonable(doc)))
+    log(f"wrote {cache / f'train_dry_{freeze}{tag}.txt'}")
+    return 0
 
 
 def open_gate(a: argparse.Namespace) -> tuple[list[str], dict, dict]:
@@ -724,13 +1553,17 @@ def open_gate(a: argparse.Namespace) -> tuple[list[str], dict, dict]:
         robust_text=rob,
         book=book,
     )
-    return problems, ids, {"sel": sel, "controls": ctl}
+    return problems, ids, {"sel": sel, "controls": ctl, "robust": rob}
 
 
 def main() -> int:
     a = parse_args()
     if a.run:
         return run_registered(a)
+    if a.train_dry:
+        return run_train_dry(a)
+    if a.report_from_json:
+        return report_from_json(Path(a.report_from_json).expanduser())
     return run_select(a)
 
 

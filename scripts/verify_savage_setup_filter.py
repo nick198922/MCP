@@ -88,7 +88,11 @@ TAU_REG: dict[str, object] = {
     "tau_json_sha256": "babc2c420ae44295113cc7c727202f8ae92d79d99420104821cc9ca6f9083578",
 }
 # Filled after the 21-24.12 fold and committed before E1 (sha256 over test-day files; see test_digests()).
-E1_REG: dict[str, object] = {"test_book_digest": None, "test_k1m_digest": None, "registration_commit": "627f7c7c"}
+E1_REG: dict[str, object] = {
+    "test_book_digest": "3f4eb84dc5600bdf080fc6212f6d487a10ee687f646effa60f81095b857b7376",
+    "test_k1m_digest": "94fd7834c6e8f96e83083c149b552f612f1a5cd364de06b11976ee7b467a38fb",
+    "registration_commit": "627f7c7c",
+}
 
 
 def log(msg: str) -> None:

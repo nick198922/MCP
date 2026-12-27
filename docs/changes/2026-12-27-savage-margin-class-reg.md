@@ -1,0 +1,3 @@
+- Savage, марж-шорти (п. 1 картки `IDEA-20261227-savage-margin-shorts`): попередня реєстрація класу «Margin Data» (473 угоди журналів + шорти зі стрімів), статус картки `testing`.
+- Чисті функції `analytics/savage_margin_class.py` (R журналу, парсер нотаток, витрати в R, перевірка входу й стопу на 1m, правило «вбити») і 22 тести.
+- Рушій `scripts/verify_savage_margin_class.py` (`--out`, `--smoke`, `--no-net`); повного прогону ще не було.

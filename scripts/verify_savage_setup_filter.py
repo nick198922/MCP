@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -115,7 +116,8 @@ def code_state() -> str:
     return head + ("+dirty" if dirty or untracked else "")
 
 
-_PINNED_CODE: str | None = None  # set once by run_e after the gate: the code this process actually loaded
+LOADED_CODE = code_state()  # read once at import, when every CODE_FILES module is loaded (critic B re-review 3, item 8)
+_PINNED_CODE: str | None = None  # set by run_e from LOADED_CODE: the code this process actually loaded
 
 
 def code_stamp() -> str:
@@ -373,8 +375,11 @@ def e_gate(cache: Path, book_dir: Path) -> list[str]:
     """Everything that must hold before E1 / E2 opens (registration, "Що фіксується sha256 до E1")."""
     probs = [f"TAU_REG[{k!r}] is not committed yet" for k, x in TAU_REG.items() if x is None]
     probs += [f"E1_REG[{k!r}] is not committed yet" for k, x in E1_REG.items() if x is None]
-    if code_state().endswith("+dirty"):
-        probs.append("item-5 code differs from HEAD (commit it first; the run records the commit)")
+    if not re.fullmatch(r"[0-9a-f]{40}", LOADED_CODE) or code_state() != LOADED_CODE:
+        probs.append(
+            f"item-5 code differs from HEAD, is unknown, or changed since this process loaded it (loaded {LOADED_CODE}; "
+            "commit first and restart; the run records the commit)"
+        )
     if probs:
         return probs
     tp = cache / f"tau_{FREEZE}.json"
@@ -474,7 +479,7 @@ def run_e(a: argparse.Namespace, stage: str) -> int:
         print(f"--{stage} refuses:\n  " + "\n  ".join(probs), file=sys.stderr)
         return 2
     global _PINNED_CODE
-    _PINNED_CODE = code_state()
+    _PINNED_CODE = LOADED_CODE
     out = cache / f"{stage}_{datetime.now(UTC).date()}.json"
     if any(cache.glob(f"{stage}_*.json")):
         print(f"--{stage} refuses: an {stage} output already exists in {cache} (the run is single)", file=sys.stderr)

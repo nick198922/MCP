@@ -430,16 +430,25 @@ def _runner():
 
 def test_e_stages_refuse_until_tau_and_digests_are_committed(tmp_path, monkeypatch):
     r = _runner()
-    monkeypatch.setattr(r, "code_state", lambda: "abc")
+    monkeypatch.setattr(r, "code_state", lambda: "a" * 40)
+    monkeypatch.setattr(r, "LOADED_CODE", "a" * 40)
     monkeypatch.setattr(r, "TAU_REG", dict.fromkeys(r.TAU_REG))
     monkeypatch.setattr(r, "E1_REG", {"test_book_digest": None, "test_k1m_digest": None, "registration_commit": "c"})
     probs = r.e_gate(tmp_path, tmp_path)
     assert any("TAU_REG['tau']" in p for p in probs) and any("test_book_digest" in p for p in probs)
     monkeypatch.setattr(r, "TAU_REG", {"tau": 0.1, "rule": "snapshot", "events_sha256": "x", "tau_json_sha256": "y"})
     monkeypatch.setattr(r, "E1_REG", {"test_book_digest": "a", "test_k1m_digest": "b", "registration_commit": "c"})
-    monkeypatch.setattr(r, "code_state", lambda: "abc+dirty")
+    monkeypatch.setattr(r, "code_state", lambda: "a" * 40 + "+dirty")
     assert any("differs from HEAD" in p for p in r.e_gate(tmp_path, tmp_path))
-    monkeypatch.setattr(r, "code_state", lambda: "abc")
+    # item 8: a clean current state does not rescue a dirty / unknown value loaded at import
+    monkeypatch.setattr(r, "code_state", lambda: "a" * 40)
+    for bad in ("a" * 40 + "+dirty", "unknown"):
+        monkeypatch.setattr(r, "LOADED_CODE", bad)
+        assert any("differs from HEAD" in p for p in r.e_gate(tmp_path, tmp_path))
+    # HEAD moved after import
+    monkeypatch.setattr(r, "LOADED_CODE", "b" * 40)
+    assert any("differs from HEAD" in p for p in r.e_gate(tmp_path, tmp_path))
+    monkeypatch.setattr(r, "LOADED_CODE", "a" * 40)
     assert any("tau_2026-12-27.json is absent" in p for p in r.e_gate(tmp_path, tmp_path))
 
 
@@ -597,3 +606,35 @@ def test_code_stamp_is_pinned_during_an_e_run(monkeypatch):
     assert r.code_stamp() == "head2"
     monkeypatch.setattr(r, "_PINNED_CODE", "head1")
     assert r.code_stamp() == "head1"
+
+
+def test_run_e_pins_loaded_code_not_a_later_head(tmp_path, monkeypatch):
+    """Critic B re-review 3, item 8: day records carry the code loaded at import even if HEAD moves before the pin."""
+    import argparse
+    import json
+
+    import tradedesk.server
+
+    r = _runner()
+    monkeypatch.setattr(r, "LOADED_CODE", "a" * 40)
+    states = iter(["b" * 40] * 10)
+    monkeypatch.setattr(r, "code_state", lambda: next(states))
+    (tmp_path / "tau_2026-12-27.json").write_text(json.dumps({"robust": {}}))
+    monkeypatch.setattr(r, "load_model", lambda _c: (None, [], [], []))
+    monkeypatch.setattr(r, "e_gate", lambda c, b: [])
+    monkeypatch.setattr(tradedesk.server, "build_server", lambda: (None, None))
+    seen = []
+
+    async def collect(rt, days, cache, book_dir):
+        seen.append(r.code_stamp())
+        return [{"day": str(days[0]), "version": r.FACTORS_VERSION, "events": []}, {"day": str(days[1]), "no_1m": "x", "events": []}]
+
+    monkeypatch.setattr(r, "collect", collect)
+
+    async def funding_rates(*a):
+        raise AssertionError("stop")
+
+    monkeypatch.setattr(r, "funding_rates", funding_rates)
+    a = argparse.Namespace(cache_dir=str(tmp_path), book_dir=str(tmp_path))
+    r.run_e(a, "e1")
+    assert seen == ["a" * 40]

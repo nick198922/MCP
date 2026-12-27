@@ -1238,6 +1238,10 @@ def write_report(res: dict, meta: dict) -> str:
         "- (е) рахується не на всіх угодах, як писала картка, а лише на угодах з покриттям стакана: для угод без згортки "
         "контролів не заморожено (правка 27.12 (8)).",
         f"- Угод «оголошено до руху» (навчання / перевірка): {res.get('announced')} — для AUC замало, лише описово.",
+        "- Коефіцієнти β для P1/P2/P4 і для P8/P9 не тлумачаться окремо: P4 = P2 − P1 (лінійна залежність), "
+        "значущі лише прогноз моделі й AUC.",
+        "- Асиметрія 'warm' (частка рядків згортки з джерела 'warm' у угод і контролів, див. вище; на навчанні ≈ 35 % у угод проти "
+        "≈ 42 % у контролів) може зміщувати P8–P12; читати разом із рядком (е).",
         "- Прогін єдиний: другого погляду нема, повтор — лише за правилом повтору (помилка коду, підтверджена критиком). "
         "Перезапуск після падіння до запису результату (жодне значення не надруковано) повтором не є (правка 27.12 (8)).",
         "",
@@ -1276,6 +1280,9 @@ def run_factor_stage(a: argparse.Namespace, frozen: dict) -> int:
     """I/O of the registered run after the gate: frozen trades and lists, factors from the archives and the fold,
     ``analyse``, then the JSON in the cache and the report in docs/verification (neither is ever overwritten)."""
     t_start = time.time()
+    if git_head().endswith("+dirty"):
+        print("--run refuses: item-4 code differs from HEAD (commit it first; the run records the commit)", file=sys.stderr)
+        return 2
     cache = Path(a.cache_dir).expanduser()
     freeze, split = date.fromisoformat(RUN_REG["freeze"]), date.fromisoformat(RUN_REG["split"])
     run_day = datetime.now(UTC).date()

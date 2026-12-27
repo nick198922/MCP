@@ -2,7 +2,11 @@
 """Calibration of the modelled liquidation map (card docs/ideas/IDEA-20261211-free-liq-map.md, item 2, pre-registered).
 
 Stages:
-  fetch  - Binance USD-M daily `metrics` of BTCUSDT / ETHUSDT into the per-file cache (rt.binance_vision).
+  fetch  - Binance USD-M daily `metrics` and 1m klines of BTCUSDT / ETHUSDT into the per-file cache (rt.binance_vision).
+           Each metrics file is timed by its own stamp lag against that day's 1m closes (the liquidation_map tool's
+           rule): Binance reissued the archive file by file in 2026-12 and the two versions stamp the same snapshot
+           5 min apart, so a cache filled on different dates mixes both. A day with no klines or an undecided lag is
+           skipped and printed, never timed by the first-version rule.
   smoke  - coverage only (map days, metrics, Hyperliquid runs, liquidation event counts) and the card's known number;
            prints no metric (no rho, no share).
   run    - the registered metrics (a) Spearman vs Hyperliquid and (b) top-decile share vs the naive map, gates, per-asset
@@ -18,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import bisect
+import functools
 import logging
 import math
 import sqlite3
@@ -43,6 +48,7 @@ from tradedesk.analytics.stop_management import cochran_q  # noqa: E402
 from tradedesk.core.errors import ProviderError  # noqa: E402
 from tradedesk.server import build_server  # noqa: E402
 from tradedesk.store.db import Store  # noqa: E402
+from tradedesk.tools.liq_map import _file_times  # noqa: E402
 
 DB = "/var/lib/tradedesk-mcp/tradedesk.sqlite"
 COINS = {"BTC": "BTCUSDT", "ETH": "ETHUSDT"}
@@ -71,6 +77,8 @@ HL_MIN_SHARE = 0.9
 MIN_NONEMPTY = 5
 AT_SLACK_S = 600
 CACHE_VERSION = 1
+NO_KLINES = "no 1m klines"
+LAG_UNDECIDED = "stamp lag undecided"
 
 
 def day_s(d: date) -> float:
@@ -85,36 +93,48 @@ def metrics_path(cache: Path, sym: str, d: date) -> Path:
     return cache / "metrics" / sym / f"{iso(d)}.json"
 
 
+def klines_path(cache: Path, sym: str, d: date) -> Path:
+    return cache / "klines_1m" / sym / f"{iso(d)}.json"
+
+
+CACHE_PATHS = {"metrics": metrics_path, "klines_1m": klines_path}
+
+
 # ---------------------------------------------------------------- fetch
 
 
 async def stage_fetch(cache: Path, first: date, last: date) -> None:
     _, rt = build_server()
     jobs = [(s, first + timedelta(days=i)) for s in COINS.values() for i in range((last - first).days + 1)]
-    todo = [(s, d) for s, d in jobs if needs_fetch(metrics_path(cache, s, d))]
-    print(f"metrics: {len(jobs)} files, {len(todo)} to fetch", flush=True)
+    todo = [(k, s, d) for k, path in CACHE_PATHS.items() for s, d in jobs if needs_fetch(path(cache, s, d))]
+    print(f"metrics + 1m klines: {2 * len(jobs)} files, {len(todo)} to fetch", flush=True)
     sem = asyncio.Semaphore(8)
     t0 = time.time()
     done = 0
 
-    async def one(sym: str, d: date) -> None:
+    async def one(kind: str, sym: str, d: date) -> None:
         nonlocal done
+        p = CACHE_PATHS[kind](cache, sym, d)
         async with sem:
             try:
-                f = await rt.binance_vision.um_metrics_daily(sym, iso(d))
-                write_json(metrics_path(cache, sym, d), {"v": CACHE_VERSION, "rows": f.data})
+                if kind == "metrics":
+                    rows = (await rt.binance_vision.um_metrics_daily(sym, iso(d))).data
+                else:
+                    # [open_ms, open, high, low, close]: the day's 1m closes give the metrics file's own stamp lag
+                    rows = [x[:5] for x in (await rt.binance_vision.um_klines_daily(sym, "1m", iso(d))).data]
+                write_json(p, {"v": CACHE_VERSION, "rows": rows})
             except ProviderError as e:
                 # a recent day may simply not be published yet: no "missing" marker, so a later fetch tries again
                 if e.reason == "data_unavailable" and d < datetime.now(UTC).date() - timedelta(days=3):
-                    write_json(metrics_path(cache, sym, d), {"v": CACHE_VERSION, "missing": e.reason})
+                    write_json(p, {"v": CACHE_VERSION, "missing": e.reason})
                 else:
-                    print(f"  {sym} {d}: {e.reason} {e.detail}", flush=True)
+                    print(f"  {kind} {sym} {d}: {e.reason} {e.detail}", flush=True)
             done += 1
             if done % 40 == 0:
                 print(f"  {done}/{len(todo)} {time.time() - t0:.0f}s rss {rss_mb():.0f} MB", flush=True)
 
     try:
-        await asyncio.gather(*(one(s, d) for s, d in todo))
+        await asyncio.gather(*(one(k, s, d) for k, s, d in todo))
     finally:
         await rt.aclose()
     print(f"fetch done {time.time() - t0:.0f}s rss {rss_mb():.0f} MB", flush=True)
@@ -123,25 +143,51 @@ async def stage_fetch(cache: Path, first: date, last: date) -> None:
 # ---------------------------------------------------------------- loaders
 
 
-def load_rows(cache: Path, sym: str, d: date) -> list | None:
-    p = metrics_path(cache, sym, d)
+def _cached_rows(p: Path) -> list | None:
     if needs_fetch(p):
         return None
     j = read_json(p)
     return j.get("rows") if isinstance(j, dict) else None
 
 
-def series_for(cache: Path, sym: str, d: date) -> tuple[list, list, list, int]:
-    """Series of days D-30..D-1 and the number of those days loaded."""
+def load_rows(cache: Path, sym: str, d: date) -> list | None:
+    return _cached_rows(metrics_path(cache, sym, d))
+
+
+@functools.cache
+def timed_day(cache: Path, sym: str, d: date) -> tuple[list, np.ndarray] | str | None:
+    """Rows of one cached daily metrics file and their observation times (epoch ms) from that file's own stamp lag
+    against the day's cached 1m closes (``tools.liq_map._file_times``, the liquidation_map tool's rule). None: no
+    metrics file; a str (NO_KLINES / LAG_UNDECIDED): the day is skipped, never timed by the first-version rule.
+    Cached per process: the cache files do not change within a stage and refit rebuilds each map many times."""
+    rows = load_rows(cache, sym, d)
+    if not rows:
+        return None
+    k1m = _cached_rows(klines_path(cache, sym, d))
+    if not k1m:
+        return NO_KLINES
+    obs, _ = _file_times(rows, k1m)
+    return LAG_UNDECIDED if obs is None else (rows, obs)
+
+
+def series_for(cache: Path, sym: str, d: date) -> tuple[list, list, list, int, dict[str, list[str]]]:
+    """Series of days D-30..D-1 (each file timed by its own stamp lag), the number of those days used, and the days
+    skipped per reason (metrics present, but no 1m klines or an undecided lag)."""
     rows: list = []
-    loaded = 0
+    times: list[np.ndarray] = []
+    skipped: dict[str, list[str]] = {}
     for i in range(LOOKBACK, 0, -1):
-        part = load_rows(cache, sym, d - timedelta(days=i))
-        if part:
-            rows.extend(part)
-            loaded += 1
-    ts, oi, px = liq_map_model.series_from_metrics(rows)
-    return ts, oi, px, loaded
+        day = d - timedelta(days=i)
+        got = timed_day(cache, sym, day)
+        if isinstance(got, str):
+            skipped.setdefault(got, []).append(iso(day))
+        elif got is not None:
+            rows.extend(got[0])
+            times.append(got[1])
+    if not rows:
+        return [], [], [], 0, skipped
+    ts, oi, px = liq_map_model.series_from_metrics(rows, obs_ms=np.concatenate(times))
+    return ts, oi, px, len(times), skipped
 
 
 def _ev(r: dict[str, Any], price: float | None = None) -> tuple[float, float, str, float]:
@@ -236,18 +282,41 @@ def last_map_day(now: datetime) -> date:
 # ---------------------------------------------------------------- per-map computation
 
 
-def build_map(cache: Path, coin: str, d: date, buckets=liq_map_model.LEVERAGE_BUCKETS) -> dict[str, Any] | None:
-    ts, oi, px, loaded = series_for(cache, COINS[coin], d)
+def build_map(cache: Path, coin: str, d: date, buckets=liq_map_model.LEVERAGE_BUCKETS) -> dict[str, Any]:
+    """The model and naive maps at D 00:00 ("m", "naive", "at_ts"; absent when there is no series) with "loaded",
+    "skipped" (series_for) and "ok" (a map whose last point is within AT_SLACK_S of D 00:00)."""
+    ts, oi, px, loaded, skipped = series_for(cache, COINS[coin], d)
     now = day_s(d)
+    out: dict[str, Any] = {"loaded": loaded, "skipped": skipped, "ok": False}
     if not ts:
-        return None
+        return out
     try:
         m = liq_map_model.model_map(ts, oi, px, now=now, buckets=buckets)
         nv = cal.naive_map(ts, px, now=now, buckets=buckets)
     except ValueError:
-        return None
+        return out
     # the naive map is binned around the model's price (same last point)
-    return {"m": m, "naive": nv, "loaded": loaded, "at_ts": m["ts"], "ok": m["ts"] >= now - AT_SLACK_S}
+    return {**out, "m": m, "naive": nv, "at_ts": m["ts"], "ok": m["ts"] >= now - AT_SLACK_S}
+
+
+def excluded_reason(b: dict[str, Any], d: date) -> str | None:
+    """Why the map of day ``d`` is left out of the run, or None when it is in."""
+    if b["ok"]:
+        return None
+    d1 = iso(d - timedelta(days=1))
+    why = next((k for k, days in b["skipped"].items() if d1 in days), None)
+    return f"D-1 metrics file skipped: {why}" if why else "no metrics series at D 00:00"
+
+
+def skip_lines(rows: list[dict[str, Any]]) -> list[str]:
+    """Distinct (coin, day) metrics files skipped by the stamp-lag rule over all maps of the run, with the reason."""
+    skips = sorted({(r["coin"], day, why) for r in rows for why, days in r.get("days_skipped", {}).items() for day in days})
+    n = {why: sum(1 for s in skips if s[2] == why) for why in (NO_KLINES, LAG_UNDECIDED)}
+    head = (
+        "archive days skipped (each metrics file timed by its own stamp lag against 1m closes, never the first-version "
+        f"rule): {len(skips)} file-days ({NO_KLINES} {n[NO_KLINES]}, {LAG_UNDECIDED} {n[LAG_UNDECIDED]})"
+    )
+    return [head, *(f"  skipped {coin} {day}: {why}" for coin, day, why in skips)]
 
 
 TABLE_SOURCES = ("binance_raw", "binance_clean", "bybit", "okx")
@@ -301,9 +370,10 @@ async def compute_rows(cache: Path, last: date) -> tuple[list[dict[str, Any]], d
             for d in map_days(cache, last):
                 t_build = time.time()
                 b = build_map(cache, coin, d)
-                row: dict[str, Any] = {"coin": coin, "date": iso(d)}
-                if b is None or not b["ok"]:
-                    row["excluded"] = "no metrics series at D 00:00"
+                row: dict[str, Any] = {"coin": coin, "date": iso(d), "days_skipped": b["skipped"]}
+                why = excluded_reason(b, d)
+                if why:
+                    row["excluded"] = why
                     rows.append(row)
                     continue
                 m, at = b["m"], b["at_ts"]
@@ -450,6 +520,7 @@ def report(rows: list[dict[str, Any]], out: list[str]) -> dict[str, Any]:
     for r in rows:
         if "excluded" in r:
             p(f"  excluded {r['coin']} {r['date']}: {r['excluded']}")
+    out.extend(skip_lines(rows))
     # sanity: event prices in the first hour vs model price, HL implied price vs model price
     dev = [abs(px / r["price"] - 1) for r in ok if r.get(f"real_{PRIMARY}") for px in r[f"real_{PRIMARY}"]["near"]]
     hl_dev = [abs(r["hl"]["fresh_px_median"] / r["price"] - 1) for r in ok if r.get("hl") and r["hl"]["fresh_px_median"]]
@@ -602,14 +673,18 @@ def stage_smoke(cache: Path, last: date) -> None:
     days = map_days(cache, last)
     for coin, sym in COINS.items():
         have = [d for d in days if all(load_rows(cache, sym, d - timedelta(days=i)) is not None for i in (1,))]
-        out.append(f"{coin}: map days {len(days)} ({iso(days[0])}..{iso(days[-1])}), with the D-1 metrics file: {len(have)}")
+        timed = [d for d in have if isinstance(timed_day(cache, sym, d - timedelta(days=1)), tuple)]
+        out.append(
+            f"{coin}: map days {len(days)} ({iso(days[0])}..{iso(days[-1])}), with the D-1 metrics file: {len(have)}, "
+            f"of them timed by a decided stamp lag: {len(timed)}"
+        )
     # known number: BTC map at 2026-12-11 00:00 (card: 8 640 points, untracked 4.85 %)
     t0 = time.time()
     b = build_map(cache, "BTC", date(2026, 12, 11))
-    if b:
+    if "m" in b:
         out.append(
             f"known number BTC 2026-12-11 00:00: points {b['m']['points']}, untracked {b['m']['untracked_share'] * 100:.2f} %, "
-            f"days loaded {b['loaded']}, at_ts ok {b['ok']}, build {time.time() - t0:.2f}s"
+            f"days loaded {b['loaded']}, skipped {b['skipped']}, at_ts ok {b['ok']}, build {time.time() - t0:.2f}s"
         )
     # coverage of the store (counts only)
     con = connect_ro(DB)
@@ -648,14 +723,14 @@ def known_number(cache: Path) -> str:
     """The card's number (BTC map at 11.12 00:00: 8 640 points, untracked ~4.85 %), or why it is not reproduced."""
     b = build_map(cache, "BTC", KNOWN_DAY)
     d1 = KNOWN_DAY - timedelta(days=1)
-    if b is None:
-        return f"known number BTC {iso(KNOWN_DAY)} 00:00: NOT reproduced, no series"
+    if "m" not in b:
+        return f"known number BTC {iso(KNOWN_DAY)} 00:00: NOT reproduced, no series (skipped {b['skipped']})"
     have = load_rows(cache, COINS["BTC"], d1) is not None
     head = "reproduced" if b["ok"] and b["m"]["points"] == 8640 else "NOT reproduced"
     why = "" if have else f" (metrics file {iso(d1)} not in the cache / not published yet)"
     return (
         f"known number BTC {iso(KNOWN_DAY)} 00:00 (card: 8640 points, untracked 4.85 %): {head}{why}: points {b['m']['points']}, "
-        f"untracked {b['m']['untracked_share'] * 100:.2f} %, days loaded {b['loaded']}, at_ts ok {b['ok']}"
+        f"untracked {b['m']['untracked_share'] * 100:.2f} %, days loaded {b['loaded']}, skipped {b['skipped']}, at_ts ok {b['ok']}"
     )
 
 

@@ -37,6 +37,7 @@ from tradedesk.providers.binance_vision import BinanceVision, parse_metrics_zip
 
 FIX = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2025-10-10_2100-2135_2026-10-24.zip"
 REISSUE_FIX = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2025-10-10_18-24_old-vs-reissued_2026-12-24.json"
+PRE_SWITCH_FIX = Path(__file__).parent / "fixtures" / "binance_vision_BTCUSDT-metrics-2024-01-11_12-18_pre-switch_2026-12-27.json"
 MIN = 60_000
 
 
@@ -236,6 +237,20 @@ def test_file_obs_times_skips_an_undecided_file() -> None:
     old = _lag(fx["metrics_old"], fx["k1m"])
     b = np.array(fx["metrics_old"], dtype=float)
     assert file_obs_times(b[:, 0], old).tolist() == archive_obs_times(b[:, 0], lag_ms=OBS_LAG_MS).tolist()
+
+
+def test_stamp_lag_is_zero_on_a_real_pre_switch_file() -> None:
+    """Review 24.12, remark 2: a real file from before 2024-03-04 (BTCUSDT 2024-01-11, 12:00-17:55 UTC, downloaded
+    2026-12-27) measures lag 0, so per-file lags keep old days on the first-version rule (snapshot AT ``create_time``)."""
+    fx = json.loads(PRE_SWITCH_FIX.read_text())
+    a = np.array(fx["metrics"], dtype=float)
+    assert len(a) == 72 and int(a[-1, 0]) < SEMANTICS_SWITCH_MS
+    lag = _lag(fx["metrics"], fx["k1m"])
+    assert lag["lag_ms"] == 0
+    assert lag["votes"] == {0: 70, OBS_LAG_MS: 2} and lag["n_votes"] == 72
+    obs = file_obs_times(a[:, 0], lag)
+    assert obs is not None and obs.tolist() == a[:, 0].astype(np.int64).tolist()
+    assert obs.tolist() == archive_obs_times(a[:, 0]).tolist()  # same as the first-version rule before the switch
 
 
 def test_basket_boundaries() -> None:

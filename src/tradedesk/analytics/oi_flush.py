@@ -7,7 +7,7 @@ Archive semantics (``data.binance.vision`` daily ``metrics``) changed between 20
 value / OI of a row matched the 1m close at the stamp in 91 % of events before the switch and the close five minutes
 after the stamp in 63 % afterwards, e.g. the 2025-10-10 cascade). The switch time 2024-03-04 00:00 UTC (the daily file
 boundary) is an ASSUMPTION inside that window, not checked on raw rows; verify it before relying on rows of
-2024-03-03. The pre-switch rule is pinned by a synthetic test only (no real pre-2024-03 archive sample in fixtures).
+2024-03-03. The pre-switch rule is pinned on a real file (BTCUSDT 2024-01-11 sample in fixtures: ``stamp_lag`` 0).
 Before the switch the row stamped ``create_time`` is a snapshot taken AT ``create_time``; from the switch on it is
 taken at ``create_time + 5 min``. Every function here works on OBSERVATION times (``archive_obs_times``) so a caller
 cannot use a snapshot before it existed.

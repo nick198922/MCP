@@ -16,7 +16,11 @@ Implements the pre-registration of 2026-12-21 (card, item 4, "Контроль M
   trade, stop at K = 5; neighbour buckets (earlier, then later) only if k_i < K;
 * naive trade-table times are UTC (``parse_utc_ms``);
 * weighted Mann-Whitney AUC (control weight 1/k_i), day-block bootstrap, sha256 of the control-minute list;
-* power of the gate on a frozen day / k_i structure (``gate_power``, registration 27.12), simulated scores only.
+* power of the gate on a frozen day / k_i structure (``gate_power``, registration 27.12), simulated scores only;
+* the factor stage of the registered single run (card item 4, "Фактори основної моделі P", "Модель", registration
+  27.12): factors P1-P12 / Q1-Q5 at t0 from closed data only (``entry_factors``), the L2 model standardised on the
+  train part (``fit_model``), the weighted AUC with its day-block CI (``evaluate``), the gate verdict
+  (``gate_verdict``), single-factor stability, own-bucket and top-day variants.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import math
 from bisect import bisect_left, insort
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -31,6 +36,9 @@ from statistics import NormalDist
 from zoneinfo import ZoneInfo
 
 import numpy as np
+
+from tradedesk.analytics import agg_flow
+from tradedesk.analytics.spot_book_history import WARM_MS
 
 ET = ZoneInfo("America/New_York")
 MINUTE_MS = 60_000
@@ -562,3 +570,398 @@ def gate_power(
 
 def _norm_ppf(p: float) -> float:
     return NormalDist().inv_cdf(p)
+
+
+# ---------------------------------------------------------------- factor stage (registration 27.12, step 3)
+# Every factor at t0 reads closed data only: 1m bars <= t0 - 1, aggTrades with ts < t0 (ms of the t0 minute start),
+# book rows of minutes t0 - 31 .. t0 - 1 and wall events closed before t0. The t0 minute itself is never read.
+# Choices fixed in code before the run (critic C reviews them; none was chosen after seeing a factor value):
+# * USD notional = price * qty of each aggTrade; P1 / P3 / P6 / P7 use USD-M, P2 spot;
+# * P5: 15-min quote volume of [t0-15, t0) over the median of the 96 contiguous 15-min sums of the 24 h before it
+#   ([t0-1455, t0-15)), quote volume of the 1m USD-M archive bars; any missing minute -> None;
+# * P6: large = merged same-ms taker run of >= 500 000 USD (agg_flow.large_trades), USD-M;
+# * P7: POC = centre of the 10-USD level with the most base volume over [t0-60, t0) (agg_flow.volume_profile poc_mid);
+# * Q3: sweep of bar t0-1 beyond the block [t0-61, t0-2] towards the side's entry (long: block low - low(t0-1); short:
+#   high(t0-1) - block high), over close(t0-1); positive = swept; Q4: (max high - min low of t0-60 .. t0-1) / close(t0-1);
+#   Q5: log(RMS of the 60 1m log returns ending at close(t0-1) / RMS of the 1440 before them).
+
+P_NAMES = tuple(f"P{i}" for i in range(1, 13))
+Q_NAMES = tuple(f"Q{i}" for i in range(1, 6))
+BOOK_P = ("P8", "P9", "P10", "P11", "P12")
+Q_UNDER_M = ("Q3", "Q4", "Q5")  # Q1 / Q2 are balanced by the M selection itself ("Наслідок" of control M)
+SIGNED = frozenset({"P1", "P2", "P3", "P4", "P6", "P7", "P8", "P9", "P10", "P11", "P12", "Q1", "Q2", "Q3"})
+LARGE_USD = 500_000.0
+POC_TICK_USD = 10.0
+VOL_WIN_MIN = 15
+VOL_BLOCKS = 96
+RV_WIN_MIN = 60
+RV_PRIOR_MIN = 1440
+WALL_LOOKBACK_MIN = 30
+STABLE_TRAIN, STABLE_TEST = 0.58, 0.55
+FALSE_STABLE_PER_FACTOR = 0.046 * 0.18  # card, "Стабільні фактори": P(false stable) per factor under H0
+LIVE_AUC_MIN = 0.60  # card, "Читання ✓": robustness (в) must reach this for item 5
+POWER_FIT_MIN = 0.80
+N_BOOT_RUN = 2000
+
+
+@dataclass(frozen=True)
+class Bars1m:
+    """1m USD-M bars keyed by epoch minute (bar opening at that minute): close, high, low, quote volume in USD."""
+
+    close: Mapping[int, float]
+    high: Mapping[int, float]
+    low: Mapping[int, float]
+    qvol: Mapping[int, float]
+
+
+def _agg_cols(agg: Mapping | None, start_ms: int, end_ms: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """aggTrades columns inside [start_ms, end_ms); None if the source is missing (``agg`` is None)."""
+    if agg is None:
+        return None
+    ts = np.asarray(agg["ts_ms"], dtype=np.int64)
+    m = (ts >= start_ms) & (ts < end_ms)
+    return (
+        ts[m],
+        np.asarray(agg["price"], dtype=float)[m],
+        np.asarray(agg["qty"], dtype=float)[m],
+        np.asarray(agg["is_buyer_maker"], dtype=bool)[m],
+    )
+
+
+def taker_imbalance(agg: Mapping | None, start_ms: int, end_ms: int) -> float | None:
+    """(taker buy - taker sell) / (buy + sell) in USD notional over [start_ms, end_ms); None without data or trades."""
+    c = _agg_cols(agg, start_ms, end_ms)
+    if c is None:
+        return None
+    _, px, q, ibm = c
+    v = px * q
+    buy, sell = float(v[~ibm].sum()), float(v[ibm].sum())
+    return None if buy + sell <= 0 else (buy - sell) / (buy + sell)
+
+
+def large_net_share(agg: Mapping | None, start_ms: int, end_ms: int, min_usd: float = LARGE_USD) -> float | None:
+    """Net USD notional of large taker orders (same-ms runs merged, >= ``min_usd``) over all USD notional."""
+    c = _agg_cols(agg, start_ms, end_ms)
+    if c is None:
+        return None
+    ts, px, q, ibm = c
+    total = float((px * q).sum())
+    if total <= 0:
+        return None
+    big = agg_flow.large_trades(ts, px, q, ibm, start_ms=start_ms, end_ms=end_ms, min_quote=min_usd)
+    return sum(b["quote"] if b["side"] == "buy" else -b["quote"] for b in big) / total
+
+
+def poc_offset(agg: Mapping | None, start_ms: int, end_ms: int, price: float | None, tick: float = POC_TICK_USD) -> float | None:
+    """(price - POC) / price, POC = centre of the ``tick`` level with the most base volume over [start_ms, end_ms)."""
+    c = _agg_cols(agg, start_ms, end_ms)
+    if c is None or price is None or price <= 0:
+        return None
+    ts, px, q, ibm = c
+    vp = agg_flow.volume_profile(ts, px, q, ibm, start_ms=start_ms, end_ms=end_ms, tick=tick)
+    return None if vp["poc_mid"] is None else (price - vp["poc_mid"]) / price
+
+
+def volume_ratio_log(qvol: Mapping[int, float], t0: int) -> float | None:
+    """P5: log(quote volume of [t0-15, t0) / median of the 96 15-min sums of [t0-1455, t0-15)); None if any minute is
+    missing or a volume is not positive."""
+
+    def block(a: int) -> float | None:
+        vs = [qvol.get(x) for x in range(a, a + VOL_WIN_MIN)]
+        return None if any(v is None for v in vs) else float(sum(vs))  # type: ignore[arg-type]
+
+    cur = block(t0 - VOL_WIN_MIN)
+    prior = [block(t0 - VOL_WIN_MIN * (j + 2)) for j in range(VOL_BLOCKS)]
+    if cur is None or any(p is None for p in prior):
+        return None
+    med = float(np.median(prior))
+    return None if cur <= 0 or med <= 0 else math.log(cur / med)
+
+
+def _rms_logret(close: Mapping[int, float], first: int, last: int) -> float | None:
+    """RMS of 1m log returns log(close[m] / close[m-1]) for m in first..last; None if a close is missing."""
+    cs = [close.get(x) for x in range(first - 1, last + 1)]
+    if any(c is None or c <= 0 for c in cs):
+        return None
+    r = np.diff(np.log(np.asarray(cs, dtype=float)))
+    return float(np.sqrt(np.mean(r * r)))
+
+
+def price_factors(bars: Bars1m, t0: int, side: int) -> dict[str, float | None]:
+    """Q1-Q5 at t0 for side ``side`` (+1 long, -1 short); Q1-Q3 multiplied by the side as registered."""
+    out: dict[str, float | None] = dict.fromkeys(Q_NAMES)
+    r = returns_at(bars.close, t0)
+    if r is not None:
+        out["Q1"], out["Q2"] = side * r[0], side * r[1]
+    c1, h1, l1 = bars.close.get(t0 - 1), bars.high.get(t0 - 1), bars.low.get(t0 - 1)
+    hs = [bars.high.get(x) for x in range(t0 - 61, t0 - 1)]
+    ls = [bars.low.get(x) for x in range(t0 - 61, t0 - 1)]
+    if c1 and h1 is not None and l1 is not None and None not in hs and None not in ls:
+        out["Q3"] = ((min(ls) - l1) if side > 0 else (h1 - max(hs))) / c1  # type: ignore[type-var,operator]
+    h60 = [bars.high.get(x) for x in range(t0 - RV_WIN_MIN, t0)]
+    l60 = [bars.low.get(x) for x in range(t0 - RV_WIN_MIN, t0)]
+    if c1 and None not in h60 and None not in l60:
+        out["Q4"] = (max(h60) - min(l60)) / c1  # type: ignore[type-var,operator]
+    a = _rms_logret(bars.close, t0 - RV_WIN_MIN, t0 - 1)
+    b = _rms_logret(bars.close, t0 - RV_WIN_MIN - RV_PRIOR_MIN, t0 - RV_WIN_MIN - 1)
+    if a and b:
+        out["Q5"] = math.log(a / b)
+    return out
+
+
+def usable_book_row(row: Mapping | None) -> bool:
+    """A fold row counts unless it is from the warm-up (source 'warm' with ``warm_s`` < WARM_MS / 1000)."""
+    if not isinstance(row, Mapping):
+        return False
+    ws = row.get("warm_s")
+    return not (row.get("source") == "warm" and (ws is None or ws < WARM_MS // 1000))
+
+
+def _imb(row: Mapping | None, band: str) -> float | None:
+    if not usable_book_row(row):
+        return None
+    b, a = row.get(f"bid_usd_{band}"), row.get(f"ask_usd_{band}")  # type: ignore[union-attr]
+    if b is None or a is None or b + a <= 0:
+        return None
+    return (b - a) / (b + a)
+
+
+def warm_row_share(rows: Mapping[int, Mapping], t0: int) -> float:
+    """Share of the 31 minutes t0-31 .. t0-1 with a usable fold row from source 'warm' (depth a lower bound there);
+    the same rule as the ``--select`` coverage index. Descriptive only (registration 27.12: reported, not a filter)."""
+    n = sum(1 for x in range(t0 - WALL_LOOKBACK_MIN - 1, t0) if usable_book_row(rows.get(x)) and rows[x].get("source") == "warm")
+    return n / (WALL_LOOKBACK_MIN + 1)
+
+
+def book_factors(rows: Mapping[int, Mapping], walls: Sequence[Mapping] | None, t0: int) -> dict[str, float | None]:
+    """P8-P12 before the side sign. ``rows``: fold rows by epoch minute (``ts // 60``); ``walls``: wall events of every
+    hour file meeting [t0-30, t0] (None if any of those files is missing or bad). P12 needs a usable row on every
+    minute t0-31 .. t0-1 (unknown != 0)."""
+    out: dict[str, float | None] = dict.fromkeys(BOOK_P)
+    r1, r16 = rows.get(t0 - 1), rows.get(t0 - 16)
+    out["P8"], out["P9"] = _imb(r1, "05"), _imb(r1, "1")
+    p8_16 = _imb(r16, "05")
+    if out["P8"] is not None and p8_16 is not None:
+        out["P10"] = out["P8"] - p8_16
+    if usable_book_row(r1) and r1.get("walls_bid") is not None and r1.get("walls_ask") is not None:  # type: ignore[union-attr]
+        out["P11"] = float(r1["walls_bid"] - r1["walls_ask"])  # type: ignore[index]
+    if walls is not None and all(usable_book_row(rows.get(x)) for x in range(t0 - WALL_LOOKBACK_MIN - 1, t0)):
+        lo, hi = (t0 - WALL_LOOKBACK_MIN) * MINUTE_MS, t0 * MINUTE_MS
+        n = 0
+        for w in walls:
+            cm = w.get("close_ms")
+            if w.get("reason") == "withdrawn" and cm is not None and lo <= cm < hi:
+                n += 1 if w.get("side") == "bid" else (-1 if w.get("side") == "ask" else 0)
+        out["P12"] = float(n)
+    return out
+
+
+def entry_factors(
+    t0: int,
+    side: int,
+    bars: Bars1m,
+    agg_um: Mapping | None,
+    agg_spot: Mapping | None,
+    book_rows: Mapping[int, Mapping],
+    walls: Sequence[Mapping] | None,
+) -> dict[str, float | None]:
+    """All registered factors P1-P12 and Q1-Q5 at minute t0 for side ``side`` (None = missing, never 0)."""
+    if side not in (1, -1):
+        raise ValueError(f"side must be +1 or -1, got {side!r}")
+    t_ms = t0 * MINUTE_MS
+    w15, w60 = t_ms - 15 * MINUTE_MS, t_ms - 60 * MINUTE_MS
+    raw: dict[str, float | None] = {
+        "P1": taker_imbalance(agg_um, w15, t_ms),
+        "P2": taker_imbalance(agg_spot, w15, t_ms),
+        "P3": taker_imbalance(agg_um, w60, t_ms),
+        "P5": volume_ratio_log(bars.qvol, t0),
+        "P6": large_net_share(agg_um, w15, t_ms),
+        "P7": poc_offset(agg_um, w60, t_ms, bars.close.get(t0 - 1)),
+        **book_factors(book_rows, walls, t0),
+    }
+    raw["P4"] = None if raw["P1"] is None or raw["P2"] is None else raw["P2"] - raw["P1"]
+    out = {k: (None if raw[k] is None else (side * raw[k] if k in SIGNED else raw[k])) for k in P_NAMES}  # type: ignore[operator]
+    out.update(price_factors(bars, t0, side))
+    return out
+
+
+@dataclass(frozen=True)
+class Obs:
+    """One row of the factor stage: his trade (``y`` = 1) or a control (``y`` = 0) of trade ``tid``; ``day`` is the ET
+    date (bootstrap block); ``own`` = the control lies in the trade's own 30-min ET bucket (trades: True)."""
+
+    tid: int
+    y: int
+    minute: int
+    day: date
+    x: Mapping[str, float | None]
+    own: bool = True
+
+
+def complete(obs: Iterable[Obs], names: Sequence[str]) -> list[Obs]:
+    """Rows with every factor of ``names`` present and finite (registered rule: a row with a missing factor is out)."""
+    return [o for o in obs if all(o.x.get(n) is not None and math.isfinite(o.x[n]) for n in names)]  # type: ignore[arg-type]
+
+
+def paired(obs: Iterable[Obs]) -> list[Obs]:
+    """Trades with at least one control among ``obs`` and every control (controls of a dropped trade stay)."""
+    obs = list(obs)
+    with_ctl = {o.tid for o in obs if o.y == 0}
+    return [o for o in obs if o.y == 0 or o.tid in with_ctl]
+
+
+def orphan_controls(obs: Iterable[Obs]) -> int:
+    """Controls whose own trade is not among ``obs`` (it dropped out on a missing factor; they stay in the AUC)."""
+    obs = list(obs)
+    have = {o.tid for o in obs if o.y == 1}
+    return sum(1 for o in obs if o.y == 0 and o.tid not in have)
+
+
+def drop_cross_cut(obs: Mapping[str, Sequence[Obs]], cut_day: date) -> tuple[dict[str, list[Obs]], dict[str, int]]:
+    """Re-split rule of robustness (д) (amendment 27.12 (8), fixed before any factor value): after the trades are
+    re-assigned by the new cut, a test control with ET day < ``cut_day`` and a train control with ET day >= ``cut_day``
+    are dropped (controls were chosen inside the old parts, so some lie on the other side of the new cut). Trades
+    are kept; the weights 1/k_i are counted afterwards over what is left (``obs_weights``). Returns the rows and the
+    number dropped per part."""
+    out: dict[str, list[Obs]] = {}
+    dropped: dict[str, int] = {}
+    for part, rows in obs.items():
+        wrong = (lambda d: d < cut_day) if part == "test" else (lambda d: d >= cut_day)
+        out[part] = [o for o in rows if o.y == 1 or not wrong(o.day)]
+        dropped[part] = len(rows) - len(out[part])
+    return out, dropped
+
+
+def obs_weights(obs: Sequence[Obs]) -> np.ndarray:
+    """Weight 1 per trade, 1/k_i per control, k_i = controls of the same trade among ``obs`` (after exclusions)."""
+    k = Counter(o.tid for o in obs if o.y == 0)
+    return np.array([1.0 if o.y == 1 else 1.0 / k[o.tid] for o in obs])
+
+
+@dataclass(frozen=True)
+class Fit:
+    names: tuple[str, ...]
+    mean: np.ndarray
+    sd: np.ndarray
+    beta: np.ndarray  # [intercept, coefficients on standardised factors]
+    n_trades: int
+    n_controls: int
+
+
+def _matrix(obs: Sequence[Obs], names: Sequence[str]) -> np.ndarray:
+    return np.array([[float(o.x[n]) for n in names] for o in obs], dtype=float).reshape(len(obs), len(names))  # type: ignore[arg-type]
+
+
+def fit_model(train: Sequence[Obs], names: Sequence[str], lam: float = L2_LAMBDA) -> Fit:
+    """Registered model on the complete train rows: standardise by train mean / SD (SD 0 -> 1), L2 logistic, no
+    sample weights, no tuning."""
+    rows = complete(train, names)
+    y = np.array([o.y for o in rows], dtype=float)
+    if not rows or y.min() == y.max():
+        raise ValueError("train needs trades and controls with complete factors")
+    x = _matrix(rows, names)
+    m, sd = x.mean(0), x.std(0)
+    sd = np.where(sd > 0, sd, 1.0)
+    b = fit_l2_logistic((x - m) / sd, y, lam)
+    return Fit(tuple(names), m, sd, b, int(y.sum()), int(len(y) - y.sum()))
+
+
+def score(fit: Fit, obs: Sequence[Obs]) -> np.ndarray:
+    """Linear score (log-odds without the intercept) of complete rows; the caller passes complete rows only."""
+    return ((_matrix(obs, fit.names) - fit.mean) / fit.sd) @ fit.beta[1:]
+
+
+@dataclass(frozen=True)
+class AucResult:
+    n_trades: int
+    n_controls: int
+    n_trade_days: int
+    auc: float
+    lo: float
+    hi: float
+    dropped: float  # share of bootstrap draws without a trade or a control
+
+
+NAN_RESULT = AucResult(0, 0, 0, float("nan"), float("nan"), float("nan"), float("nan"))
+
+
+def evaluate(scores: Sequence[float], obs: Sequence[Obs], days: Sequence[date], seed: int = SEED, n_boot: int = N_BOOT_RUN) -> AucResult:
+    """Weighted AUC (control weight 1/k_i over ``obs``) with the percentile CI of the day-block bootstrap over the
+    NYSE ``days`` of the part (every trade and control of a drawn day enters with its multiplicity). Rows must be
+    ``paired``; without a trade or a control the result is NaN. ``n_boot`` 0 -> AUC only."""
+    s = np.asarray(scores, dtype=float)
+    y = np.array([o.y for o in obs])
+    if len(obs) == 0 or y.min() == y.max():
+        return NAN_RESULT
+    w = obs_weights(obs)
+    di = {d: i for i, d in enumerate(days)}
+    if any(o.day not in di for o in obs):
+        raise ValueError("an observation lies outside the bootstrap days")
+    dd = np.array([di[o.day] for o in obs])
+    t, c = y == 1, y == 0
+    auc = weighted_auc(s[t], s[c], w[c])
+    if n_boot <= 0:
+        lo = hi = dr = float("nan")
+    else:
+        lo, hi, dr = day_block_bootstrap(s[t], dd[t], s[c], w[c], dd[c], len(days), np.random.default_rng(seed), n_boot)
+    return AucResult(int(t.sum()), int(c.sum()), len(set(dd[t].tolist())), auc, lo, hi, dr)
+
+
+def model_auc(
+    train: Sequence[Obs], test: Sequence[Obs], names: Sequence[str], days: Sequence[date], seed: int = SEED, n_boot: int = N_BOOT_RUN
+) -> tuple[Fit, AucResult]:
+    """Fit on the train part, score the complete paired test rows, weighted AUC and its day-block CI."""
+    fit = fit_model(paired(complete(train, names)), names)
+    rows = paired(complete(test, names))
+    return fit, evaluate(score(fit, rows), rows, days, seed, n_boot) if rows else NAN_RESULT
+
+
+def single_factor(train: Sequence[Obs], test: Sequence[Obs], name: str) -> dict[str, float | int | bool | None]:
+    """Weighted single-factor AUC on train and test; orientation from train (AUC < 0.5 -> the factor is negated);
+    ``stable`` = oriented train >= 0.58 and oriented test >= 0.55 (exploratory, no gate)."""
+    tr, te = paired(complete(train, [name])), paired(complete(test, [name]))
+    out: dict[str, float | int | bool | None] = {"n_train": sum(o.y for o in tr), "n_test": sum(o.y for o in te)}
+    a_tr = evaluate([float(o.x[name]) for o in tr], tr, sorted({o.day for o in tr}), n_boot=0).auc if tr else float("nan")  # type: ignore[arg-type]
+    a_te = evaluate([float(o.x[name]) for o in te], te, sorted({o.day for o in te}), n_boot=0).auc if te else float("nan")  # type: ignore[arg-type]
+    sign = 1.0 if not a_tr < 0.5 else -1.0
+    o_tr = a_tr if sign > 0 else 1 - a_tr
+    o_te = a_te if sign > 0 else 1 - a_te
+    out.update({"auc_train": a_tr, "auc_test": a_te, "sign": sign, "oriented_train": o_tr, "oriented_test": o_te})
+    out["stable"] = bool(o_tr >= STABLE_TRAIN and o_te >= STABLE_TEST)
+    return out
+
+
+def false_stable_any(n_factors: int, p: float = FALSE_STABLE_PER_FACTOR) -> float:
+    """Probability under H0 that at least one of ``n_factors`` independent factors looks stable."""
+    return 1 - (1 - p) ** n_factors
+
+
+def own_bucket(obs: Sequence[Obs]) -> list[Obs]:
+    """Descriptive row (26.12 (6б)): only controls from the trade's own 30-min ET bucket; trades left without one drop."""
+    return paired([o for o in obs if o.y == 1 or o.own])
+
+
+def top_trade_days(obs: Sequence[Obs], n: int = 2) -> list[date]:
+    """The ``n`` days with the most trades (ties: the earlier day first)."""
+    cnt = Counter(o.day for o in obs if o.y == 1)
+    return [d for d, _ in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+
+def without_days(obs: Sequence[Obs], days: Iterable[date]) -> list[Obs]:
+    drop = set(days)
+    return paired([o for o in obs if o.day not in drop])
+
+
+def gate_verdict(auc: float, lo: float, power_fit_075: float, live_auc: float | None = None) -> tuple[str, str]:
+    """Registered verdict (27.12): AUC >= 0.65 and CI lower bound > 0.55 -> ✓ (item 5 only if the live-only AUC >= 0.60,
+    else "possible publication selection"); failed and fit power at 0.75 >= 0.80 -> ✗ (AUC >= 0.75 rejected, 0.70 not
+    excluded); failed with less power, or no AUC -> ◯."""
+    if not (math.isfinite(auc) and math.isfinite(lo)):
+        return "◯", "no AUC (no paired rows)"
+    if auc >= GATE_AUC and lo > GATE_LO:
+        if live_auc is not None and math.isfinite(live_auc) and live_auc >= LIVE_AUC_MIN:
+            return "✓", "gate passed; live-only AUC >= 0.60: item 5 may start"
+        return "✓", "gate passed; possible publication selection (live-only AUC < 0.60 or n/a): item 5 does not start"
+    if power_fit_075 >= POWER_FIT_MIN:
+        return "✗", "gate failed: discrimination with AUC >= 0.75 rejected, 0.70 not excluded"
+    return "◯", "gate failed with fit power at 0.75 < 0.80: too little data"

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import math
 import time
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -641,3 +642,507 @@ def test_archive_parser_null_and_between():
     assert m.price_field("tool stop 81,619.7 (from tool entry ≈82,043) — null for the real position") == 81619.7
     assert m.price_field(68114) == 68114.0
     assert m.is_null("nullable 65 000") is False
+
+
+# ---------------------------------------------------------------- factor stage (step 3 of amendment 27.12 (7))
+
+T0 = 29_500_000  # an epoch minute (2026-02-01 UTC); synthetic data only
+T0_MS = T0 * 60_000
+
+
+def _agg(rows):
+    """aggTrades columns from (ts_ms, price, qty, is_buyer_maker) tuples."""
+    ts, px, q, ibm = zip(*rows, strict=True)
+    return {
+        "ts_ms": np.array(ts, dtype=np.int64),
+        "price": np.array(px, float),
+        "qty": np.array(q, float),
+        "is_buyer_maker": np.array(ibm, bool),
+    }
+
+
+def test_taker_imbalance_window_is_closed_before_t0():
+    a = _agg([(T0_MS - 60_000, 100.0, 3.0, False), (T0_MS - 1, 100.0, 1.0, True), (T0_MS, 100.0, 50.0, True)])
+    assert sef.taker_imbalance(a, T0_MS - 15 * 60_000, T0_MS) == pytest.approx((300 - 100) / 400)
+    assert sef.taker_imbalance(a, T0_MS - 15 * 60_000, T0_MS - 120_000) is None  # no trades -> missing, not 0
+    assert sef.taker_imbalance(None, 0, T0_MS) is None
+
+
+def test_large_net_share_and_poc_offset():
+    # a sweep: two aggTrades of one taker in the same ms (3000 + 3000 BTC at 100 = 600 000 USD) is one large order
+    a = _agg([(T0_MS - 5000, 100.0, 3000.0, False), (T0_MS - 5000, 100.0, 3000.0, False), (T0_MS - 4000, 100.0, 1000.0, True)])
+    assert sef.large_net_share(a, T0_MS - 900_000, T0_MS) == pytest.approx(600_000 / 700_000)
+    b = _agg([(T0_MS - 9000, 103.0, 5.0, False), (T0_MS - 8000, 107.0, 5.0, True), (T0_MS - 7000, 121.0, 1.0, False)])
+    # most base volume in the level [100, 110): POC centre 105
+    assert sef.poc_offset(b, T0_MS - 3_600_000, T0_MS, 110.0) == pytest.approx((110 - 105) / 110)
+    assert sef.poc_offset(b, T0_MS - 3_600_000, T0_MS, None) is None
+
+
+def test_volume_ratio_log_analytic():
+    q = dict.fromkeys(range(T0 - 1455, T0), 1.0)
+    for m in range(T0 - 15, T0):
+        q[m] = 2.0
+    q[T0] = 1e9  # the t0 minute is never read
+    assert sef.volume_ratio_log(q, T0) == pytest.approx(math.log(2.0))
+    del q[T0 - 1000]
+    assert sef.volume_ratio_log(q, T0) is None
+
+
+def _bars(n_prior=1600, r_prior=0.001, r_last=0.002):
+    """Geometric closes: constant 1m log return r_prior up to t0-61, then r_last; high = close + 1, low = close - 1."""
+    close, lp = {}, math.log(100.0)
+    for m in range(T0 - n_prior, T0 + 5):
+        lp += r_last if m >= T0 - 60 else r_prior
+        close[m] = math.exp(lp)
+    high = {m: c + 1 for m, c in close.items()}
+    low = {m: c - 1 for m, c in close.items()}
+    return sef.Bars1m(close, high, low, dict.fromkeys(close, 1.0))
+
+
+def test_price_factors_analytic():
+    b = _bars()
+    q = sef.price_factors(b, T0, 1)
+    c = b.close
+    assert q["Q1"] == pytest.approx(c[T0 - 1] / c[T0 - 16] - 1)
+    assert q["Q2"] == pytest.approx(c[T0 - 1] / c[T0 - 61] - 1)
+    assert q["Q5"] == pytest.approx(math.log(2.0))  # RMS 0.002 over RMS 0.001
+    hi = max(c[m] for m in range(T0 - 60, T0)) + 1
+    lo = min(c[m] for m in range(T0 - 60, T0)) - 1
+    assert q["Q4"] == pytest.approx((hi - lo) / c[T0 - 1])
+    block_low = min(c[m] for m in range(T0 - 61, T0 - 1)) - 1
+    assert q["Q3"] == pytest.approx((block_low - (c[T0 - 1] - 1)) / c[T0 - 1])
+    s = sef.price_factors(b, T0, -1)
+    assert s["Q1"] == pytest.approx(-q["Q1"]) and s["Q4"] == q["Q4"] and s["Q5"] == q["Q5"]
+    block_high = max(c[m] for m in range(T0 - 61, T0 - 1)) + 1
+    assert s["Q3"] == pytest.approx((c[T0 - 1] + 1 - block_high) / c[T0 - 1])
+
+
+def _book_rows(warm_minute=None):
+    rows = {}
+    for m in range(T0 - 40, T0 + 3):
+        rows[m] = {"ts": m * 60, "bid_usd_05": 300.0, "ask_usd_05": 100.0, "bid_usd_1": 500.0, "ask_usd_1": 500.0,
+                   "walls_bid": 3, "walls_ask": 1, "source": "snapshot", "warm_s": None}  # fmt: skip
+    rows[T0 - 16] = {**rows[T0 - 16], "bid_usd_05": 100.0, "ask_usd_05": 100.0}
+    if warm_minute is not None:
+        rows[warm_minute] = {**rows[warm_minute], "source": "warm", "warm_s": 10}
+    return rows
+
+
+def _walls():
+    lo = (T0 - 30) * 60_000
+    return [
+        {"side": "bid", "reason": "withdrawn", "close_ms": lo},  # at the window start: in
+        {"side": "bid", "reason": "withdrawn", "close_ms": T0_MS - 1},
+        {"side": "ask", "reason": "withdrawn", "close_ms": T0_MS - 60_000},
+        {"side": "ask", "reason": "pulled_near", "close_ms": T0_MS - 60_000},  # not withdrawn: out
+        {"side": "ask", "reason": "withdrawn", "close_ms": T0_MS},  # at t0: out
+        {"side": "ask", "reason": "withdrawn", "close_ms": lo - 1},  # before the window: out
+    ]
+
+
+def test_book_factors_and_p12_coverage_rule():
+    f = sef.book_factors(_book_rows(), _walls(), T0)
+    assert f["P8"] == pytest.approx(0.5) and f["P9"] == pytest.approx(0.0)
+    assert f["P10"] == pytest.approx(0.5) and f["P11"] == 2.0 and f["P12"] == 1.0
+    assert sef.book_factors(_book_rows(), None, T0)["P12"] is None  # a wall file missing -> unknown, not 0
+    g = sef.book_factors(_book_rows(warm_minute=T0 - 31), _walls(), T0)
+    assert g["P12"] is None and g["P8"] == pytest.approx(0.5)  # a warm-up row inside t0-31 .. t0-1
+    h = sef.book_factors(_book_rows(warm_minute=T0 - 1), _walls(), T0)
+    assert h["P8"] is None and h["P11"] is None and h["P10"] is None
+    ok_warm = _book_rows()
+    ok_warm[T0 - 1] = {**ok_warm[T0 - 1], "source": "warm", "warm_s": 3600}  # warmed up long enough: usable
+    assert sef.book_factors(ok_warm, _walls(), T0)["P8"] == pytest.approx(0.5)
+
+
+def _inputs(after=False):
+    """Full synthetic inputs at T0; ``after`` changes every value at or after t0 (and nothing before)."""
+    rng = np.random.default_rng(7)
+    ts = np.sort(rng.integers(T0_MS - 3_600_000, T0_MS + 600_000, 4000))
+    px = 100.0 + rng.normal(0, 0.5, len(ts))
+    q = rng.exponential(2.0, len(ts))
+    q[::500] = 8000.0  # some large orders
+    ibm = rng.random(len(ts)) < 0.45
+    if after:
+        late = ts >= T0_MS
+        px[late] += 50.0
+        q[late] *= 10
+        ibm[late] = ~ibm[late]
+    agg_um = {"ts_ms": ts, "price": px, "qty": q, "is_buyer_maker": ibm}
+    agg_spot = {"ts_ms": ts, "price": px * 1.001, "qty": q[::-1].copy(), "is_buyer_maker": ibm[::-1].copy()}
+    b = _bars()
+    rows = _book_rows()
+    walls = _walls()
+    if after:
+        for m in list(b.close):
+            if m >= T0:
+                b.close[m] *= 2  # type: ignore[index]
+                b.high[m] *= 3  # type: ignore[index]
+                b.qvol[m] = 1e9  # type: ignore[index]
+        for m in rows:
+            if m >= T0:
+                rows[m] = {**rows[m], "bid_usd_05": 1.0, "walls_bid": 99}
+        walls = [*walls, {"side": "bid", "reason": "withdrawn", "close_ms": T0_MS + 5}]
+    return b, agg_um, agg_spot, rows, walls
+
+
+def test_entry_factors_no_lookahead_and_side_sign():
+    """Only closed data before t0: changing every value at or after t0 leaves all factors unchanged."""
+    b, um, sp, rows, walls = _inputs()
+    f = sef.entry_factors(T0, 1, b, um, sp, rows, walls)
+    assert set(f) == set(sef.P_NAMES) | set(sef.Q_NAMES)
+    assert all(v is not None for v in f.values())
+    assert f["P4"] == pytest.approx(f["P2"] - f["P1"])
+    assert f["P6"] != 0.0  # the large orders are inside the window
+    g = sef.entry_factors(T0, 1, *_inputs(after=True))
+    assert g == pytest.approx(f)
+    s = sef.entry_factors(T0, -1, b, um, sp, rows, walls)
+    for n in (*sef.P_NAMES, "Q1", "Q2"):
+        want = f[n] if n not in sef.SIGNED else -f[n]
+        assert s[n] == pytest.approx(want), n
+    assert s["Q4"] == f["Q4"] and s["Q5"] == f["Q5"] and s["P5"] == f["P5"]
+    miss = sef.entry_factors(T0, 1, b, None, sp, rows, walls)
+    assert miss["P1"] is None and miss["P4"] is None and miss["P6"] is None and miss["P2"] is not None
+    with pytest.raises(ValueError):
+        sef.entry_factors(T0, 0, b, um, sp, rows, walls)
+
+
+def _obs(tid, y, x, day=date(2026, 11, 2), own=True):
+    return sef.Obs(tid, y, T0 + tid * 100 + y, day, {"P1": x, "P2": 0.0}, own)
+
+
+def test_fit_standardises_on_train_only_and_test_does_not_change_it():
+    rng = np.random.default_rng(3)
+    train = [_obs(i, 1, 1.0 + rng.normal()) for i in range(30)] + [_obs(i, 0, rng.normal() * 3 + 10) for i in range(30) for _ in range(2)]
+    fit = sef.fit_model(train, ["P1", "P2"])
+    xs = np.array([o.x["P1"] for o in train])
+    assert fit.mean[0] == pytest.approx(xs.mean()) and fit.sd[0] == pytest.approx(xs.std())
+    assert fit.sd[1] == 1.0  # constant factor: SD 0 -> 1, its coefficient stays 0
+    assert abs(fit.beta[2]) < 1e-9
+    test_a = [_obs(100, 1, 5.0), _obs(100, 0, 0.0)]
+    test_b = [_obs(100, 1, 500.0), _obs(100, 0, -40.0)]
+    f1, _ = sef.model_auc(train, test_a, ["P1", "P2"], [date(2026, 11, 2)], n_boot=0)
+    f2, _ = sef.model_auc(train, test_b, ["P1", "P2"], [date(2026, 11, 2)], n_boot=0)
+    assert np.allclose(f1.beta, f2.beta) and np.allclose(f1.mean, f2.mean)
+    sc = sef.score(fit, test_a)
+    assert sc[0] == pytest.approx((5.0 - fit.mean[0]) / fit.sd[0] * fit.beta[1])
+
+
+def test_evaluate_weights_bootstrap_and_missing_rows():
+    d1, d2 = date(2026, 11, 2), date(2026, 11, 3)
+    # trade 1 (k = 1) beats its control; trade 2 (k = 2) loses to one of its two controls and beats the other
+    obs = [_obs(1, 1, 5.0, d1), _obs(1, 0, 1.0, d1), _obs(2, 1, 3.0, d2), _obs(2, 0, 4.0, d2), _obs(2, 0, 2.0, d2)]
+    r = sef.evaluate([o.x["P1"] for o in obs], obs, [d1, d2], n_boot=200)
+    # weights: control of 1 -> 1, controls of 2 -> 0.5 each; sum w0 = 2
+    want = ((1 * 1 + 1 * 0.5 + 1 * 0.5) + (1 * 1 + 0 * 0.5 + 1 * 0.5)) / (2 * 2)
+    assert r.auc == pytest.approx(want) and r.n_trades == 2 and r.n_controls == 3 and r.n_trade_days == 2
+    assert r.lo <= r.auc <= r.hi and 0 <= r.dropped < 1
+    with pytest.raises(ValueError):
+        sef.evaluate([1.0, 0.0], obs[:2], [d2])  # a row outside the bootstrap days
+    # a missing factor drops the trade row (no replacement); its controls stay, the trade count shrinks
+    gone = [*obs[:2], sef.Obs(2, 1, 0, d2, {"P1": None, "P2": 0.0}), *obs[3:]]
+    rows = sef.paired(sef.complete(gone, ["P1"]))
+    assert sum(o.y for o in rows) == 1 and sum(1 - o.y for o in rows) == 3
+    # perfect separation: AUC 1 and a degenerate CI at 1
+    sep = [_obs(i, 1, 10.0 + i, d1 if i % 2 else d2) for i in range(4)] + [_obs(i, 0, float(i), d1 if i % 2 else d2) for i in range(4)]
+    r2 = sef.evaluate([o.x["P1"] for o in sep], sep, [d1, d2], n_boot=100)
+    assert r2.auc == 1.0 and r2.lo == 1.0 and r2.hi == 1.0
+
+
+def test_gate_verdict_logic():
+    ok = sef.gate_verdict(0.70, 0.56, 0.824, 0.65)
+    assert ok[0] == "✓" and "item 5 may start" in ok[1]
+    assert "publication" in sef.gate_verdict(0.70, 0.56, 0.824, 0.55)[1]
+    assert "publication" in sef.gate_verdict(0.70, 0.56, 0.824, None)[1]
+    assert sef.gate_verdict(0.65, 0.5501, 0.5)[0] == "✓"  # passing the gate does not depend on power
+    assert sef.gate_verdict(0.649, 0.60, 0.824)[0] == "✗"
+    assert sef.gate_verdict(0.80, 0.55, 0.824)[0] == "✗"  # the lower bound must be strictly above 0.55
+    assert sef.gate_verdict(0.60, 0.50, 0.79)[0] == "◯"
+    assert sef.gate_verdict(float("nan"), float("nan"), 0.9)[0] == "◯"
+
+
+def test_own_bucket_top_days_and_false_stability():
+    d1, d2, d3 = date(2026, 11, 2), date(2026, 11, 3), date(2026, 11, 4)
+    obs = [
+        _obs(1, 1, 1.0, d1),
+        _obs(1, 0, 0.0, d1, own=False),
+        _obs(2, 1, 1.0, d2),
+        _obs(2, 0, 0.0, d2),
+        _obs(3, 1, 1.0, d2),
+        _obs(3, 0, 0.0, d3),
+    ]
+    ob = sef.own_bucket(obs)
+    assert {o.tid for o in ob if o.y == 1} == {2, 3} and all(o.own for o in ob)
+    assert sef.top_trade_days(obs) == [d2, d1]
+    wd = sef.without_days(obs, [d2])
+    assert {o.tid for o in wd if o.y == 1} == {1}
+    assert sef.false_stable_any(15) == pytest.approx(1 - (1 - 0.046 * 0.18) ** 15)
+    assert 0.11 < sef.false_stable_any(15) < 0.14
+
+
+def _synthetic_run(signal=1.5, seed=11):
+    """Trades / lists / factor table of a synthetic run: train Aug-Oct 2026, test Nov-Dec 2026, P1 carries the signal."""
+    mod = _runner()
+    rng = np.random.default_rng(seed)
+    split, freeze = date(2026, 10, 29), date(2026, 12, 27)
+    tr_days = mod.nyse_days(date(2026, 8, 3), date(2026, 10, 28))[:50]
+    te_days = mod.nyse_days(split, date(2026, 12, 24))[:30]
+    trades, lists, table = {}, {k: {} for k in ("M", "C1", "C2", "M_K10", "M_gap15", "M_t0cons")}, {}
+
+    def put(m, side, y):
+        x = {n: float(rng.normal()) for n in sef.P_NAMES + sef.Q_NAMES}
+        x["P1"] += signal * y
+        table[(m, side)] = x
+
+    tid = 0
+    for part, days in (("train", tr_days), ("test", te_days)):
+        for d in days:
+            tid += 1
+            t0 = int(datetime(d.year, d.month, d.day, 15, 0, tzinfo=UTC).timestamp()) // 60
+            side = 1 if tid % 3 else -1
+            trades[tid] = {"t0": t0, "side": side, "part": part, "live": tid % 2 == 0, "ann": False,
+                           "t0cons": t0 - 2, "z": (0.001, -0.002), "brk": tid % 4 == 0}  # fmt: skip
+            put(t0, side, 1)
+            put(t0 - 2, side, 1)
+            if tid in (7, 60):  # k_i = 0: no controls in any list
+                continue
+            ctl = [t0 + 7 + 6 * j for j in range(3)]
+            for m in ctl:
+                put(m, side, 0)
+            for mode in lists:
+                lists[mode][tid] = {"part": part, "side": side, "minutes": list(ctl)}
+    return mod, trades, lists, table, split, freeze
+
+
+def test_analyse_on_synthetic_data_end_to_end():
+    mod, trades, lists, table, split, freeze = _synthetic_run()
+    res = mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.824, sd=(0.001, 0.002), n_boot=100)
+    assert res["bootstrap_days"][2] == 40
+    assert res["main"]["auc"] > 0.75 and res["verdict"][0] == "✓"
+    assert {k["id"] for k in res["k0"]} == {7, 60}
+    assert res["k0"][0]["z_sd"] == pytest.approx([1.0, -1.0])
+    assert res["robust"]["z_dedup15"]["status"].startswith("not computed")
+    for key in mod.ROBUST_LABELS:
+        assert key in res["robust"], key
+    assert res["single"]["P1"]["stable"] is True and "P1" in res["stable"]
+    assert "Q1" not in res["single"] and "Q1" in res["single_C2"]
+    # a missing factor on one paired test trade: the actual n shrinks, no replacement
+    t_miss = next(t for t, v in trades.items() if v["part"] == "test" and t in lists["M"])
+    table[(trades[t_miss]["t0"], trades[t_miss]["side"])]["P12"] = None
+    res2 = mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.824, n_boot=0)
+    assert res2["dropped_test_ids"] == [t_miss] and res2["n_paired_test_complete"] == res["n_paired_test_complete"] - 1
+    assert res2["coverage"]["test_trades"]["P12"] == 1
+    meta = {"run_day": "2026-12-28", "code": "abc", "command": "cmd", "n_boot": 100, "seed": sef.SEED, "power_direct_070": 0.677,
+            "power_fit_075": 0.824, "data": {"days": 3}, "raw": ["verdict ✓"]}  # fmt: skip
+    text = mod.write_report(res, meta)
+    assert "## Вердикт" in text and "**✓**" in text and "(6а)" in text and "0.677" in text and "| 7 | train |" in text
+    assert "(з) дедуплікація 15 хв" in text and "P5 (обсяг" in text
+
+
+def test_analyse_without_signal_fails_gate_as_registered():
+    mod, trades, lists, table, split, freeze = _synthetic_run(signal=0.0, seed=5)
+    res = mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.824, n_boot=200)
+    assert res["verdict"][0] == "✗"
+    res2 = mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.70, n_boot=200)
+    assert res2["verdict"][0] == "◯"
+
+
+def test_parse_lists_and_frozen_trades_refuse_inconsistent_inputs():
+    mod = _runner()
+    text = "M\ttest\t5\t+1\t2026-11-02T15:10Z\nM\ttest\t5\t+1\t2026-11-03T15:10Z\nC2\ttrain\t1\t-1\t2026-10-01T15:00Z\n"
+    lists = mod.parse_lists(text)
+    assert lists["M"][5]["minutes"] == [mod._iso_minute("2026-11-02T15:10Z"), mod._iso_minute("2026-11-03T15:10Z")]
+    with pytest.raises(ValueError):
+        mod.parse_lists(text + "M\ttest\t5\t-1\t2026-11-04T15:10Z\n")
+    t0 = mod._t0_minute("2026-11-02 15:00")
+    rows = [{"id": 5, "side": "long", "fill_ms": t0 * 60_000, "entry_ms": None, "prec": 1, "live": True, "ann": None}]
+    split_min = mod._t0_minute("2026-10-29 00:00")
+    tr = mod.frozen_trades({"covered_t0": [[5, "2026-11-02 15:00"]]}, rows, lists, split_min)
+    assert tr[5]["part"] == "test" and tr[5]["t0cons"] is None and tr[5]["live"] is True
+    with pytest.raises(ValueError):
+        mod.frozen_trades({"covered_t0": [[5, "2026-11-02 15:01"]]}, rows, lists, split_min)
+    with pytest.raises(ValueError):
+        mod.frozen_trades({"covered_t0": [[6, "2026-11-02 15:00"]]}, rows, lists, split_min)
+    with pytest.raises(ValueError):  # side of the table differs from the frozen list
+        mod.frozen_trades({"covered_t0": [[5, "2026-11-02 15:00"]]}, [{**rows[0], "side": "short"}], lists, split_min)
+    with pytest.raises(ValueError):
+        mod.frozen_trades({"covered_t0": [[5, "2026-11-02 15:00"]]}, [{**rows[0], "side": 1}], lists, split_min)
+    ev = mod.needed_events(tr, lists)
+    assert ev[t0] == {1} and ev[mod._iso_minute("2026-10-01T15:00Z")] == {-1}
+
+
+def test_collect_factors_wiring_on_a_fake_runtime(tmp_path):
+    """I/O wiring of the factor stage with a fake runtime and a synthetic fold (no network, no real file)."""
+    mod = _runner()
+    from tradedesk.analytics.spot_book_history import FOLD_VERSION
+
+    m = mod._t0_minute("2026-11-02 15:00")
+    calls = {"vision": [], "agg": []}
+
+    class Vision:
+        async def um_klines_daily(self, sym, interval, day):
+            calls["vision"].append(day)
+            a = mod._t0_minute(f"{day} 00:00")
+            return SimpleNamespace(
+                data=[[(a + i) * 60_000, 100.0, 101.0 + i % 3, 99.0, 100.0 + (i % 7) * 0.1, 1.0, 100.0 + i % 5] for i in range(1440)]
+            )
+
+    class Agg:
+        async def windows(self, market, symbol, wins, skip_missing=False):
+            calls["agg"].append((market, len(wins)))
+            out = []
+            for a, z in wins:
+                ts = np.arange(a, z, 10_000, dtype=np.int64)
+                out.append({"start_ms": a, "end_ms": z, "ts_ms": ts, "price": np.full(len(ts), 100.0), "qty": np.ones(len(ts)),
+                            "is_buyer_maker": np.arange(len(ts)) % 3 == 0, "missing": [] if market == "um" else ["x"],
+                            "blocks_downloaded": 0, "blocks_cached": 1})  # fmt: skip
+            return SimpleNamespace(data=out)
+
+    rt = SimpleNamespace(binance_vision=Vision(), binance_aggtrades=Agg())
+    book = tmp_path / "book"
+    for h in (14, 15):
+        d = book / "2026-11-02"
+        d.mkdir(parents=True, exist_ok=True)
+        a = mod._t0_minute(f"2026-11-02 {h:02d}:00")
+        rows = [{"ts": (a + i) * 60, "bid_usd_05": 2.0, "ask_usd_05": 1.0, "bid_usd_1": 1.0, "ask_usd_1": 1.0, "walls_bid": 1,
+                 "walls_ask": 0, "source": "snapshot", "warm_s": None} for i in range(60)]  # fmt: skip
+        (d / f"{h:02d}.json").write_text(json.dumps({"fold_version": FOLD_VERSION, "rows": rows, "walls": []}))
+    trades = {1: {"t0": m, "side": 1, "part": "test", "live": True, "ann": None, "t0cons": None}}
+    table, cov = asyncio.run(mod.collect_factors(rt, {m: {1, -1}}, trades, tmp_path / "cache", book))
+    f = table[(m, 1)]
+    assert f["P1"] == pytest.approx(table[(m, -1)]["P1"] * -1) and f["P1"] > 0
+    assert f["P2"] is None and f["P4"] is None  # spot day missing in the fake archive -> missing, not 0
+    assert f["P8"] == pytest.approx(1 / 3) and f["P12"] == 0.0 and f["P5"] is not None and f["Q5"] is not None
+    assert sorted(calls["vision"]) == ["2026-11-01", "2026-11-02"] and ("um", 1) in calls["agg"]
+    assert cov["agg_missing"]["spot"] == 1 and cov["k1m_days"] == 2 and cov["book_files_bad_or_absent"] == 0
+    assert trades[1]["z"] is not None and trades[1]["brk"] in (True, False)
+    assert (tmp_path / "cache" / "k1m_full" / "2026-11-02.json").exists()
+    assert cov["k1m_gaps"] == {} and cov["warm_by_minute"] == {m: 0.0}
+    # --train-dry guard: a cut at the next 00:00 UTC passes, an event at/after the cut raises before any read
+    n_vision = len(calls["vision"])
+    table2, _ = asyncio.run(
+        mod.collect_factors(rt, {m: {1}}, trades, tmp_path / "cache", book, cutoff_min=mod._t0_minute("2026-11-03 00:00"))
+    )
+    assert table2[(m, 1)] == table[(m, 1)]
+    with pytest.raises(AssertionError):
+        asyncio.run(mod.collect_factors(rt, {m: {1}}, trades, tmp_path / "c2", book, cutoff_min=mod._t0_minute("2026-11-02 00:00")))
+    assert len(calls["vision"]) == n_vision  # cached days, and nothing read for the refused call
+    # a day of the 1m archive short of 1440 minutes is reported
+    (tmp_path / "cache" / "k1m_full" / "2026-11-01.json").unlink()
+
+    class ShortVision(Vision):
+        async def um_klines_daily(self, sym, interval, day):
+            f = await super().um_klines_daily(sym, interval, day)
+            return SimpleNamespace(data=f.data[:-3])
+
+    rt2 = SimpleNamespace(binance_vision=ShortVision(), binance_aggtrades=Agg())
+    _, cov3 = asyncio.run(mod.collect_factors(rt2, {m: {1}}, trades, tmp_path / "cache", book))
+    assert cov3["k1m_gaps"] == {"2026-11-01": 3}
+
+
+def _mini_obs():
+    d1, d2, d3 = date(2026, 10, 30), date(2026, 11, 3), date(2026, 11, 4)
+    o = lambda tid, y, d: sef.Obs(tid, y, 0, d, {"P1": 1.0})  # noqa: E731
+    train = [o(1, 1, d1), o(1, 0, d1), o(1, 0, d3)]
+    test = [o(2, 1, d3), o(2, 0, d1), o(2, 0, d2), o(2, 0, d3)]
+    return {"train": train, "test": test}, d2
+
+
+def test_drop_cross_cut_rule_and_orphans():
+    obs, cut = _mini_obs()
+    out, dropped = sef.drop_cross_cut(obs, cut)
+    assert dropped == {"train": 1, "test": 1}
+    assert [(o.y, o.day) for o in out["train"]] == [(1, date(2026, 10, 30)), (0, date(2026, 10, 30))]
+    assert [o.day for o in out["test"] if o.y == 0] == [date(2026, 11, 3), date(2026, 11, 4)]  # the cut day stays in test
+    assert sef.obs_weights(out["test"]).tolist() == [1.0, 0.5, 0.5]  # 1/k_i after the drop
+    assert sef.orphan_controls(out["test"]) == 0 and sef.orphan_controls(out["test"][1:]) == 2
+
+
+def test_warm_row_share():
+    t0 = 1000
+    rows = {x: {"source": "warm", "warm_s": 10**6} for x in range(t0 - 31, t0 - 21)}  # 10 usable warm rows
+    rows.update({x: {"source": "snapshot"} for x in range(t0 - 21, t0)})
+    rows[t0 - 1] = {"source": "warm", "warm_s": 1}  # in warm-up: not usable, not counted
+    rows[t0] = {"source": "warm", "warm_s": 10**6}  # at t0: never read
+    assert sef.warm_row_share(rows, t0) == pytest.approx(10 / 31)
+
+
+def test_robust_cut_drops_controls_across_the_new_cut():
+    """Critic C 27.12, blocker 1: controls of test trades chosen before the new cut must not kill row (д)."""
+    mod, trades, lists, table, split, freeze = _synthetic_run()
+    early = mnt(2026, 10, 30, 15, 40)  # a test-part day before the cut 2026-11-03
+    late = mnt(2026, 11, 5, 15, 40)  # a test-part day after it
+    cut_min = mnt(2026, 11, 3, 0, 0)
+    moved_test = moved_train = 0
+    for tid, t in trades.items():
+        if tid not in lists["M"] or t["part"] != "test":
+            continue
+        m = early + tid if t["t0"] >= cut_min else late + tid
+        table[(m, t["side"])] = dict.fromkeys(sef.P_NAMES + sef.Q_NAMES, 0.0)
+        lists["M"][tid] = {**lists["M"][tid], "minutes": [*lists["M"][tid]["minutes"], m]}
+        moved_test += m < cut_min
+        moved_train += m >= cut_min
+    assert moved_test > 0 and moved_train > 0
+    res = mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.824, n_boot=50)
+    row = res["robust"]["d_cut_2026-11-03"]
+    assert "auc" in row and math.isfinite(row["auc"]), row
+    assert row["cross_cut_dropped"] == {"train": moved_train, "test": moved_test}
+    assert "auc" in res["robust"]["d_cut_2026-11-16"]
+
+
+def test_main_row_not_computed_raises_instead_of_a_verdict():
+    mod, trades, lists, table, split, freeze = _synthetic_run()
+    for t in trades.values():
+        if t["part"] == "test":
+            table[(t["t0"], t["side"])]["P3"] = None
+    with pytest.raises(mod.MainRowError):
+        mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.824, n_boot=0)
+
+
+def _meta():
+    return {"run_day": "2026-12-28", "code": "abc", "command": "cmd", "n_boot": 50, "seed": sef.SEED, "power_direct_070": 0.677,
+            "power_fit_075": 0.824, "data": {"days": 3, "k1m_gaps": {"2026-11-02": 2}, "agg_missing": {"um": 0}}, "raw": ["x"]}  # fmt: skip
+
+
+def test_finish_run_is_atomic_and_report_rebuilds_from_json(tmp_path, monkeypatch):
+    mod, trades, lists, table, split, freeze = _synthetic_run()
+    warm = {mi: 0.25 for (mi, _s) in table}
+    res = mod.analyse(trades, lists, table, split=split, freeze=freeze, power_fit_075=0.824, n_boot=50, warm=warm)
+    out_json, report = tmp_path / "run.json", tmp_path / "report.md"
+    text = mod.finish_run(res, _meta(), trades, table, out_json, report)
+    assert report.read_text() == text and json.loads(out_json.read_text())["report_text"] == text
+    assert "0.808 на 34" in text and "mde_v3.txt" in text and "2026-11-02: −2" in text and "25.0%" in text
+    assert "сезонність не виключено" in text and "ознаки добової сезонності нема" not in text
+    assert "чия угода випала" in text and "(е) рахується не на всіх угодах" in text and "повтором не є" in text
+    report.unlink()
+    assert mod.report_from_json(out_json, report) == 0 and report.read_text() == text  # byte for byte
+    report.write_text("edited")
+    assert mod.report_from_json(out_json, report) == 2 and report.read_text() == "edited"  # never overwrites
+    # an exception while building the report leaves no file at all
+    out2, rep2 = tmp_path / "run2.json", tmp_path / "report2.md"
+
+    def boom(res, meta):
+        raise KeyError("x")
+
+    monkeypatch.setattr(mod, "write_report", boom)
+    with pytest.raises(KeyError):
+        mod.finish_run(res, _meta(), trades, table, out2, rep2)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["report.md", "run.json"]
+
+
+def test_train_part_refuses_entries_at_or_after_the_cut():
+    mod, trades, lists, table, split, freeze = _synthetic_run()
+    split_min = mnt(2026, 10, 29, 0, 0)
+    tr, ls, ev = mod.train_part(trades, lists, split_min)
+    assert tr and all(t["t0"] < split_min for t in tr.values()) and max(ev) < split_min
+    assert all(e["part"] == "train" for lst in ls.values() for e in lst.values())
+    tid = next(t for t, v in trades.items() if v["part"] == "test" and t in lists["M"])
+    bad = {**lists, "M": {**lists["M"], tid: {**lists["M"][tid], "part": "train"}}}
+    with pytest.raises(AssertionError):
+        mod.train_part(trades, bad, split_min)
+    tid2 = next(t for t, v in trades.items() if v["part"] == "train" and t in lists["M"])
+    late = {**lists, "C2": {**lists["C2"], tid2: {**lists["C2"][tid2], "minutes": [split_min + 600]}}}
+    with pytest.raises(AssertionError):  # a train control at/after the cut
+        mod.train_part(trades, late, split_min)
+    book = mod.BookStore(Path("/nonexistent"), cutoff_min=split_min)
+    with pytest.raises(AssertionError):
+        book.inputs(split_min + 5)

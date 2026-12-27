@@ -115,17 +115,19 @@ async def stage_fetch(cache: Path, first: date, last: date) -> None:
     async def one(kind: str, sym: str, d: date) -> None:
         nonlocal done
         p = CACHE_PATHS[kind](cache, sym, d)
+        # a recent day may simply not be published yet: its 404 is expected (not a provider failure in health)
+        old = d < datetime.now(UTC).date() - timedelta(days=3)
         async with sem:
             try:
                 if kind == "metrics":
-                    rows = (await rt.binance_vision.um_metrics_daily(sym, iso(d))).data
+                    rows = (await rt.binance_vision.um_metrics_daily(sym, iso(d), expect_404=not old)).data
                 else:
                     # [open_ms, open, high, low, close]: the day's 1m closes give the metrics file's own stamp lag
-                    rows = [x[:5] for x in (await rt.binance_vision.um_klines_daily(sym, "1m", iso(d))).data]
+                    rows = [x[:5] for x in (await rt.binance_vision.um_klines_daily(sym, "1m", iso(d), expect_404=not old)).data]
                 write_json(p, {"v": CACHE_VERSION, "rows": rows})
             except ProviderError as e:
-                # a recent day may simply not be published yet: no "missing" marker, so a later fetch tries again
-                if e.reason == "data_unavailable" and d < datetime.now(UTC).date() - timedelta(days=3):
+                # a recent day: no "missing" marker, so a later fetch tries again
+                if e.reason == "data_unavailable" and old:
                     write_json(p, {"v": CACHE_VERSION, "missing": e.reason})
                 else:
                     print(f"  {kind} {sym} {d}: {e.reason} {e.detail}", flush=True)

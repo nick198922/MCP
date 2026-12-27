@@ -188,6 +188,11 @@ REVIEWED: dict[str, tuple[int, str]] = {
         2,
         "_runtime is pinned by its caller make_server (rt.now = NOW); test_provider_slims_payloads reads the provider only",
     ),
+    "tests/test_verify_liq_map_calibration.py": (
+        1,
+        "stage_fetch decides 'fresh day' by the real clock (datetime.now in the script); the test takes today "
+        "(relative) and compares no fixed date with it",
+    ),
 }
 
 

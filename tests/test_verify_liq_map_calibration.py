@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import verify_liq_map_calibration as v  # noqa: E402
-from common_helpers import write_json  # noqa: E402
+from common_helpers import read_json, write_json  # noqa: E402
+
+from tradedesk.core.envelope import Fetched  # noqa: E402
+from tradedesk.core.errors import ProviderError  # noqa: E402
 
 # Real BTCUSDT 2025-10-10 rows 18:00-23:55 UTC of both archive versions (first version downloaded 2026-10-24, reissued
 # 2026-12-22) and the 1m closes of that day (the fixture the liquidation_map tool tests use).
@@ -91,3 +95,57 @@ def test_earlier_skipped_day_leaves_the_map_and_is_counted(tmp_path: Path) -> No
     assert b["ok"] and b["loaded"] == 1 and b["at_ts"] == AT_REISSUED
     assert b["skipped"] == {v.NO_KLINES: ["2025-10-09"]}
     assert v.excluded_reason(b, MAP_DAY) is None
+
+
+class _FakeVision:
+    """binance_vision stand-in: metrics answer; 1m klines answer for 2026-01-01 and are 404 otherwise.
+    Records the expect_404 flag of each call."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, bool]] = []
+
+    async def um_metrics_daily(self, sym: str, day: str, *, expect_404: bool = False) -> Fetched:
+        self.calls.append(("metrics", day, expect_404))
+        return Fetched([[1, 2.0, 3.0]], None)
+
+    async def um_klines_daily(self, sym: str, interval: str, day: str, *, expect_404: bool = False) -> Fetched:
+        self.calls.append(("klines", day, expect_404))
+        if day == "2026-01-01":  # served with 7 fields, the cache keeps 5
+            return Fetched([[1, 2, 3, 4, 5, 6, 7]], None)
+        raise ProviderError("binance_vision", "data_unavailable", "404")
+
+
+class _FakeRt:
+    def __init__(self) -> None:
+        self.binance_vision = _FakeVision()
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _fetch(monkeypatch, cache: Path, first: date, last: date) -> _FakeVision:
+    rt = _FakeRt()
+    monkeypatch.setattr(v, "build_server", lambda: (None, rt))
+    asyncio.run(v.stage_fetch(cache, first, last))
+    return rt.binance_vision
+
+
+def test_fetch_klines_cache_five_fields_and_old_404_is_marked(tmp_path: Path, monkeypatch) -> None:
+    ok, gone = date(2026, 1, 1), date(2026, 1, 2)
+    _fetch(monkeypatch, tmp_path, ok, gone)
+    assert read_json(v.klines_path(tmp_path, "BTCUSDT", ok)) == {"v": v.CACHE_VERSION, "rows": [[1, 2, 3, 4, 5]]}
+    assert read_json(v.klines_path(tmp_path, "BTCUSDT", gone)) == {"v": v.CACHE_VERSION, "missing": "data_unavailable"}
+    assert read_json(v.metrics_path(tmp_path, "ETHUSDT", gone))["rows"] == [[1, 2.0, 3.0]]
+
+
+def test_fetch_fresh_day_404_expected_and_not_marked(tmp_path: Path, monkeypatch) -> None:
+    today = datetime.now(UTC).date()
+    vision = _fetch(monkeypatch, tmp_path, today, today)
+    assert not v.klines_path(tmp_path, "BTCUSDT", today).exists()  # no marker: a later fetch tries again
+    assert v.metrics_path(tmp_path, "BTCUSDT", today).exists()
+    assert vision.calls and all(flag for _, _, flag in vision.calls)
+
+
+def test_fetch_old_day_404_is_not_expected(tmp_path: Path, monkeypatch) -> None:
+    vision = _fetch(monkeypatch, tmp_path, date(2026, 1, 1), date(2026, 1, 1))
+    assert vision.calls and not any(flag for _, _, flag in vision.calls)

@@ -431,6 +431,8 @@ def _runner():
 def test_e_stages_refuse_until_tau_and_digests_are_committed(tmp_path, monkeypatch):
     r = _runner()
     monkeypatch.setattr(r, "code_state", lambda: "abc")
+    monkeypatch.setattr(r, "TAU_REG", dict.fromkeys(r.TAU_REG))
+    monkeypatch.setattr(r, "E1_REG", {"test_book_digest": None, "test_k1m_digest": None, "registration_commit": "c"})
     probs = r.e_gate(tmp_path, tmp_path)
     assert any("TAU_REG['tau']" in p for p in probs) and any("test_book_digest" in p for p in probs)
     monkeypatch.setattr(r, "TAU_REG", {"tau": 0.1, "rule": "snapshot", "events_sha256": "x", "tau_json_sha256": "y"})

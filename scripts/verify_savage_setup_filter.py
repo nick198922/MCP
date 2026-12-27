@@ -81,7 +81,12 @@ MODEL_REG = {
     "n_tau_days": 206,
 }
 # Filled from the --tau output and committed (card, step (3)) before E1; None keeps --e1 / --e2 closed.
-TAU_REG: dict[str, object] = {"tau": None, "rule": None, "events_sha256": None, "tau_json_sha256": None}
+TAU_REG: dict[str, object] = {
+    "tau": -0.09075590387317221,
+    "rule": "snapshot",
+    "events_sha256": "67deca6ece9a00d17714dee272c172707ede63f1ceb324c843580448e67a086f",
+    "tau_json_sha256": "babc2c420ae44295113cc7c727202f8ae92d79d99420104821cc9ca6f9083578",
+}
 # Filled after the 21-24.12 fold and committed before E1 (sha256 over test-day files; see test_digests()).
 E1_REG: dict[str, object] = {"test_book_digest": None, "test_k1m_digest": None, "registration_commit": "627f7c7c"}
 

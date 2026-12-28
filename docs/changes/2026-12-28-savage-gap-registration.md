@@ -1,0 +1,1 @@
+- Savage п. 10 (розклад розриву): зареєстровано перевірку в картці, додано `analytics/savage_gap.py`, `scripts/verify_savage_gap.py` і 12 тестів. Прогону ще не було.

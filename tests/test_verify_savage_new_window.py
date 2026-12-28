@@ -155,6 +155,81 @@ def test_analyse_and_verdict_on_synthetic_events() -> None:
     assert "✗ kill" in vw.verdict(w, vw.analyse(w, evs, days, {"h1": [], "s": []}))[1]
 
 
+def prim_res(point: float, lo: float, hi: float, p: float) -> dict:
+    d = {"point": point, "lo": lo, "hi": hi, "n": [4878, 3031], "p": p}
+    z = {"point": -0.2, "lo": -0.25, "hi": -0.15, "n": [4878], "p": None}
+    s = {"point": point, "lo": lo, "hi": hi, "n": [2000, 1500], "p": p}
+    return {f"{vw.MGMT.name}/bybit_taker": {"diff": d, "zone": z, "diff_daysign+1": s, "diff_daysign-1": s}}
+
+
+def test_kill_wins_over_confirm_on_set_c() -> None:
+    """Re-review 28.12, blocker 2: Holm rejects 0 and the point is >= +0.05R, but the upper bound is < +0.10R -> ✗."""
+    w = vw.Window("c", None, None, frozenset(), frozenset(), lambda d: d[:4])
+    both = vw.verdict(w, prim_res(0.05, 0.005, 0.095, 0.02))[1]
+    assert "✗ kill" in both and "kill wins over ✓" in both and "✓ difference" not in both
+    only_kill = vw.verdict(w, prim_res(0.05, 0.005, 0.095, 0.03))[1]  # p > alpha/2: no ✓ to beat
+    assert "✗ kill" in only_kill and "kill wins" not in only_kill
+    assert "✓ difference" in vw.verdict(w, prim_res(0.06, 0.012, 0.108, 0.01))[1]
+    assert "inconclusive" in vw.verdict(w, prim_res(0.045, -0.005, 0.104, 0.02))[1]  # point < +0.05R, no kill
+
+
+def test_registered_covers_every_source_of_the_run() -> None:
+    """Re-review 28.12, blocker 1: the files of the objects the runner takes events, calendars, 1m and management from."""
+    import inspect
+
+    import verify_catalyst_scalp as vcs
+    import verify_nyse_open_absorption as noa
+
+    from tradedesk.analytics import savage_detector, savage_entry_factors, tradfi_offhours
+
+    used = [
+        vw.ssf.day_signals,
+        vw.ssf.dedup_events,
+        vw.ssf.levels,
+        vw.ssf.session_end_minute,
+        vw.sg.simulate,
+        vw.nw.pos24,
+        savage_entry_factors.c1_situation,
+        savage_entry_factors.in_session_window,
+        savage_entry_factors.et_day_and_minute,
+        vw.sf.day_bars,
+        vw.sf.as_ohlc,
+        vw.v.k1m_full_day,
+        savage_detector,  # HOLIDAYS, EARLY_CLOSES
+        tradfi_offhours,  # NYSE_HOLIDAYS, NYSE_EARLY_CLOSES
+        noa,  # HOLIDAYS, HALF_DAYS of (c)
+        vcs,  # NYSE_HOLIDAYS 2021-2026
+    ]
+    root = Path(vw.ROOT)
+    files = {str(Path(inspect.getsourcefile(x)).resolve().relative_to(root)) for x in used}
+    assert files <= set(vw.REGISTERED), files - set(vw.REGISTERED)
+    assert str(vw.SEED_EVENTS.relative_to(root)) in vw.REGISTERED
+    assert all((root / p).is_file() for p in vw.REGISTERED)
+    assert vw.RUNNER not in vw.REGISTERED  # the runner is checked without its REG line
+
+
+def test_input_refusals(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "nyse_dump_days.json").write_text('{"h1": [], "s": []}')
+    sha = vw.sha256_file(cache / "nyse_dump_days.json")
+    assert vw.input_refusals(cache, default=cache, dump_sha=sha) == []
+    assert any("default cache" in x for x in vw.input_refusals(tmp_path / "x", default=cache, dump_sha=sha))
+    assert any("differs from the registered" in x for x in vw.input_refusals(cache, default=cache, dump_sha="0" * 64))
+    assert any("default cache" in x for x in vw.input_refusals(tmp_path / "other"))  # the real default is elsewhere
+
+
+def test_per_day_refusal() -> None:
+    pd = [{"day": "2030-01-01", "events": 3, "k1m_missing": 0, "files": 7}, {"day": "2030-01-02", "events": 0, "k1m_missing": 2}]
+    pins = {"a": vw.per_day_digest(pd)}
+    assert vw.per_day_refusal("a", pd, pins) is None
+    assert vw.per_day_refusal("a", [dict(pd[0], files=0), pd[1]], pins) is None  # fold counts are not pinned
+    assert "differ" in vw.per_day_refusal("a", [dict(pd[0], events=4), pd[1]], pins)
+    assert "differ" in vw.per_day_refusal("a", [pd[0], dict(pd[1], k1m_missing=1)], pins)
+    assert "no registered" in vw.per_day_refusal("c", pd, pins)
+    assert set(vw.PER_DAY_SHA256) == {"a", "c"} and all(len(x) == 64 for x in vw.PER_DAY_SHA256.values())
+
+
 def test_reg_block_and_strip_reg() -> None:
     assert vw.reg_block(CARD_TEXT).splitlines() == ["  - **Попередня реєстрація п. 12 (test).** rule A", "    - detail"]
     assert vw.reg_block("no block") == ""

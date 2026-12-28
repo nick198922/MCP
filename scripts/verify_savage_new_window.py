@@ -11,9 +11,12 @@ coverage step, no one-position rule: every event is walked on its own, as E136 o
 cache ``k1m_full/``); set (c) from the monthly archives cached by ``verify_nyse_dump.py`` (``nyse_dump/k1m/``, read
 only). Spot-book folds are only counted: neither registered hypothesis reads them.
 
-Guard of ``--run`` (critic B 28.12, blocker 3): REG commit set and an ancestor of HEAD, the registered files and the
-registration block of the card unchanged since it (the runner without its REG line), a clean tree, no earlier result
-file of the set; the result is written with ``open(..., "x")``. Set (c) also needs the result of (a) without a kill.
+Guard of ``--run`` (critic B 28.12, blocker 3; re-review blocker 1): REG commit set and an ancestor of HEAD, the
+registered files (``REGISTERED``: every module of events, calendars, 1m loading, management, and the event seed) and the
+registration block of the card unchanged since it (the runner without its REG line), a clean tree, the default cache
+only, ``nyse_dump_days.json`` with the registered sha256, no earlier result file of the set; after ``collect()`` the
+per-day events and missing 1m must match the registered coverage, else nothing is written. The result is written with
+``open(..., "x")``. Set (c) also needs the result of (a) without a kill. Kill wins over ✓ when both hold.
 """
 
 from __future__ import annotations
@@ -66,11 +69,29 @@ ALPHA = 0.05
 HOLM_M = 2  # confirmatory family: pos24 on (c) and pos24 on the forward (b); (a) and the news flag are outside it
 SD_R, DESIGN = 1.0, 1.3
 FOLD_HOURS = range(11, 18)
+# Every file the events, calendars, 1m loading and management of the run come from (critic B re-review 28.12, blocker 1;
+# tests/test_verify_savage_new_window.py checks it against the source files of the objects the runner uses).
 REGISTERED = (
     "src/tradedesk/analytics/savage_new_window.py",
     "src/tradedesk/analytics/savage_gap.py",
     "src/tradedesk/analytics/savage_setup_filter.py",
+    "src/tradedesk/analytics/savage_entry_factors.py",  # c1_situation, in_session_window, et_day_and_minute, WIN_*
+    "src/tradedesk/analytics/savage_detector.py",  # HOLIDAYS of (a), EARLY_CLOSES -> ssf.SHORT_DAYS
+    "src/tradedesk/analytics/tradfi_offhours.py",  # NYSE_HOLIDAYS / NYSE_EARLY_CLOSES behind both calendars
+    "scripts/verify_nyse_open_absorption.py",  # HOLIDAYS and HALF_DAYS of (c)
+    "scripts/verify_catalyst_scalp.py",  # NYSE_HOLIDAYS 2021-2026 behind noa.HOLIDAYS
+    "scripts/verify_savage_setup_filter.py",  # day_bars, as_ohlc (1m of (a))
+    "scripts/verify_savage_entry_factors.py",  # k1m_full_day, CACHE_ROOT (1m of (a))
+    "src/tradedesk/data/events_seed.json",  # releases() -> the news flag
 )
+# Inputs outside git, pinned at registration (28.12): --run refuses on any other content.
+NYSE_DUMP_DAYS_SHA256 = "8f42a44404aab1edcc7768943fd8cb65ce90ddd4430cfb5a16e8adaf861e349e"
+# sha256 of per_day_digest() of coverage_<set>_2026-12-28.json: the run refuses (writes and prints nothing) if its own
+# events per day or missing 1m minutes per day differ, so a change of events is caught by content, not by paths.
+PER_DAY_SHA256 = {
+    "a": "64ea87799e1c87484b74e8215b7a0dd71cbad9f71e87f0a9cb438400d49d11cb",  # 61 days, 404 events, 0 missing minutes
+    "c": "6201bef2f637569b822b4059a2c81dec1020414e072e3cbee638e3c6ffb42884",  # 1 126 days, 7 909 events, 0 missing
+}
 RUNNER = "scripts/verify_savage_new_window.py"
 CARD = "docs/ideas/IDEA-20261219-savage-system.md"
 REG_BLOCK_START = "**Попередня реєстрація п. 12"
@@ -383,11 +404,13 @@ def verdict(w: Window, res: dict) -> list[str]:
     lines = [
         f"primary ({w.name}): zone - out, {MGMT.name}, Bybit taker: {d['point']:+.3f}R [{d['lo']:+.3f}; {d['hi']:+.3f}] n {d['n']} p {d['p']}"
     ]
+    confirm = w.name == "c" and nw.holm({"pos24_c": d["p"]}, alpha=ALPHA, m=HOLM_M)["pos24_c"] and d["point"] >= CONFIRM_POINT
     if min(d["n"]) < MIN_ARM:
         lines.append(f"-> ◯ no verdict: an arm has < {MIN_ARM} events")
-    elif d["hi"] < KILL_UPPER:
-        lines.append(f"-> ✗ kill: upper bound < +{KILL_UPPER:.2f}R")
-    elif w.name == "c" and nw.holm({"pos24_c": d["p"]}, alpha=ALPHA, m=HOLM_M)["pos24_c"] and d["point"] >= CONFIRM_POINT:
+    elif d["hi"] < KILL_UPPER:  # registration (re-review 28.12, blocker 2): the kill is checked first and wins over ✓
+        tail = f" (kill wins over ✓: Holm rejects 0 and point >= +{CONFIRM_POINT:.2f}R, but the difference is < +{KILL_UPPER:.2f}R)"
+        lines.append(f"-> ✗ kill: upper bound < +{KILL_UPPER:.2f}R" + (tail if confirm else ""))
+    elif confirm:
         lines.append(f"-> ✓ difference (Holm step 1 of {HOLM_M}, alpha/{HOLM_M}; point >= +{CONFIRM_POINT:.2f}R)")
     elif w.name == "a":
         lines.append(f"-> ◯ descriptive (set (a) is outside the Holm family): difference >= {d['hi']:+.3f}R rejected")
@@ -425,6 +448,37 @@ def reg_block(text: str) -> str:
 
 def result_files(cache_dir: Path, name: str) -> list[Path]:
     return sorted(cache_dir.glob(f"run_pos24_{name}_*.json"))
+
+
+def sha256_file(p: Path) -> str | None:
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+
+
+def per_day_digest(per_day: list[dict]) -> str:
+    """sha256 of (day, events, k1m_missing) per day, integers and ISO days only (no float, same on every Python)."""
+    rows = [[p["day"], int(p["events"]), int(p["k1m_missing"])] for p in per_day]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+
+def input_refusals(cache_dir: Path, default: Path = DEFAULT_CACHE, dump_sha: str = NYSE_DUMP_DAYS_SHA256) -> list[str]:
+    """Refusals of ``--run`` about its inputs outside git: only the default cache (so a fresh ``--cache-dir`` cannot
+    hide an earlier run or the result of (a)), and the nyse-dump day list pinned at registration."""
+    out = []
+    if cache_dir.resolve() != default.resolve():
+        out.append(f"--run uses only the default cache {default} (one run per set), not {cache_dir}")
+    got = sha256_file(cache_dir / "nyse_dump_days.json")
+    if got != dump_sha:
+        out.append(f"nyse_dump_days.json sha256 {got} differs from the registered {dump_sha}")
+    return out
+
+
+def per_day_refusal(name: str, per_day: list[dict], pins: dict[str, str] = PER_DAY_SHA256) -> str | None:
+    """Refusal after ``collect()`` and before ``analyse()``: events or missing 1m per day differ from the coverage
+    counted at registration."""
+    got = per_day_digest(per_day)
+    if not pins.get(name):
+        return f"no registered per-day digest for set ({name})"
+    return None if got == pins[name] else f"events / missing 1m per day of set ({name}) differ from the registered coverage ({got})"
 
 
 def refusals(name: str, cache_dir: Path, reg: str | None = None, root: Path = ROOT) -> list[str]:
@@ -489,18 +543,28 @@ def main() -> int:
     a.cache_dir.mkdir(parents=True, exist_ok=True)
     w = window(a.set_name)
     days = nyse_days(w)
-    dump = nyse_dump_days(a.cache_dir)
     if a.run:
-        why = refusals(w.name, a.cache_dir)
+        why = refusals(w.name, a.cache_dir) + input_refusals(a.cache_dir)
         if why:
             print("refused:\n  " + "\n  ".join(why))
             return 2
+        dump = nyse_dump_days(a.cache_dir)
         log(
             f"run pos24 on set ({w.name}): {len(days)} NYSE days {days[0]} .. {days[-1]}, code {_git(ROOT, 'rev-parse', '--short', 'HEAD').stdout.strip()}"
         )
         evs, counts, per_day = asyncio.run(collect(w, days, with_r=True))
+        bad = per_day_refusal(w.name, per_day)
+        if bad:  # nothing is analysed, written or printed beyond this line
+            print(f"refused: {bad}")
+            return 2
         res = analyse(w, evs, days, dump)
         doc = {"mode": f"run_pos24_{w.name}", "reg": REG, "code": _git(ROOT, "rev-parse", "HEAD").stdout.strip(), "counts": dict(counts)}
+        doc |= {
+            "cache_dir": str(a.cache_dir.resolve()),
+            "events_seed_sha256": sha256_file(SEED_EVENTS),
+            "nyse_dump_days_sha256": sha256_file(a.cache_dir / "nyse_dump_days.json"),
+            "per_day_sha256": per_day_digest(per_day),
+        }
         doc |= {"coverage": coverage_table(w, evs, per_day, dump), "result": res, "verdict": verdict(w, res), "events": evs}
         out = a.cache_dir / f"run_pos24_{w.name}_{datetime.now(UTC).date()}.json"
         write_once(out, doc)
@@ -510,6 +574,7 @@ def main() -> int:
         print("\n".join(doc["verdict"]), "->", out)
         log("done")
         return 0
+    dump = nyse_dump_days(a.cache_dir)
     if a.smoke_days:
         days = days[: a.smoke_days]
     log(f"set ({w.name}): {len(days)} NYSE days {days[0]} .. {days[-1]}")
@@ -522,6 +587,7 @@ def main() -> int:
         "coverage": cov,
         "per_day": per_day,
         "events_seed_sha256": seed_sha,
+        "per_day_sha256": per_day_digest(per_day),
         "code": _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip(),
     }
     if a.smoke_days and w.name == "c":

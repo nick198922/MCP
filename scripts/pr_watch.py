@@ -8,7 +8,8 @@ The owner wants every merge automatic (2026-10-22), so before telling anything t
 - brings a fresh main into a ready PR that conflicts with it when every conflict is in the documentation (docs/,
   top-level *.md) and both sides only added lines at the same place (two new rows of a table, two new BACKLOG items):
   the merge keeps main's lines, then the branch's, and is pushed to the branch in its own clone (~/tradedesk-prfix,
-  never the live or the agents' clone); CI then runs and the merge follows. Any other conflict is told once.
+  never the live or the agents' clone; never while an agents' run works on that branch); CI then runs and the merge
+  follows. Any other conflict is told once.
 - gives the branch's item of the standing card the next free number when it took the same number as an item main
   got meanwhile (two parallel steps both wrote «326.»; tests/test_idea_cards.py then keeps the PR red for good): on
   every merge of main above, and for a ready red PR whose card has such a repeat (PR #1015, 11–12.11, idled the agents).
@@ -217,9 +218,24 @@ def git(*args: str, cwd: Path | None = None, check: bool = True) -> subprocess.C
     return subprocess.run(["git", *args], cwd=cwd or FIX_DIR, capture_output=True, text=True, check=check)
 
 
+def in_use(ref: str) -> bool:
+    """Is an agents' run under way on this branch right now (run.active, and work.state names it)?"""
+    if not (LOG_DIR / "run.active").exists():
+        return False
+    try:
+        words = (LOG_DIR / "work.state").read_text(encoding="utf-8").split()
+    except OSError:
+        return False
+    return bool(words) and words[0] == ref
+
+
 def merge_main(ref: str) -> tuple[str, list[str]]:
     """Merge origin/main into the PR branch in FIX_DIR; push it when it merges cleanly or every conflict is an
-    additive docs one (union_resolve). Never forces: a branch that moved meanwhile is left for the next run."""
+    additive docs one (union_resolve). Never forces: a branch that moved meanwhile is left for the next run. A branch
+    an agents' run works on is left alone ("busy"): on 28.12 this push landed mid-run on the savage-p13 branch and
+    the run's own push of its CI fix was rejected (fetch first), so the run ended in error and its commit stayed local."""
+    if in_use(ref):
+        return "busy", ["прогін агентів працює на гілці"]
     if not (FIX_DIR / ".git").exists():
         url = git("remote", "get-url", "origin", cwd=REPO_DIR).stdout.strip()
         subprocess.run(["git", "clone", "-q", url, str(FIX_DIR)], check=True)
@@ -475,6 +491,8 @@ def watch(
             except (subprocess.CalledProcessError, OSError) as e:
                 verdict, paths = "error", [str(e)[:200]]
             print(f"PR #{pr['number']}: repeated item number in the standing card: {verdict} {', '.join(paths)}")
+            if verdict == "busy":
+                told["kinds"].remove("renumber")  # not tried yet: the next watch tries again
             if verdict == "fixed":
                 new_state[str(pr["number"])] = told
                 continue
@@ -509,7 +527,8 @@ def watch(
                 verdict, paths = fix(ref)
             except (subprocess.CalledProcessError, OSError) as e:
                 verdict, paths = "error", [str(e)[:200]]
-            told["kicks"] = kicks + 1
+            if verdict != "busy":
+                told["kicks"] = kicks + 1
             print(f"PR #{pr['number']}: no CI run, main merged in: {verdict} {', '.join(paths)}")
         for kind, detail in findings(pr, check_runs, now):
             why = why_stale(ready, check_runs, merge_note) if kind == "stale" else ""

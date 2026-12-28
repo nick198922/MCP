@@ -416,8 +416,19 @@ def test_wall_age_is_labelled_as_seen_by_the_collector():
     assert "вік — з моменту, коли колектор її побачив" in lt.render_snapshot(lt.build_snapshot(inputs(flat_bars())))
 
 
+_OPEN_STORES: list[sqlite3.Connection] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_stores():
+    yield
+    while _OPEN_STORES:
+        _OPEN_STORES.pop().close()
+
+
 def _store(minutes_by_venue: dict[str, range | list[int]], events: list[tuple]) -> sqlite3.Connection:
     con = sqlite3.connect(":memory:")
+    _OPEN_STORES.append(con)
     con.execute(
         "CREATE TABLE book_depth_minute (venue TEXT, symbol TEXT, ts INTEGER, walls_bid INTEGER, walls_ask INTEGER, short_walls INTEGER)"
     )

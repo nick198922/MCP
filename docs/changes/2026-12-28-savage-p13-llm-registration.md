@@ -1,0 +1,3 @@
+- Savage п. 13: реєстрація «думаючої моделі» (LLM-трейдер) у картці, чисті функції знімка `analytics/savage_llm_trader.py`, `scripts/verify_savage_llm_trader.py` (stages snapshot / probe / run / score / design), заморожений звід правил.
+- `run` і `probe` заблоковано до рішення власника (`Q-20261228-1`); модель не викликалась.
+- Рев'ю критика B: `docs/reviews/2026-12-28-savage-p13-registration.md` (запит змін, другий раунд правок попереду).

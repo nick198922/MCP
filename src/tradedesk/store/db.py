@@ -581,12 +581,15 @@ class Store:
             )
         return self.conn.total_changes - before
 
-    async def margin_signal_last_ts(self) -> tuple[dict[str, int], int]:
+    async def margin_signal_last_ts(self, now_ts: int) -> tuple[dict[str, int], int]:
         """(asset -> snapshot ts of its latest stored scanner event, for the 24 h dedup; the number of rows left out).
-        Only integer snapshot_ts count: MAX over mixed types would return another writer's text."""
+        Only integer snapshot_ts at or before ``now_ts`` count: MAX over mixed types would return another writer's text,
+        and a time after the clock would silence the coin until then."""
         cur = await self.conn.execute(
-            "SELECT asset, MAX(CASE WHEN typeof(snapshot_ts) = 'integer' THEN snapshot_ts END), "
-            "SUM(typeof(snapshot_ts) <> 'integer' OR typeof(asset) <> 'text') FROM margin_signal_event GROUP BY asset"
+            "SELECT asset, MAX(CASE WHEN typeof(snapshot_ts) = 'integer' AND snapshot_ts <= ? THEN snapshot_ts END), "
+            "SUM(typeof(snapshot_ts) <> 'integer' OR snapshot_ts > ? OR typeof(asset) <> 'text') "
+            "FROM margin_signal_event GROUP BY asset",
+            (now_ts, now_ts),
         )
         last, bad = {}, 0
         for asset, ts, n_bad in await cur.fetchall():

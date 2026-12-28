@@ -304,18 +304,46 @@ async def test_job_text_snapshot_ts_of_an_old_event_does_not_stop_detection_or_p
             "UPDATE margin_signal_event SET snapshot_ts = 'x' WHERE asset IN ('GPS', 'GALA') AND snapshot_ts = ?", (TS,)
         )
         await rt.store.conn.commit()
-        last, bad = await rt.store.margin_signal_last_ts()
+        last, bad = await rt.store.margin_signal_last_ts(TS + 3600 * 48)
         assert last == {"GALA": TS + 3600 * 30, "ORCA": TS} and bad == 2
         await rt.store.insert_margin_borrow(TS + 3600 * 48, SAMPLE["fetched_ts"] + 3600 * 48, SAMPLE["rows"])
         _at(rt, NOW + timedelta(days=2))
         with caplog.at_level(logging.WARNING, logger="tradedesk.collector"):
             await collect_margin_signal(rt)
-        assert "2 stored event(s) with a non-integer snapshot_ts" in caplog.text
+        assert "2 stored event(s) with a non-integer or future snapshot_ts" in caplog.text
         ev = await rt.store.margin_signal_events(0)
         new = sorted(e["asset"] for e in ev if e["snapshot_ts"] == TS + 3600 * 48)
         assert new == ["GPS", "ORCA"]  # GALA's integer event 18 h before deduplicates it
         orca = next(e for e in ev if e["asset"] == "ORCA" and e["snapshot_ts"] == TS)
         assert orca["px_1d"] == 1.5
+    finally:
+        await rt.aclose()
+
+
+async def test_future_snapshot_ts_is_left_out_of_the_dedup(tmp_path, caplog):
+    """An integer snapshot_ts after the clock (only hand-written SQL makes one) must not silence the coin for 24 h:
+    it counts in `bad`, an earlier valid row of the same asset still dedups, a coin with only a future row fires."""
+    rt = _rt(tmp_path)
+    await rt.store.init()
+    try:
+        await rt.store.insert_margin_borrow(TS, SAMPLE["fetched_ts"], SAMPLE["rows"])
+        await collect_margin_signal(rt)
+        future = TS + 86_400 * 365
+        await rt.store.insert_margin_signal_events(future, future, signal_events(ROWS, TS, {})[:1], "{}")  # GALA
+        later = TS + 3600 * 10
+        last, bad = await rt.store.margin_signal_last_ts(later)
+        assert last == {"GALA": TS, "ORCA": TS, "GPS": TS} and bad == 1
+        # GPS keeps only a future row: nothing valid dedups it any more
+        await rt.store.conn.execute("UPDATE margin_signal_event SET snapshot_ts = ? WHERE asset = 'GPS'", (future + 1,))
+        await rt.store.conn.commit()
+        assert await rt.store.margin_signal_last_ts(later) == ({"GALA": TS, "ORCA": TS}, 2)
+        await rt.store.insert_margin_borrow(later, SAMPLE["fetched_ts"] + 3600 * 10, SAMPLE["rows"])
+        _at(rt, NOW + timedelta(hours=10))
+        with caplog.at_level(logging.WARNING, logger="tradedesk.collector"):
+            await collect_margin_signal(rt)
+        assert "2 stored event(s) with a non-integer or future snapshot_ts" in caplog.text
+        new = sorted(e["asset"] for e in await rt.store.margin_signal_events(0) if e["snapshot_ts"] == later)
+        assert new == ["GPS"]  # GALA and ORCA: their valid events 10 h before deduplicate them
     finally:
         await rt.aclose()
 
@@ -327,7 +355,7 @@ async def test_job_detection_failure_does_not_stop_the_prices(tmp_path, caplog, 
         await rt.store.insert_margin_borrow(TS, SAMPLE["fetched_ts"], SAMPLE["rows"])
         await collect_margin_signal(rt)
 
-        async def broken() -> None:
+        async def broken(now_ts: int) -> None:
             raise sqlite3.DatabaseError("database disk image is malformed")
 
         monkeypatch.setattr(rt.store, "margin_signal_last_ts", broken)
@@ -405,7 +433,7 @@ async def test_migration_49_adds_the_table_to_a_v48_store(tmp_path):
         ev = signal_events(ROWS, TS, {})
         assert await s.insert_margin_signal_events(TS, TS + 600, ev, "{}") == 3
         assert await s.insert_margin_signal_events(TS, TS + 1200, ev, "{}") == 0  # idempotent per (asset, snapshot_ts)
-        assert await s.margin_signal_last_ts() == ({"GALA": TS, "ORCA": TS, "GPS": TS}, 0)
+        assert await s.margin_signal_last_ts(TS + 600) == ({"GALA": TS, "ORCA": TS, "GPS": TS}, 0)
     finally:
         await s.aclose()
 

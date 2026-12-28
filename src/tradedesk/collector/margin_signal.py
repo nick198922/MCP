@@ -114,9 +114,9 @@ async def _detect(rt: "Runtime", now_ts: int) -> int:
     if ts > now_ts:  # an entry before the data it rests on: never (clock skew or another writer)
         log.warning("margin_signal: newest snapshot %d is %d s after the clock: no event from it", ts, ts - now_ts)
         return 0
-    last, bad = await rt.store.margin_signal_last_ts()
+    last, bad = await rt.store.margin_signal_last_ts(now_ts)
     if bad:
-        log.warning("margin_signal: %d stored event(s) with a non-integer snapshot_ts left out of the 24 h dedup", bad)
+        log.warning("margin_signal: %d stored event(s) with a non-integer or future snapshot_ts left out of the 24 h dedup", bad)
     events = signal_events(rows, ts, last)
     if not events:
         return 0

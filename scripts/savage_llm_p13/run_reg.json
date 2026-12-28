@@ -1,7 +1,7 @@
 {
- "_comment": "Item 13 of IDEA-20261219-savage-system. Filled in a separate commit after the probe (outside the sample) and before the first sample call; every null keeps `run` closed. registration_commit = the commit of the registration text and item-13 code.",
+ "_comment": "Item 13 of IDEA-20261219-savage-system. Filled in a separate commit after the probe (outside the sample) and before the first sample call; every null keeps `run` closed. registration_commit = the commit of the registration text and item-13 code. forward_batches: append-only list of {file, first_day, last_day, sha256} (critic B 28.12, N-B5): each batch holds only the NYSE days after the last day of the previous one and is built no earlier than last_day + 2 days.",
  "snapshots_sha256": null,
- "forward_snapshots_sha256": null,
+ "forward_batches": [],
  "registration_commit": null,
  "cli_version": null,
  "model_ids": {"sonnet": null, "opus": null},

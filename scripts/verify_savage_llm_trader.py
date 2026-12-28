@@ -4,17 +4,20 @@ of critic B 28.12).
 Stages (one per call):
 
 ``snapshot``  builds the anonymous snapshot and prompt of every registered C1 event (item-5 events with all 12
-              factors; L1 test window 2026-10-29 .. 2026-12-24, or with ``--forward-to`` the forward days from
-              2026-12-28 only, so the frozen L1 file is never rebuilt) and writes them with the sha256 of each prompt
-              to ``<cache>/snapshots_<tag>.jsonl`` plus a summary JSON. Reads the frozen rule set
+              factors; L1 test window 2026-10-29 .. 2026-12-24, or with ``--forward-to D`` the next append-only forward
+              batch: NYSE days after the last batch of run_reg.json ``forward_batches`` (from 2026-12-28) up to D, built
+              no earlier than D + 2, to ``snapshots_fwd_<first>_<last>.jsonl``; the L1 file is never rebuilt) and writes
+              them with the sha256 of each prompt to ``<cache>/snapshots_<tag>.jsonl`` plus a summary JSON. Reads the frozen rule set
               ``scripts/savage_llm_p13/rules.frozen.txt`` and refuses if it or the template differ from the pinned
               hashes. No model call, no exit, no R: it prints counts, coverage, leak-check results and hashes only.
 ``design``    the day-cluster design effect, measured on the item-5 base R of the L1 events (no model; prints SD,
               naive SE, bootstrap SE and their ratio only).
-``probe``     one ``claude -p`` call OUTSIDE the sample (a fixed text, not a snapshot) with ``stream-json`` to show
+``probe``     one ``claude -p`` call OUTSIDE the sample (a fixed text, not a snapshot) with ``stream-json --verbose``
+              (the only difference from the ``run`` argv, which uses ``json``; ``call_sha256`` describes ``run``) to show
               that the call has no tools and no MCP servers, which model and CLI version answer and how many input
               tokens the whole call carries; writes ``probe_<model>.json`` with the values for ``run_reg.json``.
-``run``       calls ``claude -p`` once per event (answers cached by prompt sha256 and model). Refuses unless the
+``run``       calls ``claude -p`` once per event (answers cached by prompt sha256 and model; failures, cost ledger and
+              the one-answer-per-event rule in ``ask_events``). Refuses unless the
               owner's key is set (``SAVAGE_LLM_RUN_APPROVED=Q-20261228-1`` and an answer in docs/QUESTIONS.md) and
               ``scripts/savage_llm_p13/run_reg.json`` pins the snapshot file, the registration commit (ancestor of
               HEAD, item-13 code unchanged since), the CLI version, the model ID and the call spec.
@@ -73,7 +76,7 @@ MODELS = ("sonnet", "opus")
 ENV_DROP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")  # the plan only: an API key is never used
 PILOT_N, PILOT_SEED = 20, 20261228
 CALL_SECONDS = 180
-MAX_ATTEMPTS = 3  # 1 call + 2 retries on a technical error only (timeout, CLI error, no JSON); then an invalid skip
+MAX_ATTEMPTS = 3  # 1 call + 2 retries (pauses lt.RETRY_PAUSES_S) on a technical error tied to the prompt; see ask_events
 MAX_COST_USD = {"sonnet": 25.0, "opus": 10.0}  # registration: hard caps in USD-equivalent of the claude -p envelope
 SLIP_STRESS = 0.0002  # stress row: +2 bp adverse on stop and time exits
 # Registration, "Потужність, до даних": the `design` stage gave SD 1.22 and a design effect 0.65 on the item-5 base of
@@ -155,42 +158,64 @@ def registered_events(days: list[date], factors_dir: Path) -> tuple[list[tuple[d
     return out, counts
 
 
-def db_walls(m: int) -> tuple[dict[str, list[lt.Wall] | None], dict[str, bool], dict[str, str]]:
+def db_walls(
+    con: sqlite3.Connection, m: int
+) -> tuple[dict[str, list[lt.Wall] | None], dict[str, bool], dict[str, str], dict[str, int | None]]:
     """Wall events of the collector around m (closed in [m-30 min, m + 24 h]). Coverage by the collector's minute rows
     (``book_depth_minute``; critic B 28.12, blocker 6): any minute of [m-60, m) missing -> the venue is None ("даних
-    нема"); any minute of [m, m + 24 h) missing -> open walls unknown (only closed ones shown)."""
+    нема"); any minute of [m, m + 24 h) missing -> open walls unknown (only closed ones shown). Round 2 (N-B1): a quick
+    collector restart leaves no missing minute but drops the walls open at that moment, so the row of minute m (the
+    collector's own count of walls open in memory) is compared with the walls restored from the events (open_ms <= t <
+    close_ms, any distance); a deficit above ``short_walls`` of the next row -> open walls unknown ("restart_lost").
+    Returns walls, open-walls-ok, coverage status and the deficit by venue label (None where not measured)."""
     walls: dict[str, list[lt.Wall] | None] = {}
     ok: dict[str, bool] = {}
     cov: dict[str, str] = {}
+    deficit: dict[str, int | None] = {}
     t = m * sef.MINUTE_MS
     horizon_min = lt.OPEN_WALL_HORIZON_MS // sef.MINUTE_MS
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-    try:
-        for venue, label in DB_VENUES.items():
-            mins = {
-                ts // 60
-                for (ts,) in con.execute(
-                    "SELECT ts FROM book_depth_minute WHERE venue=? AND symbol='BTCUSDT' AND ts >= ? AND ts < ?",
-                    (venue, (m - 60) * 60, (m + horizon_min) * 60),
+    for venue, label in DB_VENUES.items():
+        deficit[label] = None
+        mins = {
+            ts // 60
+            for (ts,) in con.execute(
+                "SELECT ts FROM book_depth_minute WHERE venue=? AND symbol='BTCUSDT' AND ts >= ? AND ts < ?",
+                (venue, (m - 60) * 60, (m + horizon_min) * 60),
+            )
+        }
+        if not mins:
+            walls[label], ok[label], cov[label] = None, False, "no_rows"
+            continue
+        if not lt.minutes_covered(mins, m - 60, m):
+            walls[label], ok[label], cov[label] = None, False, "gap_before"
+            continue
+        post = lt.minutes_covered(mins, m, m + horizon_min)
+        rows = con.execute(
+            "SELECT side, price, open_ms, close_ms, size_open, size_max, reason FROM book_wall_event "
+            "WHERE venue=? AND symbol='BTCUSDT' AND open_ms < ? AND close_ms >= ? AND close_ms <= ?",
+            (venue, t, t - lt.WALL_RECENT_MIN * sef.MINUTE_MS, t + lt.OPEN_WALL_HORIZON_MS),
+        ).fetchall()
+        walls[label] = [lt.Wall(venue, *r) for r in rows]
+        status = "ok" if post else "gap_after"
+        if post:  # rows of minutes m and m + 1 exist
+            cnt = dict(
+                con.execute(
+                    "SELECT side, COUNT(*) FROM book_wall_event WHERE venue=? AND symbol='BTCUSDT' AND open_ms <= ? AND close_ms > ? GROUP BY side",
+                    (venue, t, t),
+                ).fetchall()
+            )
+            mrow = {
+                ts // 60: (wb, wa, sw)
+                for ts, wb, wa, sw in con.execute(
+                    "SELECT ts, walls_bid, walls_ask, short_walls FROM book_depth_minute WHERE venue=? AND symbol='BTCUSDT' AND ts IN (?, ?)",
+                    (venue, m * 60, (m + 1) * 60),
                 )
             }
-            if not mins:
-                walls[label], ok[label], cov[label] = None, False, "no_rows"
-                continue
-            if not lt.minutes_covered(mins, m - 60, m):
-                walls[label], ok[label], cov[label] = None, False, "gap_before"
-                continue
-            post = lt.minutes_covered(mins, m, m + horizon_min)
-            rows = con.execute(
-                "SELECT side, price, open_ms, close_ms, size_open, size_max, reason FROM book_wall_event "
-                "WHERE venue=? AND symbol='BTCUSDT' AND open_ms < ? AND close_ms >= ? AND close_ms <= ?",
-                (venue, t, t - lt.WALL_RECENT_MIN * sef.MINUTE_MS, t + lt.OPEN_WALL_HORIZON_MS),
-            ).fetchall()
-            walls[label] = [lt.Wall(venue, *r) for r in rows]
-            ok[label], cov[label] = post, ("ok" if post else "gap_after")
-    finally:
-        con.close()
-    return walls, ok, cov
+            deficit[label], lost = lt.open_wall_deficit(mrow[m][:2], (cnt.get("bid", 0), cnt.get("ask", 0)), mrow[m + 1][2])
+            if lost:
+                post, status = False, "restart_lost"
+        ok[label], cov[label] = post, status
+    return walls, ok, cov, deficit
 
 
 def fold_walls(ws: list[dict] | None) -> list[lt.Wall] | None:
@@ -229,7 +254,9 @@ async def depth_day(rt, d: date, cache: Path) -> list[tuple[int, float, float]]:
     return rows
 
 
-async def day_snapshots(rt, d: date, evs: list[tuple[date, int, int]], cache: Path, book: v.BookStore, rules: str) -> list[dict]:
+async def day_snapshots(
+    rt, d: date, evs: list[tuple[date, int, int]], cache: Path, book: v.BookStore, rules: str, con: sqlite3.Connection
+) -> list[dict]:
     bars = await vsf.day_bars(rt, d)
     _, b1 = vsf.as_ohlc(bars)
     ms = [m for _, m, _ in evs]
@@ -243,7 +270,7 @@ async def day_snapshots(rt, d: date, evs: list[tuple[date, int, int]], cache: Pa
         t = m * sef.MINUTE_MS
         w15, w60 = t - 15 * sef.MINUTE_MS, t - 60 * sef.MINUTE_MS
         rows, fw = book.inputs(m)
-        walls, ok, cov = db_walls(m)
+        walls, ok, cov, deficit = db_walls(con, m)
         if walls[FOLD_VENUE] is None:
             walls[FOLD_VENUE], ok[FOLD_VENUE] = fold_walls(fw), False
         inp = lt.SnapshotInputs(
@@ -276,6 +303,7 @@ async def day_snapshots(rt, d: date, evs: list[tuple[date, int, int]], cache: Pa
                 "leaks": lt.leaks(prompt),
                 "wall_sources": src,
                 "collector_coverage": cov,
+                "open_wall_deficit": deficit,
                 "prompt": prompt,
             }
         )
@@ -286,7 +314,18 @@ async def day_snapshots(rt, d: date, evs: list[tuple[date, int, int]], cache: Pa
 
 
 def window_days(a: argparse.Namespace) -> list[date]:
-    days = vsf.nyse(FORWARD_FROM, date.fromisoformat(a.forward_to)) if a.forward_to else vsf.nyse(vsf.TEST_FROM, vsf.TEST_TO)
+    """L1 days, or the next append-only forward batch (N-B5): NYSE days after the last day of the last batch in
+    run_reg.json ``forward_batches`` up to ``--forward-to``, built no earlier than that day + 2."""
+    if a.forward_to:
+        batches = load_run_reg().get("forward_batches") or []
+        prev = date.fromisoformat(batches[-1]["last_day"]) if batches else None
+        to = date.fromisoformat(a.forward_to)
+        try:
+            days = lt.forward_batch_days(vsf.nyse(FORWARD_FROM, to), prev, to, datetime.now(UTC).date())
+        except ValueError as e:
+            raise SystemExit(f"forward batch refused: {e}") from e
+    else:
+        days = vsf.nyse(vsf.TEST_FROM, vsf.TEST_TO)
     if a.smoke_days:
         days = days[: a.smoke_days]
     return days
@@ -307,17 +346,21 @@ def run_snapshot(a: argparse.Namespace) -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     book = v.BookStore(Path(a.book_dir).expanduser())
     t0, recs = time.time(), []
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
 
     async def go() -> None:
         by_day: dict[date, list] = {}
         for e in evs:
             by_day.setdefault(e[0], []).append(e)
         for i, d in enumerate(sorted(by_day)):
-            recs.extend(await day_snapshots(rt, d, by_day[d], cache, book, rules))
+            recs.extend(await day_snapshots(rt, d, by_day[d], cache, book, rules, con))
             log(f"day {i + 1}/{len(by_day)} {d}: snapshots {len(recs)}, {time.time() - t0:.0f}s")
 
-    asyncio.run(go())
-    tag = f"smoke{a.smoke_days}" if a.smoke_days else (f"fwd_{a.forward_to}" if a.forward_to else "test")
+    try:
+        asyncio.run(go())
+    finally:
+        con.close()
+    tag = f"smoke{a.smoke_days}" if a.smoke_days else (f"fwd_{days[0]}_{days[-1]}" if a.forward_to else "test")
     body = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in recs).encode()
     out = cache / f"snapshots_{tag}.jsonl"
     v._atomic_write(out, body.decode())
@@ -330,6 +373,14 @@ def run_snapshot(a: argparse.Namespace) -> int:
                 res[k][x] += 1
         return {k: dict(sorted(x.items())) for k, x in sorted(res.items())}
 
+    def tally_raw(key: str) -> dict[str, dict]:
+        res: dict[str, dict] = {}
+        for r in recs:
+            for k, x in r[key].items():
+                res.setdefault(k, {}).setdefault(x, 0)
+                res[k][x] += 1
+        return dict(sorted(res.items()))
+
     summary = {
         "prompt_version": lt.PROMPT_VERSION,
         "counts": counts,
@@ -341,6 +392,17 @@ def run_snapshot(a: argparse.Namespace) -> int:
         "snapshots_sha256": sha256_bytes(body),
         "wall_sources": tally("wall_sources"),
         "collector_coverage": tally("collector_coverage"),
+        # N-B1: deficit of walls open in the collector's memory at m against the stored events, by venue (value: count of
+        # events), and the events whose open walls became "даних нема" because of it
+        "open_wall_deficit": {
+            k: {str(x): n for x, n in sorted(c.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))}
+            for k, c in tally_raw("open_wall_deficit").items()
+        },
+        "restart_lost_events": {k: sum(1 for r in recs if r["collector_coverage"].get(k) == "restart_lost") for k in DB_VENUES.values()},
+        "restart_lost_any_collector_perp": sum(
+            1 for r in recs if any(r["collector_coverage"].get(k) == "restart_lost" for k in COLLECTOR_VENUES)
+        ),
+        "days": [str(days[0]), str(days[-1])] if days else None,
         "short_day_snapshots": sum(1 for r in recs if date.fromisoformat(r["day"]) in ssf.SHORT_DAYS),
         "prompt_chars_median": int(np.median([len(r["prompt"]) for r in recs])) if recs else 0,
         "code": code_state(),
@@ -410,9 +472,9 @@ def ask_model(prompt: str, model_id: str, verbose: bool = False) -> dict:
                 call_argv(model_id, verbose), input=prompt, cwd=tmp, env=env, capture_output=True, text=True, timeout=CALL_SECONDS
             )
     except subprocess.TimeoutExpired:
-        return {"is_error": True, "result": f"timeout {CALL_SECONDS}s"}
+        return {"is_error": True, "result": f"timeout {CALL_SECONDS}s"}  # scope "prompt" (lt.failure_scope)
     except OSError as e:
-        return {"is_error": True, "result": f"OSError {e}"}
+        return {"is_error": True, "no_envelope": True, "result": f"OSError {e}"}  # CLI missing: scope "global"
     keys = ("result", "is_error", "usage", "total_cost_usd", "modelUsage", "num_turns")
     try:
         if not verbose:
@@ -422,12 +484,13 @@ def ask_model(prompt: str, model_id: str, verbose: bool = False) -> dict:
         init = next((x for x in msgs if x.get("type") == "system" and x.get("subtype") == "init"), {})
         res = next((x for x in msgs if x.get("type") == "result"), {})
         return {**{k: res.get(k) for k in keys}, "init": init}
-    except (ValueError, AttributeError):
-        return {"is_error": True, "result": (run.stdout or run.stderr)[-2000:]}
+    except (ValueError, AttributeError):  # non-JSON / no envelope (a non-zero exit without JSON): scope "global"
+        return {"is_error": True, "no_envelope": True, "returncode": run.returncode, "result": (run.stdout or run.stderr)[-2000:]}
 
 
 def owner_key() -> list[str]:
-    return lt.approval_problems(os.environ.get(lt.APPROVAL_ENV), lt.owner_answer(QUESTIONS.read_text(encoding="utf-8"), lt.APPROVAL_QID))
+    md = QUESTIONS.read_text(encoding="utf-8")
+    return lt.approval_problems(os.environ.get(lt.APPROVAL_ENV), lt.owner_answer(md, lt.APPROVAL_QID), lt.owner_status(md, lt.APPROVAL_QID))
 
 
 def run_probe(a: argparse.Namespace) -> int:
@@ -474,21 +537,19 @@ def load_run_reg() -> dict:
     return json.loads(RUN_REG_FILE.read_text(encoding="utf-8"))
 
 
-def snap_key(name: str) -> str:
-    return "snapshots_sha256" if name == "snapshots_test.jsonl" else "forward_snapshots_sha256"
-
-
 def run_gate(snap_file: Path, model: str) -> list[str]:
     reg = load_run_reg()
     commit = str(reg.get("registration_commit") or "")
     ancestor = bool(commit) and git("merge-base", "--is-ancestor", commit, "HEAD").returncode == 0
+    md = QUESTIONS.read_text(encoding="utf-8")
     return lt.gate_problems(
         reg,
         model=model,
         env_value=os.environ.get(lt.APPROVAL_ENV),
-        answer=lt.owner_answer(QUESTIONS.read_text(encoding="utf-8"), lt.APPROVAL_QID),
+        answer=lt.owner_answer(md, lt.APPROVAL_QID),
+        status=lt.owner_status(md, lt.APPROVAL_QID),
         snap_sha=sha256_bytes(snap_file.read_bytes()) if snap_file.exists() else "",
-        snap_key=snap_key(snap_file.name),
+        snap_name=snap_file.name,
         ancestor_ok=ancestor,
         code_unchanged=bool(commit) and code_unchanged_since(commit),
         cli_version=cli_version() if reg.get("cli_version") else None,
@@ -510,32 +571,108 @@ def run_model(a: argparse.Namespace) -> int:
         recs = sorted(random.Random(PILOT_SEED).sample(recs, PILOT_N), key=lambda r: r["m"])
     ans_dir = cache / "answers" / a.model
     ans_dir.mkdir(parents=True, exist_ok=True)
-    spent, t0, calls, retries = 0.0, time.time(), 0, 0
-    for i, r in enumerate(recs):
-        p = ans_dir / f"{r['prompt_sha256']}.json"
-        if p.exists():
-            continue
-        if spent >= a.max_cost_usd or (a.limit and calls >= a.limit):
-            log(f"stop: spent {spent:.2f} USD-equivalent, {calls} calls")
-            break
-        env: dict = {}
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            env = ask_model(r["prompt"], model_id)
-            calls += 1
-            spent += float(env.get("total_cost_usd") or 0.0)
-            if not env.get("is_error"):
-                break
-            retries += attempt < MAX_ATTEMPTS
-        doc = {"model": a.model, "model_id": model_id, "call_sha256": csha, "prompt_sha256": r["prompt_sha256"], "attempts": attempt, **env}
-        if env.get("is_error"):
-            doc["failed"] = True  # technical failure after MAX_ATTEMPTS: an invalid skip, never asked again
-        v._atomic_write(p, json.dumps(doc, ensure_ascii=False))
-        log(
-            f"{i + 1}/{len(recs)} {'FAILED' if env.get('is_error') else 'ok'} (attempts {attempt}), spent {spent:.2f}, retries {retries}, {time.time() - t0:.0f}s"
-        )
+    rc = ask_events(recs, ans_dir, cache / "answers" / f"{a.model}.ledger.jsonl", model=a.model, model_id=model_id, call_sha=csha,
+                    max_cost=a.max_cost_usd, limit=a.limit)  # fmt: skip
     answers = sorted(ans_dir.glob("*.json"))
     log(f"answers dir sha256 {sha256_bytes(b''.join(x.read_bytes() for x in answers))} ({len(answers)} files)")
-    return 0
+    return rc
+
+
+def read_answers(ans_dir: Path) -> dict[str, dict]:
+    """Answer files by prompt sha256."""
+    return {p.stem: json.loads(p.read_text()) for p in sorted(ans_dir.glob("*.json"))}
+
+
+def ask_events(
+    recs: list[dict],
+    ans_dir: Path,
+    ledger: Path,
+    *,
+    model: str,
+    model_id: str,
+    call_sha: str,
+    max_cost: float,
+    limit: int = 0,
+    ask=None,
+    sleep=time.sleep,
+) -> int:
+    """The calling loop of ``run`` (critic B 28.12, round 2: N-B2, N-B3, N-B5). Every attempt is appended to ``ledger``
+    (its cost counts towards ``max_cost`` over all launches). Up to MAX_ATTEMPTS per event with pauses RETRY_PAUSES_S.
+    A "global" failure (``lt.failure_scope``: limit, auth, network, non-JSON) stops at once with nothing written for the
+    event; so do two consecutive failed events (neither is written). A failed event is written as ``failed`` only when
+    the event processed next in this launch (or, for the last one, the one before it) got a valid answer. Refuses (2)
+    before any call if an event already has an answer under another prompt sha256. Returns 0 done / limit reached,
+    4 stopped on a failure, 5 stopped on the cost cap."""
+    ask = ask or ask_model
+    have = read_answers(ans_dir)
+    answered: dict[tuple[str, int], set[str]] = {}
+    for sha, doc in have.items():
+        if doc.get("day") is not None:
+            answered.setdefault((str(doc["day"]), int(doc["m"])), set()).add(sha)
+    clash = lt.answer_conflicts(recs, answered)
+    if clash:
+        print(f"refusing: {len(clash)} events already answered under another prompt sha256, e.g. {clash[:3]}")
+        return 2
+    led = [json.loads(x) for x in ledger.read_text().splitlines() if x.strip()] if ledger.exists() else []
+    spent = lt.spent_usd(led, list(have.values()))
+    t0, calls, retries, rc = time.time(), 0, 0, 0
+    pending: tuple[Path, dict, bool] | None = None  # a failed event waiting for the next event (and whether the one before was ok)
+    last_ok = False
+    todo = [r for r in recs if r["prompt_sha256"] not in have]
+    log(f"run {model}: {len(todo)} events to ask of {len(recs)}, spent so far {spent:.2f} USD-equivalent")
+    for i, r in enumerate(todo):
+        if spent >= max_cost:
+            log(f"stop: cost cap, spent {spent:.2f} >= {max_cost:.2f} USD-equivalent")
+            rc = 5
+            break
+        if limit and calls >= limit:
+            log(f"stop: --limit {limit} calls")
+            break
+        env: dict = {}
+        cost, scope, attempt = 0.0, None, 0
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            if attempt > 1:
+                sleep(lt.RETRY_PAUSES_S[attempt - 2])
+            env = ask(r["prompt"], model_id)
+            calls += 1
+            c = float(env.get("total_cost_usd") or 0.0)
+            cost += c
+            spent += c
+            with ledger.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"prompt_sha256": r["prompt_sha256"], "attempt": attempt, "total_cost_usd": c,
+                                    "is_error": bool(env.get("is_error")), "at": datetime.now(UTC).isoformat()}) + "\n")  # fmt: skip
+            scope = lt.failure_scope(env)
+            if scope is None:
+                break
+            if scope == "global":
+                break
+            retries += attempt < MAX_ATTEMPTS
+        p = ans_dir / f"{r['prompt_sha256']}.json"
+        doc = {"model": model, "model_id": model_id, "call_sha256": call_sha, "prompt_sha256": r["prompt_sha256"], "day": str(r["day"]),
+               "m": int(r["m"]), "attempts": attempt, "cost_usd_attempts": cost, "at": datetime.now(UTC).isoformat(), **env}  # fmt: skip
+        if scope == "global":
+            log(f"stop: failure not tied to the prompt ({str(env.get('result'))[:200]!r}); nothing written, rerun continues")
+            rc = 4
+            break
+        if scope == "prompt":
+            if pending is not None:
+                log("stop: two consecutive events failed; neither is written, rerun continues")
+                pending, rc = None, 4
+                break
+            pending = (p, {**doc, "failed": True}, last_ok)
+            last_ok = False
+            log(f"{i + 1}/{len(todo)} FAILED (attempts {attempt}), held until the next event; spent {spent:.2f}")
+            continue
+        if pending is not None:  # the failure held on one prompt only: an invalid skip, never asked again
+            v._atomic_write(pending[0], json.dumps(pending[1], ensure_ascii=False))
+            pending = None
+        v._atomic_write(p, json.dumps(doc, ensure_ascii=False))
+        last_ok = True
+        log(f"{i + 1}/{len(todo)} ok (attempts {attempt}), spent {spent:.2f}, retries {retries}, {time.time() - t0:.0f}s")
+    else:
+        if pending is not None and pending[2]:  # the last event failed alone: the one before it in this launch was valid
+            v._atomic_write(pending[0], json.dumps(pending[1], ensure_ascii=False))
+    return rc
 
 
 def ci_of(days: list[date], pairs: list[tuple[date, float]], level: float) -> dict:
@@ -559,13 +696,12 @@ def run_score(a: argparse.Namespace) -> int:
     all_days = vsf.nyse(vsf.TEST_FROM, vsf.TEST_TO) + (vsf.nyse(FORWARD_FROM, max(days)) if max(days) >= FORWARD_FROM else [])
     ohlc = load_bars(days)
     rows, missing, invalid = [], 0, {}
-    for r in recs:
+    pairs, dup = lt.first_answers(recs, read_answers(ans_dir))  # one answer per (day, m): the first written (N-B5)
+    for r, ans in pairs:
         d, m = date.fromisoformat(r["day"]), int(r["m"])
-        p = ans_dir / f"{r['prompt_sha256']}.json"
-        if not p.exists():
+        if ans is None:
             missing += 1
             continue
-        ans = json.loads(p.read_text())
         why = lt.answer_problem(ans, model_id, reg["call_sha256"])
         dec = None if why else lt.parse_decision(str(ans.get("result") or ""))
         if why is None and dec is None:
@@ -589,6 +725,7 @@ def run_score(a: argparse.Namespace) -> int:
         rows.append(row)
     ent = [x for x in rows if "model_taker" in x]
     out: dict[str, object] = {"look": "L2" if any(x["fwd"] for x in rows) else "L1", "events": len(rows), "no_answer": missing}
+    out["duplicate_records_dropped"] = dup
     out |= {"invalid": invalid, "entries": len(ent), "skips": sum(x["dec"] == "skip" for x in rows)}
     for name in ("taker", "maker"):
         arm_m = ssf.day_sums(all_days, [(x["day"], x[f"model_{name}"]) for x in ent])
@@ -638,7 +775,7 @@ def main() -> int:
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE))
     ap.add_argument("--book-dir", default=str(v.BOOK))
     ap.add_argument("--smoke-days", type=int, default=0, help="snapshot: first N days only (counts, no R)")
-    ap.add_argument("--forward-to", default=None, help="snapshot: forward NYSE days 2026-12-28 .. this ISO date only (L2)")
+    ap.add_argument("--forward-to", default=None, help="snapshot: next append-only forward batch up to this ISO date (L2)")
     ap.add_argument("--snapshots", default="snapshots_test.jsonl", help="run: snapshot file; score: comma-separated files")
     ap.add_argument("--model", choices=MODELS, default="sonnet")
     ap.add_argument("--model-id", default=None, help="probe: the full model ID to pin (run takes it from run_reg.json)")

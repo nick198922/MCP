@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -167,6 +168,25 @@ def test_parse_decision():
         assert lt.parse_decision(raw) is None
 
 
+@pytest.mark.parametrize("side", ['["long"]', "{}", "1", "true", "null", '{"long": 1}'])
+def test_parse_decision_non_string_side_is_a_schema_skip_not_a_crash(side):
+    """N-B4: an unhashable side used to raise TypeError in ``score``."""
+    raw = '{"action": "enter", "side": ' + side + ', "stop_pct": 0.4, "target_pct": 1, "confidence": 0.5, "why": ""}'
+    assert lt.parse_decision(raw) is None
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("stop_pct", "NaN"), ("stop_pct", "Infinity"), ("target_pct", "-Infinity"), ("confidence", "NaN"), ("confidence", "Infinity")],
+)
+def test_parse_decision_rejects_nan_and_infinity(field, value):
+    d = {"action": "enter", "side": "long", "stop_pct": "0.4", "target_pct": "1", "confidence": "0.5"}
+    d[field] = value
+    raw = "{" + ", ".join(f'"{k}": {x}' if k != "action" and k != "side" else f'"{k}": "{x}"' for k, x in d.items()) + "}"
+    assert json.loads(raw)[field] != json.loads(raw)[field] or math.isinf(json.loads(raw)[field])  # really NaN / inf
+    assert lt.parse_decision(raw) is None
+
+
 def ohlc(rows: dict[int, list[float]]) -> ssf.Ohlc:
     return ssf.Ohlc(*({k: r[i] for k, r in rows.items()} for i in range(4)))
 
@@ -262,9 +282,20 @@ def test_owner_answer_reads_only_its_section():
     assert lt.owner_answer(md, "Q-9") == ""
 
 
+def test_owner_status_and_the_key_needs_an_answered_option_1_or_2():
+    md = "## Q-20261228-1: b\nСтатус: answered 29.12\nВідповідь власника: 2) у сесії\n## Q-3: c\nСтатус: open\n"
+    assert lt.owner_status(md, "Q-20261228-1") == "answered 29.12" and lt.owner_status(md, "Q-9") == ""
+    assert lt.approval_problems("Q-20261228-1", "2) у сесії", "answered 29.12") == []
+    assert lt.approval_problems("Q-20261228-1", "Варіант 1, змінну ставлю сам", "answered") == []
+    for answer, status in (("4) відкласти", "answered"), ("так", "answered"), ("12", "answered"), ("2", "open"), ("2", "")):
+        assert lt.approval_problems("Q-20261228-1", answer, status), (answer, status)
+
+
 FULL_REG = {
     "snapshots_sha256": "s",
-    "forward_snapshots_sha256": None,
+    "forward_batches": [
+        {"file": "snapshots_fwd_2026-12-28_2027-01-30.jsonl", "first_day": "2026-12-28", "last_day": "2027-01-30", "sha256": "f"}
+    ],
     "registration_commit": "abc",
     "cli_version": "9.9.9",
     "model_ids": {"sonnet": "claude-sonnet-x", "opus": None},
@@ -274,8 +305,9 @@ GOOD = {
     "model": "sonnet",
     "env_value": "Q-20261228-1",
     "answer": "2",
+    "status": "answered",
     "snap_sha": "s",
-    "snap_key": "snapshots_sha256",
+    "snap_name": "snapshots_test.jsonl",
     "ancestor_ok": True,
     "code_unchanged": True,
     "cli_version": "9.9.9",
@@ -288,7 +320,11 @@ def test_run_gate_needs_the_owner_key_even_with_run_reg_filled():
     assert lt.gate_problems(FULL_REG, **GOOD) == []
     assert lt.gate_problems(FULL_REG, **{**GOOD, "env_value": None})
     assert lt.gate_problems(FULL_REG, **{**GOOD, "answer": ""})
+    assert lt.gate_problems(FULL_REG, **{**GOOD, "answer": "4) відкласти"})
+    assert lt.gate_problems(FULL_REG, **{**GOOD, "status": "open"})
     assert lt.gate_problems({**FULL_REG, "registration_commit": None}, **GOOD)
+    fwd = {"snap_name": "snapshots_fwd_2026-12-28_2027-01-30.jsonl", "snap_sha": "f"}
+    assert lt.gate_problems(FULL_REG, **{**GOOD, **fwd}) == []  # a registered forward batch
 
 
 @pytest.mark.parametrize(
@@ -300,7 +336,8 @@ def test_run_gate_needs_the_owner_key_even_with_run_reg_filled():
         {"call_sha": "other"},
         {"snap_sha": "other"},
         {"model": "opus"},  # opus ID not pinned
-        {"snap_key": "forward_snapshots_sha256"},  # forward file not registered
+        {"snap_name": "snapshots_fwd_2026-12-28_2027-02-27.jsonl"},  # forward batch not registered
+        {"snap_name": "snapshots_fwd_2026-12-28_2027-01-30.jsonl", "snap_sha": "s"},  # registered batch, other bytes
     ],
 )
 def test_run_gate_refuses_on_any_unpinned_or_changed_part(change):
@@ -351,3 +388,188 @@ def test_design_effect_is_about_one_for_independent_trades_and_large_for_day_clu
     shocks = rng.normal(0, 1, 60)
     clustered = [(d, float(shocks[d] + x)) for d in days for x in rng.normal(0, 0.1, 4)]
     assert lt.design_effect_trades(days, clustered, n_boot=4000)["design_effect"] > 2.5
+
+
+# ---------------------------------------------------------------- round 2 of critic B 28.12
+
+
+@pytest.fixture(scope="module")
+def vlt():
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import verify_savage_llm_trader as mod
+
+    return mod
+
+
+def test_open_wall_deficit():
+    assert lt.open_wall_deficit((3, 2), (3, 2), 0) == (0, False)
+    assert lt.open_wall_deficit((1, 0), (0, 0), 0) == (1, True)  # a wall in memory at m, no stored event
+    assert lt.open_wall_deficit((1, 0), (0, 0), 1) == (1, False)  # may be a withdrawn wall younger than 5 s
+    assert lt.open_wall_deficit((2, 5), (4, 1), 3) == (4, True)  # per side: a bid surplus does not hide the ask deficit
+    assert lt.open_wall_deficit((None, 0), (0, 0), 9) == (None, True)
+
+
+def test_wall_age_is_labelled_as_seen_by_the_collector():
+    """N4: a restart before m resets the age; the label says so."""
+    assert "вік — з моменту, коли колектор її побачив" in lt.render_snapshot(lt.build_snapshot(inputs(flat_bars())))
+
+
+def _store(minutes_by_venue: dict[str, range | list[int]], events: list[tuple]) -> sqlite3.Connection:
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE book_depth_minute (venue TEXT, symbol TEXT, ts INTEGER, walls_bid INTEGER, walls_ask INTEGER, short_walls INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE book_wall_event (venue TEXT, symbol TEXT, side TEXT, price REAL, open_ms INTEGER, close_ms INTEGER, size_open REAL,"
+        " size_max REAL, reason TEXT)"
+    )
+    for venue, mins in minutes_by_venue.items():
+        con.executemany("INSERT INTO book_depth_minute VALUES (?, 'BTCUSDT', ?, 0, 0, 0)", [(venue, k * 60) for k in mins])
+    con.executemany("INSERT INTO book_wall_event VALUES (?, 'BTCUSDT', ?, ?, ?, ?, ?, ?, ?)", events)
+    return con
+
+
+def test_db_walls_coverage_and_walls_lost_by_a_quick_restart(vlt):
+    """N-B1 / N6: every minute row present, but the collector held a bid wall at m with no stored event (lost at a restart
+    after m) -> open walls "даних нема"; the same with a stored event -> shown; gaps before / after m as before."""
+    t = M * 60_000
+    full = range(M - 60, M + 1440)
+    con = _store(
+        {"binanceusdm": full, "bybit": full, "binance": [k for k in full if k != M - 30]},
+        [("bybit", "bid", REF * 0.998, t - 600_000, t + 3_600_000, 40.0, 60.0, "withdrawn")],
+    )
+    con.execute("UPDATE book_depth_minute SET walls_bid = 1 WHERE ts = ? AND venue IN ('binanceusdm', 'bybit')", (M * 60,))
+    walls, ok, cov, deficit = vlt.db_walls(con, M)
+    assert cov == {"USD-M Binance": "restart_lost", "перп Bybit": "ok", "спот Binance": "gap_before"}
+    assert deficit == {"USD-M Binance": 1, "перп Bybit": 0, "спот Binance": None}
+    assert ok == {"USD-M Binance": False, "перп Bybit": True, "спот Binance": False} and walls["спот Binance"] is None
+    s = lt.build_snapshot(inputs(flat_bars(), walls=walls, open_walls_ok=ok))
+    text = lt.render_snapshot(s)
+    assert "Стіни USD-M Binance, відкриті зараз: даних нема." in text and "Стіни спот Binance: даних нема." in text
+    assert [round(r["dist_pct"], 6) for r in s["walls"]["перп Bybit"]["open"]] == [-0.2]
+    # the next row counts one short withdrawn wall: the deficit of 1 may be it -> covered
+    con.execute("UPDATE book_depth_minute SET short_walls = 1 WHERE ts = ? AND venue = 'binanceusdm'", ((M + 1) * 60,))
+    assert vlt.db_walls(con, M)[2]["USD-M Binance"] == "ok"
+    con.execute("DELETE FROM book_depth_minute WHERE ts = ? AND venue = 'bybit'", ((M + 700) * 60,))
+    _, ok2, cov2, _ = vlt.db_walls(con, M)
+    assert cov2["перп Bybit"] == "gap_after" and ok2["перп Bybit"] is False
+    con.execute("DELETE FROM book_depth_minute WHERE venue = 'binance'")
+    assert vlt.db_walls(con, M)[2]["спот Binance"] == "no_rows"
+
+
+def test_failure_scope():
+    assert lt.failure_scope({"is_error": False, "result": "limit"}) is None
+    assert lt.failure_scope({"is_error": True, "result": "timeout 180s"}) == "prompt"
+    assert lt.failure_scope({"is_error": True, "result": "some model error"}) == "prompt"
+    assert lt.failure_scope({"is_error": True, "no_envelope": True, "result": "garbage"}) == "global"
+    for text in (
+        "Claude AI usage limit reached|1767000000",
+        "Invalid API key · Please run /login",
+        "API Error: 529 overloaded",
+        "Connection error.",
+    ):
+        assert lt.failure_scope({"is_error": True, "result": text}) == "global", text
+
+
+OK_ENV = {"result": '{"action": "skip"}', "is_error": False, "total_cost_usd": 0.1, "num_turns": 1, "modelUsage": {"id": {}}}
+ERR_ENV = {"result": "model error", "is_error": True, "total_cost_usd": 0.0}
+LIMIT_ENV = {"result": "Claude AI usage limit reached", "is_error": True, "total_cost_usd": 0.0}
+
+
+def recs_of(n: int) -> list[dict]:
+    return [{"day": "2026-11-03", "m": M + i, "prompt_sha256": f"s{i}", "prompt": f"p{i}"} for i in range(n)]
+
+
+def scripted(script: dict[str, list[dict]]):
+    calls = []
+
+    def ask(prompt, model_id):
+        calls.append(prompt)
+        seq = script.get(prompt, [OK_ENV])
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    return ask, calls
+
+
+def run_events(vlt, tmp_path, recs, ask, max_cost=25.0, **kw):
+    pauses = []
+    ans = tmp_path / "answers" / "sonnet"
+    ans.mkdir(parents=True, exist_ok=True)
+    rc = vlt.ask_events(recs, ans, tmp_path / "answers" / "sonnet.ledger.jsonl", model="sonnet", model_id="id", call_sha="c",
+                        max_cost=max_cost, ask=ask, sleep=pauses.append, **kw)  # fmt: skip
+    return rc, sorted(p.stem for p in ans.glob("*.json")), pauses, ans
+
+
+def test_ask_events_stops_on_a_plan_limit_without_writing_failed(vlt, tmp_path):
+    """N-B2: a limit / auth error is not about the prompt: stop at once, nothing written for it, the rerun continues."""
+    ask, calls = scripted({"p1": [LIMIT_ENV]})
+    rc, files, pauses, _ = run_events(vlt, tmp_path, recs_of(4), ask)
+    assert (rc, files, pauses, calls) == (4, ["s0"], [], ["p0", "p1"])
+    ask, calls = scripted({})
+    rc, files, _, _ = run_events(vlt, tmp_path, recs_of(4), ask)  # the rerun asks only what is left
+    assert (rc, files, calls) == (0, ["s0", "s1", "s2", "s3"], ["p1", "p2", "p3"])
+
+
+def test_ask_events_failed_is_written_only_when_the_neighbour_passes(vlt, tmp_path):
+    ask, calls = scripted({"p1": [ERR_ENV]})
+    rc, files, pauses, ans = run_events(vlt, tmp_path, recs_of(3), ask)
+    assert rc == 0 and files == ["s0", "s1", "s2"] and pauses == [30, 120] and calls.count("p1") == 3
+    doc = json.loads((ans / "s1.json").read_text())
+    assert doc["failed"] is True and doc["attempts"] == 3 and (doc["day"], doc["m"]) == ("2026-11-03", M + 1)
+
+
+def test_ask_events_two_consecutive_failures_stop_with_neither_written(vlt, tmp_path):
+    ask, _ = scripted({"p1": [ERR_ENV], "p2": [ERR_ENV]})
+    rc, files, pauses, _ = run_events(vlt, tmp_path, recs_of(4), ask)
+    assert (rc, files, pauses) == (4, ["s0"], [30, 120, 30, 120])
+
+
+def test_ask_events_a_retry_that_passes_is_an_answer(vlt, tmp_path):
+    ask, _ = scripted({"p0": [ERR_ENV, OK_ENV]})
+    rc, files, pauses, ans = run_events(vlt, tmp_path, recs_of(1), ask)
+    assert (rc, files, pauses) == (0, ["s0"], [30]) and json.loads((ans / "s0.json").read_text())["attempts"] == 2
+
+
+def test_ask_events_cost_cap_holds_over_launches(vlt, tmp_path):
+    """N-B3: the cap counts the ledger of earlier launches (also attempts whose answer was never written)."""
+    led = tmp_path / "answers" / "sonnet.ledger.jsonl"
+    led.parent.mkdir(parents=True)
+    led.write_text(json.dumps({"prompt_sha256": "x", "attempt": 1, "total_cost_usd": 24.95}) + "\n")
+    ask, calls = scripted({})
+    rc, files, _, _ = run_events(vlt, tmp_path, recs_of(5), ask)
+    assert (rc, files, len(calls)) == (5, ["s0"], 1)  # 24.95 < 25 -> one call, 25.05 -> stop
+    assert len(led.read_text().splitlines()) == 2
+    assert lt.spent_usd([{"total_cost_usd": 1.0}], [{"cost_usd_attempts": 3.0}, {"total_cost_usd": 0.5}]) == pytest.approx(3.5)
+
+
+def test_ask_events_refuses_an_event_answered_under_another_prompt(vlt, tmp_path):
+    """N-B5: a rebuilt snapshot of an answered event is never asked again."""
+    ans = tmp_path / "answers" / "sonnet"
+    ans.mkdir(parents=True)
+    (ans / "old.json").write_text(json.dumps({"prompt_sha256": "old", "day": "2026-11-03", "m": M + 1, **OK_ENV}))
+    ask, calls = scripted({})
+    rc, _, _, _ = run_events(vlt, tmp_path, recs_of(3), ask)
+    assert rc == 2 and calls == []
+    assert lt.answer_conflicts(recs_of(3), {("2026-11-03", M + 1): {"old"}}) == [("2026-11-03", M + 1)]
+    assert lt.answer_conflicts(recs_of(3), {("2026-11-03", M + 1): {"s1"}}) == []
+
+
+def test_first_answers_keeps_the_first_written_answer_per_event():
+    recs = [*recs_of(2), {"day": "2026-11-03", "m": M + 1, "prompt_sha256": "s1b", "prompt": "p1b"}]
+    answers = {"s0": {"at": "2026-12-29T10:00"}, "s1": {"at": "2026-12-29T11:00"}, "s1b": {"at": "2026-12-29T09:00"}}
+    pairs, dup = lt.first_answers(recs, answers)
+    assert [r["prompt_sha256"] for r, _ in pairs] == ["s0", "s1b"] and dup == 1
+    pairs, dup = lt.first_answers(recs, {"s1": {"at": "x"}})
+    assert [(r["prompt_sha256"], a is not None) for r, a in pairs] == [("s0", False), ("s1", True)] and dup == 1
+
+
+def test_forward_batch_days_are_append_only_and_lagged():
+    days = [date(2026, 12, 28), date(2026, 12, 29), date(2026, 12, 30), date(2027, 1, 2)]
+    assert lt.forward_batch_days(days, None, date(2026, 12, 30), date(2027, 1, 1)) == days[:3]
+    assert lt.forward_batch_days(days, date(2026, 12, 29), date(2027, 1, 2), date(2027, 1, 4)) == days[2:]
+    with pytest.raises(ValueError):
+        lt.forward_batch_days(days, None, date(2026, 12, 30), date(2026, 12, 31))  # built before D + 2
+    with pytest.raises(ValueError):
+        lt.forward_batch_days(days, date(2026, 12, 30), date(2026, 12, 30), date(2027, 1, 5))  # overlaps the previous

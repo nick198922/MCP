@@ -15,7 +15,11 @@ Pure functions only (no I/O, time is the event minute ``m`` passed in):
 * fix round of critic B 28.12: ``minutes_covered`` (collector coverage), ``owner_answer`` / ``gate_problems`` (the
   run gate with the owner's second key), ``answer_problem`` (an isolated single-turn answer of the pinned model),
   ``net_bps`` / ``drop_top_abs`` / ``verdict`` (scale-free row, tail row and the registered decision rule) and
-  ``design_effect`` (day clustering, measured on the item-5 base).
+  ``design_effect`` (day clustering, measured on the item-5 base);
+* round 2 of critic B 28.12: ``open_wall_deficit`` (walls lost by a collector restart), ``owner_status`` (the second
+  key needs an answered option 1 / 2), ``failure_scope`` / ``spent_usd`` (run failures and the cap over the whole run),
+  ``answer_conflicts`` / ``first_answers`` / ``forward_batch_days`` (append-only forward batches, one answer per
+  event).
 
 The rule set is frozen: the runner reads ``scripts/savage_llm_p13/rules.frozen.txt`` and checks it against
 ``RULES_SHA256``; the template and the system prompt are pinned by ``TEMPLATE_SHA256`` / ``SYSTEM_PROMPT_SHA256``
@@ -33,7 +37,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 
@@ -41,7 +45,8 @@ from tradedesk.analytics import savage_setup_filter as ssf
 from tradedesk.analytics.book_walls import MIN_LIFE_MS
 from tradedesk.analytics.savage_entry_factors import ET, MINUTE_MS
 
-PROMPT_VERSION = 2  # 2: fix round of critic B 28.12 (ranges, session end, fates, wall ages, frozen rules)
+PROMPT_VERSION = 3  # 2: fix round of critic B 28.12 (ranges, session end, fates, wall ages, frozen rules); 3: round 2
+# (open walls lost by a collector restart -> "даних нема", wall age labelled "since the collector saw it")
 RULES_SHA256 = "f26be9785e881d7ee60a96eb627e5f24101a4ffda58e0824a9069f6f2968592d"  # rules.frozen.txt (utf-8 bytes)
 GRACE_MS = 1_000  # a closed wall is known at close_ms + 1 s (fold / collector classification, as item 5)
 # The collector drops 'withdrawn' walls that lived < MIN_LIFE_MS, so a wall open at m younger than that is in the store
@@ -154,6 +159,21 @@ def minutes_covered(present: Sequence[int] | set[int], lo: int, hi: int) -> bool
     """True if every epoch minute in [lo, hi) is in ``present`` (collector minute rows); an empty range is covered."""
     s = present if isinstance(present, set) else set(present)
     return all(k in s for k in range(lo, hi))
+
+
+def open_wall_deficit(row: tuple[int | None, int | None], restored: tuple[int, int], next_short: int | None) -> tuple[int | None, bool]:
+    """(deficit, lost) of the walls open in the collector's memory at m against the stored events (critic B 28.12, round 2,
+    N-B1). ``row`` = (walls_bid, walls_ask) of the ``book_depth_minute`` row of minute m (the collector's own causal count);
+    ``restored`` = (bid, ask) counts of ``book_wall_event`` rows with open_ms <= m < close_ms on that venue, any distance;
+    ``next_short`` = ``short_walls`` of the next row (an upper bound of the withdrawn walls younger than 5 s, never stored).
+    deficit = sum over sides of max(0, row - restored); ``lost`` when it exceeds ``next_short``: walls open at m were lost
+    (a collector restart writes no open wall), so the open-wall list of the venue is unknown. A row without counts ->
+    (None, True)."""
+    wb, wa = row
+    if wb is None or wa is None:
+        return None, True
+    deficit = max(0, int(wb) - restored[0]) + max(0, int(wa) - restored[1])
+    return deficit, deficit > int(next_short or 0)
 
 
 def _pct(x: float, ref: float) -> float:
@@ -357,7 +377,7 @@ def render_snapshot(s: dict) -> str:
             out.append(f"Стіни {venue}, відкриті зараз: даних нема.")
         else:
             out.append(
-                f"Стіни {venue}, відкриті зараз (розмір — при появі, лише старші за 5 с): "
+                f"Стіни {venue}, відкриті зараз (розмір — при появі, лише старші за 5 с; вік — з моменту, коли колектор її побачив): "
                 + (
                     "немає"
                     if not w["open"]
@@ -456,6 +476,10 @@ class Decision:
     why: str
 
 
+def _finite_number(x: object) -> bool:
+    return isinstance(x, int | float) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def parse_decision(raw: str) -> Decision | None:
     """The first JSON object in ``raw`` -> Decision, or None if it breaks the schema (the runner counts it as a skip
     with reason 'invalid'). An entry needs a side and stop / target inside the registered ranges."""
@@ -469,14 +493,15 @@ def parse_decision(raw: str) -> Decision | None:
     if not isinstance(d, dict) or d.get("action") not in ("enter", "skip"):
         return None
     conf = d.get("confidence")
-    if not isinstance(conf, int | float) or isinstance(conf, bool) or not 0 <= conf <= 1:
+    if not _finite_number(conf) or not 0 <= conf <= 1:
         return None
     why = str(d.get("why") or "")[:WHY_MAX]
     if d["action"] == "skip":
         return Decision("skip", 0, None, None, float(conf), why)
-    side = {"long": 1, "short": -1}.get(d.get("side"))  # type: ignore[arg-type]
+    raw_side = d.get("side")
+    side = {"long": 1, "short": -1}.get(raw_side) if isinstance(raw_side, str) else None  # a list / dict is unhashable
     sp, tp = d.get("stop_pct"), d.get("target_pct")
-    if side is None or not all(isinstance(x, int | float) and not isinstance(x, bool) for x in (sp, tp)):
+    if side is None or not all(_finite_number(x) for x in (sp, tp)):
         return None
     if not (STOP_PCT_RANGE[0] <= sp <= STOP_PCT_RANGE[1] and TARGET_PCT_RANGE[0] <= tp <= TARGET_PCT_RANGE[1]):  # type: ignore[operator]
         return None
@@ -594,19 +619,26 @@ def design_effect_trades(days: Sequence, trades: Sequence[tuple[object, float]],
     return {"n": int(vals.size), "sd": sd, "naive_se": naive, **b, "design_effect": (b["boot_se"] / naive) ** 2}
 
 
-def owner_answer(questions_md: str, qid: str) -> str:
-    """Text after "Відповідь власника:" in the section ``## <qid>:`` of docs/QUESTIONS.md (up to the next "## "), stripped;
-    "" when the section or the answer is missing."""
+def _section(questions_md: str, qid: str) -> list[str]:
     lines = questions_md.splitlines()
     try:
         start = next(i for i, ln in enumerate(lines) if ln.startswith(f"## {qid}:"))
     except StopIteration:
-        return ""
-    out: list[str] = []
-    grab = False
+        return []
+    out = []
     for ln in lines[start + 1 :]:
         if ln.startswith("## "):
             break
+        out.append(ln)
+    return out
+
+
+def owner_answer(questions_md: str, qid: str) -> str:
+    """Text after "Відповідь власника:" in the section ``## <qid>:`` of docs/QUESTIONS.md (up to the next "## "), stripped;
+    "" when the section or the answer is missing."""
+    out: list[str] = []
+    grab = False
+    for ln in _section(questions_md, qid):
         if ln.startswith("Відповідь власника:"):
             grab = True
             out.append(ln[len("Відповідь власника:") :])
@@ -615,22 +647,44 @@ def owner_answer(questions_md: str, qid: str) -> str:
     return "\n".join(out).strip()
 
 
+def owner_status(questions_md: str, qid: str) -> str:
+    """Value of the "Статус:" line of the section ``## <qid>:`` ("" when missing)."""
+    return next((ln[len("Статус:") :].strip() for ln in _section(questions_md, qid) if ln.startswith("Статус:")), "")
+
+
 APPROVAL_ENV = "SAVAGE_LLM_RUN_APPROVED"
 APPROVAL_QID = "Q-20261228-1"
+APPROVING_OPTIONS = ("1", "2")  # Q-20261228-1: 1) agents run it (the owner sets the variable), 2) Claude in his session
+_OPTION_RE = re.compile(r"^\s*(?:варіант\s*)?(\d+)(?!\d)", re.IGNORECASE)
 
 
-def approval_problems(env_value: str | None, answer: str) -> list[str]:
-    """The owner's second key: the environment variable set only in the session with the owner and a non-empty answer
-    to Q-20261228-1 (critic B 28.12, blocker 1). Needed by ``probe`` and ``run``."""
+def approval_problems(env_value: str | None, answer: str, status: str = "") -> list[str]:
+    """The owner's second key: the environment variable set only by the owner (his session, or by him for the agents
+    under option 1), ``Статус: answered`` and an answer that starts with option 1 or 2 of Q-20261228-1 ("4) відкласти" is
+    not an approval; critic B 28.12, blocker 1 and round 2, N3). Needed by ``probe`` and ``run``."""
     probs = []
     if env_value != APPROVAL_QID:
-        probs.append(f"{APPROVAL_ENV} is not {APPROVAL_QID!r} (set only in the session with the owner)")
+        probs.append(f"{APPROVAL_ENV} is not {APPROVAL_QID!r} (set only by the owner)")
     if not answer:
         probs.append(f"no owner answer to {APPROVAL_QID} in docs/QUESTIONS.md")
+    else:
+        opt = _OPTION_RE.match(answer)
+        if not opt or opt.group(1) not in APPROVING_OPTIONS:
+            probs.append(f"the owner's answer to {APPROVAL_QID} does not start with option 1 or 2")
+    if not status.lower().startswith("answered"):
+        probs.append(f"{APPROVAL_QID} status is {status!r}, not 'answered'")
     return probs
 
 
 RUN_REG_KEYS = ("snapshots_sha256", "registration_commit", "cli_version", "model_ids", "call_sha256")
+L1_SNAPSHOTS = "snapshots_test.jsonl"
+
+
+def registered_sha(run_reg: Mapping, snap_name: str) -> str | None:
+    """sha256 pinned in run_reg.json for a snapshot file: the L1 file, or a forward batch of ``forward_batches``."""
+    if snap_name == L1_SNAPSHOTS:
+        return run_reg.get("snapshots_sha256")
+    return next((b.get("sha256") for b in run_reg.get("forward_batches") or [] if b.get("file") == snap_name), None)
 
 
 def gate_problems(
@@ -639,24 +693,28 @@ def gate_problems(
     model: str,
     env_value: str | None,
     answer: str,
+    status: str,
     snap_sha: str,
-    snap_key: str,
+    snap_name: str,
     ancestor_ok: bool,
     code_unchanged: bool,
     cli_version: str | None,
     call_sha: str,
 ) -> list[str]:
     """Reasons ``run`` must refuse (empty = may call the model): the owner's key, every RUN_REG field committed, the
-    snapshot file, the registration commit an ancestor of HEAD, the item-13 code unchanged since it, the pinned CLI
-    version, model ID and call spec."""
-    probs = approval_problems(env_value, answer)
-    missing = [k for k in (*RUN_REG_KEYS, snap_key) if not run_reg.get(k)]
+    snapshot file (L1 or a registered forward batch), the registration commit an ancestor of HEAD, the item-13 code
+    unchanged since it, the pinned CLI version, model ID and call spec."""
+    probs = approval_problems(env_value, answer, status)
+    missing = [k for k in RUN_REG_KEYS if not run_reg.get(k)]
     if missing:
         return probs + [f"RUN_REG[{k!r}] is not committed yet" for k in missing]
     if not run_reg["model_ids"].get(model):
         probs.append(f"RUN_REG model ID for {model!r} is not pinned")
-    if snap_sha != run_reg[snap_key]:
-        probs.append(f"snapshot file differs from RUN_REG[{snap_key!r}]")
+    pinned = registered_sha(run_reg, snap_name)
+    if not pinned:
+        probs.append(f"snapshot file {snap_name!r} is not registered in RUN_REG")
+    elif snap_sha != pinned:
+        probs.append(f"snapshot file {snap_name!r} differs from its sha256 in RUN_REG")
     if not ancestor_ok:
         probs.append("registration commit is not an ancestor of HEAD")
     if not code_unchanged:
@@ -680,3 +738,83 @@ def answer_problem(ans: Mapping, model_id: str, call_sha: str) -> str | None:
     if set(ans.get("modelUsage") or {}) != {model_id}:
         return "model"
     return None
+
+
+# ---------------------------------------------------------------- round 2 of critic B 28.12: run / score / forward
+
+
+# A failure that is not about one prompt: the plan window or the weekly limit, authentication, the network, an overloaded
+# API. Such an error stops the run with nothing written, so the next run continues (N-B2).
+_GLOBAL_ERROR_RE = re.compile(
+    r"(?i)limit|quota|credit|billing|auth|log ?in|unauthori[sz]ed|forbidden|\b40[13]\b|\b429\b|\b529\b|overloaded|api key|"
+    r"network|connection|ENOTFOUND|ECONNRE"
+)
+
+
+def failure_scope(env: Mapping) -> str | None:
+    """None for a valid envelope; "global" for an error not tied to the prompt (no envelope: non-JSON output, the CLI
+    missing, a non-zero exit without JSON; or a limit / auth / network text); "prompt" for any other error (a timeout,
+    a CLI error envelope)."""
+    if not env.get("is_error"):
+        return None
+    if env.get("no_envelope"):
+        return "global"
+    return "global" if _GLOBAL_ERROR_RE.search(str(env.get("result") or "")) else "prompt"
+
+
+RETRY_PAUSES_S = (30, 120)  # pauses before attempts 2 and 3 (N-B2)
+
+
+def spent_usd(ledger: Sequence[Mapping], answers: Sequence[Mapping]) -> float:
+    """Cost already spent on a model in USD-equivalent, for the hard cap over the whole run, not one launch (N-B3): the
+    ledger (one line per attempt, every launch, also attempts whose answer was never written) or, if larger, the sum of
+    ``cost_usd_attempts`` (else ``total_cost_usd``) of the answer files."""
+    led = sum(float(x.get("total_cost_usd") or 0.0) for x in ledger)
+    ans = sum(float(x.get("cost_usd_attempts", x.get("total_cost_usd")) or 0.0) for x in answers)
+    return max(led, ans)
+
+
+def answer_conflicts(recs: Sequence[Mapping], answered: Mapping[tuple[str, int], set[str]]) -> list[tuple[str, int]]:
+    """(day, m) of snapshot records that already have an answer under ANOTHER prompt sha256 (``answered`` maps (day, m)
+    to the prompt sha256 of the answer files): ``run`` refuses them, an event is never asked twice (N-B5)."""
+    out = []
+    for r in recs:
+        key = (str(r["day"]), int(r["m"]))
+        if answered.get(key, set()) - {r["prompt_sha256"]}:
+            out.append(key)
+    return out
+
+
+def first_answers(recs: Sequence[Mapping], answers: Mapping[str, Mapping]) -> tuple[list[tuple[Mapping, Mapping | None]], int]:
+    """One (record, answer or None) per (day, m), in the order of ``recs``; with several records of one event (a rebuilt
+    snapshot) the one whose answer was written FIRST (``at``, then record order) is kept (N-B5). Returns the pairs and
+    the count of dropped duplicate records."""
+    by: dict[tuple[str, int], list[int]] = {}
+    for i, r in enumerate(recs):
+        by.setdefault((str(r["day"]), int(r["m"])), []).append(i)
+    keep = []
+    for idx in by.values():
+        answered = [i for i in idx if recs[i]["prompt_sha256"] in answers]
+        if answered:
+            keep.append(min(answered, key=lambda i: (str(answers[recs[i]["prompt_sha256"]].get("at") or "~"), i)))
+        else:
+            keep.append(idx[0])
+    keep.sort()
+    return [(recs[i], answers.get(recs[i]["prompt_sha256"])) for i in keep], len(recs) - len(keep)
+
+
+FORWARD_LAG_DAYS = 2  # a forward batch is built no earlier than its last day + 2 (24 h horizon, Vision bookDepth)
+
+
+def forward_batch_days(nyse_days: Sequence, prev_last, to, today) -> list:
+    """NYSE days of the next append-only forward batch: after ``prev_last`` (the last day of the previous batch, None for
+    the first) up to ``to``. Raises ValueError when ``to`` is not after ``prev_last``, when ``today`` < to + 2 days or
+    when the batch would be empty (N-B5)."""
+    if prev_last is not None and to <= prev_last:
+        raise ValueError(f"forward batch must end after the previous batch ({prev_last})")
+    if today < to + timedelta(days=FORWARD_LAG_DAYS):
+        raise ValueError(f"forward batch ending {to} may be built from {to + timedelta(days=FORWARD_LAG_DAYS)}")
+    days = [d for d in nyse_days if (prev_last is None or d > prev_last) and d <= to]
+    if not days:
+        raise ValueError("forward batch has no NYSE day")
+    return days

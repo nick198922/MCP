@@ -23,7 +23,15 @@ Phases (New York clock, DST-correct; ``analytics/savage_detector.py`` documents 
             for spot and the USD-M perp (``perp_*`` factors and minute columns; a minute row exists when either
             market has one).
   evening   asof the NYSE close (16:00 ET): the snapshot factors again (incl. ``liq_stream_*``) and the move since
-            the 09:30 open.
+            the 09:30 open. From 2026-12-28 (``C1_FROM``) also the C1 events of item 12б into ``c1_events.csv``: the
+            deduplicated C1 situations of ET [06:30, 12:30) on USD-M 1m bars with pos24 / in_zone / day_sign / dist and
+            the news flags, computed by ``verify_savage_new_window.event_rows`` (the registered code of item 12, not a
+            copy); ``news`` on the events seed (CPI / NFP / FOMC) as in that runner, ``news_cal`` on the USD
+            high-impact releases of the ``macro_calendar`` rules (ForexFactory this week, the seed where the feed
+            does not reach; ``news_cal_feed`` says which); an unknown flag is empty, never 0. No exit, no R, no
+            decision: pos24 is a description only (H2 was killed on set (c)); the news flags are the forward
+            observation of H3, whose flag is ``news_cal`` on rows with ``news_cal_feed`` 1, else ``news`` (empty: the
+            event is excluded), on ``run_kind`` live rows (backfill: a sensitivity check only).
 A phase whose asof is still in the future is skipped. Every factor that cannot be computed is an empty cell with a reason
 in the ``missing`` column (never an exception); a cell that is empty as a state (no dump, no wall closed) has a reason
 under a key ending ``_note``, and the columns of the other phases (one table for all) are named under
@@ -31,9 +39,10 @@ under a key ending ``_note``, and the columns of the other phases (one table for
 
 Inputs: the store (read-only, ``--db``), CoinGlass live files (``--coinglass-dir``, default $TRADEDESK_COINGLASS_LIVE_DIR,
 else the collector's directory under /home/tradedesk; written by ``scripts/coinglass_live.py`` until the Hobbyist plan
-ends on 2027-01-08), Binance spot and USD-M 1m klines and aggTrades.
-Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date, phase and ``run_kind``) and ``minutes.csv``
-(one row per minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run).
+ends on 2027-01-08), Binance spot and USD-M 1m klines and aggTrades, the ForexFactory weekly feed (C1 news flag).
+Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date, phase and ``run_kind``), ``minutes.csv``
+(one row per minute after the dump, written first; ``run_utc`` (wall clock) and ``run_id`` tie both to one run) and
+``c1_events.csv`` (one row per C1 event and ``run_kind``, or one row with an empty ``t_utc`` for a day without one).
 ``run_kind`` is ``live`` when the run comes within ``LIVE_LAG_MS`` of the phase's asof, else ``backfill``: the next-morning
 backfill (aggTrades POC) does not overwrite the live snapshot the post showed. A rerun of the same date and kind replaces
 its rows; ``minutes.csv`` keeps the latest session run of the day that has minute rows (a backfill without any, or
@@ -75,8 +84,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import common_helpers as cmn  # noqa: E402
 
 from tradedesk.analytics import savage_detector as sd  # noqa: E402
+from tradedesk.analytics import savage_new_window as nw  # noqa: E402
+from tradedesk.analytics import savage_setup_filter as ssf  # noqa: E402
 from tradedesk.analytics.liquidation_feed import JOURNAL_EXCHANGE, link_coverage  # noqa: E402
 from tradedesk.analytics.liquidation_rows import binance_coinm_note  # noqa: E402
+from tradedesk.analytics.macro_calendar import build_macro_calendar  # noqa: E402
 from tradedesk.analytics.tradfi_offhours import ET  # noqa: E402
 from tradedesk.core.errors import ProviderError  # noqa: E402
 
@@ -107,6 +119,11 @@ BOOK_VENUES = ("binance", "binanceusdm")  # open walls at asof from both
 BOOK_BANDS: dict[str, dict[str, float]] = {"binance": {"05": 0.005}, "binanceusdm": {}}
 JOURNAL_CHECK_MS = 3 * sd.HOUR_MS + 15 * sd.MIN_MS  # liquidation_feed: a window of 3 h 15 min always holds two whole hours
 MINUTE_COLS = ("t", "close", "ext", "new_ext", "against", "with_", "delta", "cvd", "back_in_block", "since_ext", "state")
+# Item 12б of the card: the forward (b) of item 12 starts on this NYSE day (verify_savage_new_window.FORWARD_FROM).
+C1_FROM = date(2026, 12, 28)
+C1_TABLE = "c1_events.csv"
+C1_LOOKBACK_MIN = 1441  # nw.day_sign reads close(t0 - 1441); nw.pos24 the bars from t0 - 1440
+C1_COLS = ("t_utc", "side", "pos24", "in_zone", "day_sign", "dist", "dn", "news", "news_cal", "news_cal_kinds", "news_cal_feed")
 
 
 class Phase:
@@ -644,6 +661,107 @@ async def fetch_trades(rt: Any, start: int, end: int, market: str = "spot") -> t
         return None, f"{why}; REST: {reason_of(e)}", None
 
 
+# ---------------------------------------------------------------- C1 events of item 12 (forward (b), no R)
+
+
+def _new_window() -> Any:
+    """``scripts/verify_savage_new_window.py``, imported only when C1 events are written: its ``event_rows`` and
+    ``releases`` are the registered code of item 12, reused as they are so the flags cannot drift from it."""
+    import verify_savage_new_window as vnw  # noqa: PLC0415
+
+    return vnw
+
+
+def usd_releases(
+    feed: Sequence[Mapping[str, Any]], seed: Sequence[Mapping[str, Any]], lo: int, hi: int
+) -> tuple[list[tuple[int, str]], bool]:
+    """(epoch minute, kind) of the USD high-impact releases in minutes [lo, hi] by the ``macro_calendar`` rules (the
+    ForexFactory feed where its rows reach, the seed elsewhere), and whether the feed's span covers the whole of [lo, hi]."""
+    res = build_macro_calendar(list(feed), list(seed), datetime.fromtimestamp(lo * 60, UTC), 1)
+    out = []
+    for e in res["events"]:
+        m = int(datetime.fromisoformat(e["ts_utc"]).timestamp()) // 60
+        if e["country"] == "USD" and lo <= m <= hi:
+            out.append((m, e["kind"]))
+    f = res["feed"]
+    covered = bool(f["covers_from"]) and datetime.fromisoformat(f["covers_from"]).timestamp() <= lo * 60
+    covered = covered and (hi + 1) * 60 <= datetime.fromisoformat(f["covers_to"]).timestamp()
+    return sorted(out), covered
+
+
+async def fetch_feed(rt: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """This week's ForexFactory rows (``rt.forexfactory``), or ([], reason)."""
+    if rt is None:
+        return [], "network off (--no-net)"
+    try:
+        f = await rt.forexfactory.this_week()
+    except ProviderError as e:  # the seed fills the day; the detail's body (an HTML error page) is not kept
+        return [], f"{e.reason}: {e.detail.split(':', 1)[0]}" if e.detail else e.reason
+    except Exception as e:  # anything else: as above
+        return [], reason_of(e)
+    return [r for r in f.data if isinstance(r, dict)], None
+
+
+async def c1_collect(day: date, now: int, rt: Any) -> dict[str, Any]:
+    """C1 events of ET ``day`` for item 12б: the deduplicated C1 situations (``ssf.day_signals`` + ``ssf.dedup_events``,
+    ET [06:30, 12:30)) of the USD-M 1m bars with the flags of ``verify_savage_new_window.event_rows`` (pos24, in_zone,
+    day_sign, dist, dn, ``news`` on the events seed) plus ``news_cal`` (``nw.news_flag`` on the USD high-impact releases
+    of the macro_calendar rules, their kinds and whether the feed covered the day). No exit, no R, no decision: pos24 is
+    descriptive (H2 was killed on set (c)), the news flags are the observation of H3. An unknown flag is None, never 0:
+    ``news`` after the seed's last event or with the seed unreadable, ``news_cal`` when neither the feed nor the seed
+    covers the day or the calendar cannot be built from the feed (a corrupt row). Never raises: a failed input is a
+    reason in ``missing`` and ``n`` is None when no event could be looked for."""
+    vnw = _new_window()
+    a, z = ssf.et_minute(day, 6, 30), ssf.et_minute(day, 12, 30)
+    start = a - C1_LOOKBACK_MIN
+    k, why = await fetch_klines(rt, start * sd.MIN_MS, z * sd.MIN_MS, now, "um")
+    if k is None:
+        return {"events": [], "n": None, "k1m_missing": None, "news_cal_feed": None, "missing": {"c1_bars": f"1m USD-M bars: {why}"}}
+    o, h, lo_, c = ({int(t) // sd.MIN_MS: float(x) for t, x in zip(k["t"], k[col], strict=True)} for col in ("o", "h", "l", "c"))
+    bars = ssf.Ohlc(o, h, lo_, c)
+    missing: dict[str, str] = {}
+    gaps = sum(1 for m in range(start, z) if m not in c)
+    if gaps:
+        missing["c1_bars"] = f"{gaps} of {z - start} 1m USD-M bars missing: an event near them may be absent or lack pos24 / dist"
+    seed_rel: list[int] | None
+    try:
+        seed_rel = vnw.releases()
+        seed = json.loads(vnw.SEED_EVENTS.read_text())["events"]
+        seed_last = datetime.fromtimestamp(max(int(e["ts"]) for e in seed), ET).date()
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
+        seed_rel, seed, seed_last = None, [], None
+        missing["news_seed"] = f"events seed: {reason_of(e)}; news unknown"
+    seed_covers = seed_last is not None and day <= seed_last
+    if seed_last is not None and not seed_covers:  # no release in the seed after its last event is not "no release"
+        seed_rel = None
+        missing["news_seed"] = f"the events seed ends {seed_last.isoformat()}; news unknown after it"
+    feed, f_why = await fetch_feed(rt)
+    try:
+        cal, covered = usd_releases(feed, seed, a - nw.NEWS_BEFORE_MIN, z - 1 + nw.NEWS_AFTER_MIN)
+        cal_known = covered or seed_covers
+    except Exception as e:  # a corrupt feed row (a date at the edge of datetime: OverflowError) must not cost the events
+        cal, covered, cal_known = [], False, False
+        missing["news_cal"] = f"macro calendar from the ForexFactory feed: {reason_of(e)}; news_cal unknown"
+    if not covered and "news_cal" not in missing:
+        src = f"ForexFactory: {f_why}" if f_why else "the ForexFactory weekly feed does not cover the day"
+        tail = "news_cal from the seed only (CPI / NFP / FOMC)" if seed_covers else "nor does the seed: news_cal unknown"
+        missing["news_cal_feed"] = f"{src}; {tail}"
+    events = []
+    for ev in vnw.event_rows(bars, day, seed_rel or [], sd.HOLIDAYS):
+        m = ev["minute"]
+        kinds = sorted({kind for r, kind in cal if m - nw.NEWS_BEFORE_MIN <= r <= m + nw.NEWS_AFTER_MIN})
+        events.append(
+            {
+                **ev,
+                "news": ev["news"] if seed_rel is not None else None,
+                "news_cal": nw.news_flag(m, [r for r, _ in cal]) if cal_known else None,
+                "news_cal_kinds": ";".join(kinds) if cal_known else None,
+                "news_cal_feed": covered,
+            }
+        )
+    return {"events": events, "n": len(events), "k1m_missing": gaps, "news_cal_feed": covered, "missing": missing}
+
+
 # ---------------------------------------------------------------- run
 
 
@@ -739,9 +857,11 @@ def merge_csv(
     tag: str,
     drop_date: str | None = None,
     added_key: Sequence[str] = (),
+    drop_match: Mapping[str, str] | None = None,
 ) -> None:
     """Write ``rows`` into the CSV at ``path`` in one atomic UTF-8 write (``common_helpers.replace_text``), replacing
-    the existing rows with the same ``key`` values and, with ``drop_date``, every existing row of that ``date``; columns
+    the existing rows with the same ``key`` values and, with ``drop_date``, every existing row of that ``date`` (with
+    ``drop_match``, every existing row whose cells equal all of its values); columns
     are the old header plus any new column (empty in old rows). ``added_key``: key columns a table from an older version
     may lack (its rows then have them empty and are kept). Nothing is written when there is neither a file nor a row. A
     UTF-8 BOM (Excel "CSV UTF-8") is accepted. An old file that does not parse (not UTF-8, a field over the csv limit, a
@@ -766,7 +886,13 @@ def merge_csv(
         return
     new = [{c: cell(v) for c, v in r.items()} for r in rows]
     keys = {tuple(r.get(c, "") for c in key) for r in new}
-    kept = [r for r in old if tuple(r.get(c, "") for c in key) not in keys and (drop_date is None or r.get("date") != drop_date)]
+    kept = [
+        r
+        for r in old
+        if tuple(r.get(c, "") for c in key) not in keys
+        and (drop_date is None or r.get("date") != drop_date)
+        and not (drop_match and all(r.get(c) == v for c, v in drop_match.items()))
+    ]
     for r in new:
         header += [c for c in r if c not in header]
     buf = io.StringIO()
@@ -777,18 +903,52 @@ def merge_csv(
     cmn.replace_text(path, buf.getvalue(), encoding="utf-8")
 
 
-def has_rows_of(path: Path, day: str) -> bool:
-    """Whether the CSV at ``path`` has a row whose ``date`` is ``day``. A missing or unreadable file has none: in the
-    second case ``merge_csv`` moves it aside whole, so writing new rows loses nothing."""
+def has_rows_of(path: Path, day: str, run_kind: str | None = None) -> bool:
+    """Whether the CSV at ``path`` has a row whose ``date`` is ``day`` (and, if given, whose ``run_kind`` is
+    ``run_kind``). A missing or unreadable file has none: in the second case ``merge_csv`` moves it aside whole, so
+    writing new rows loses nothing."""
     try:
         with path.open(encoding="utf-8-sig", newline="") as fh:
-            return any(r.get("date") == day for r in csv.DictReader(fh))
+            return any(r.get("date") == day and run_kind in (None, r.get("run_kind")) for r in csv.DictReader(fh))
     except (OSError, csv.Error, ValueError):
         return False
 
 
-def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, Any]], minutes: Sequence[Mapping[str, Any]]) -> None:
-    """``minutes.csv`` first, then ``factors.csv``: the phase row is the commit marker. Every row carries ``run_utc``
+def c1_table_rows(day: date, run_kind: str, run: str, run_id: str, c1: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Rows of ``c1_events.csv``: one per C1 event, or one with an empty ``t_utc`` when the day has none (``day_events``
+    0) or none could be looked for (``day_events`` empty, the reason in ``missing``), so every NYSE day is in the table;
+    that row still has the day's ``news_cal_feed`` when the feed was looked at."""
+    head = {"date": day.isoformat(), "run_kind": run_kind, "run_utc": run, "run_id": run_id}
+    tail = {
+        "day_events": c1["n"],
+        "k1m_missing": c1["k1m_missing"],
+        "missing": "; ".join(f"{k}: {v}" for k, v in sorted(c1["missing"].items())),
+    }
+    rows = [
+        {
+            **head,
+            "t_utc": iso(e["minute"] * sd.MIN_MS),
+            "side": e["side"],
+            "pos24": e["pos24"],
+            "in_zone": e["zone"],
+            **{col: e[col] for col in C1_COLS[4:]},
+            **tail,
+        }
+        for e in c1["events"]
+    ]
+    return rows or [{**head, **dict.fromkeys(C1_COLS), "news_cal_feed": c1.get("news_cal_feed"), **tail}]
+
+
+def write_tables(
+    table_dir: Path,
+    day: date,
+    phases: Mapping[str, Mapping[str, Any]],
+    minutes: Sequence[Mapping[str, Any]],
+    c1: Mapping[str, Any] | None = None,
+) -> None:
+    """``minutes.csv`` and ``c1_events.csv`` (with ``c1``, the evening phase's C1 events) first, then ``factors.csv``:
+    the phase row is the commit marker. A rerun replaces the C1 rows of the same date and ``run_kind``, except that one
+    whose 1m bars failed keeps rows already there. Every row carries ``run_utc``
     (the wall clock of this write, with seconds; not ``--now``, which a backfill repeats) and ``run_id`` (random per
     call, so two runs in the same second still differ). A crash between the two writes leaves minute rows whose
     ``run_id`` differs from the session row's, so the mismatch is visible."""
@@ -822,6 +982,17 @@ def write_tables(table_dir: Path, day: date, phases: Mapping[str, Mapping[str, A
             and has_rows_of(table_dir / "minutes.csv", day.isoformat())
         )
         merge_csv(table_dir / "minutes.csv", [] if keep else mrows, ("date", "t_utc"), tag=tag, drop_date=None if keep else day.isoformat())
+    if c1 is not None and "evening" in phases:
+        kind = phases["evening"]["run_kind"]
+        path = table_dir / C1_TABLE
+        keep = c1["n"] is None and has_rows_of(path, day.isoformat(), kind)
+        merge_csv(
+            path,
+            [] if keep else c1_table_rows(day, kind, run, run_id, c1),
+            ("date", "run_kind", "t_utc", "side"),
+            tag=tag,
+            drop_match=None if keep else {"date": day.isoformat(), "run_kind": kind},
+        )
     rows = []
     for p, rec in phases.items():
         miss = "; ".join(f"{k}: {v}" for k, v in sorted(rec["missing"].items()))
@@ -869,7 +1040,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not phases:
         print(f"{day}: {', '.join(wanted)} not reached yet or skipped")
         return 0
-    recs, minutes = asyncio.run(_run(day, phases, now, a))
+    recs, minutes, c1 = asyncio.run(_run(day, phases, now, a))
     # The post first: a table that cannot be written must not cost the post.
     text = sd.post_text(day.isoformat(), recs)
     print(text)
@@ -886,21 +1057,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"telegram send failed: {reason_of(e)}", file=sys.stderr)
             sent = False
     try:
-        write_tables(a.table_dir, day, recs, minutes)
+        write_tables(a.table_dir, day, recs, minutes, c1)
     except Exception as e:  # OSError or anything else: report it and fail the run, the post is already out
         print(f"tables not written to {a.table_dir}: {reason_of(e)}", file=sys.stderr)
         return 1
     return 0 if sent else 3
 
 
-async def _run(day: date, phases: Sequence[str], now: int, a: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+async def _run(
+    day: date, phases: Sequence[str], now: int, a: argparse.Namespace
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Phase records, session minutes and, with the evening phase on a day from ``C1_FROM``, the C1 events."""
     rt = None
     if not a.no_net:
         from tradedesk.server import build_server
 
         _, rt = build_server()
     try:
-        return await collect(day, phases, now, rt, a.db, a.coinglass_dir)
+        recs, minutes = await collect(day, phases, now, rt, a.db, a.coinglass_dir)
+        c1 = None
+        if "evening" in phases and day >= C1_FROM:
+            try:
+                c1 = await c1_collect(day, now, rt)
+            except Exception as e:  # e.g. the item-12 runner cannot be imported: the post and the other tables still go out
+                c1 = {"events": [], "n": None, "k1m_missing": None, "news_cal_feed": None, "missing": {"c1": reason_of(e)}}
+        return recs, minutes, c1
     finally:
         if rt is not None:
             await rt.aclose()

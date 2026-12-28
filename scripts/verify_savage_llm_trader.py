@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
@@ -70,6 +71,15 @@ DB = Path("/var/lib/tradedesk-mcp/tradedesk.sqlite")
 DB_VENUES = {"binance": "спот Binance", "binanceusdm": "USD-M Binance", "bybit": "перп Bybit"}
 FOLD_VENUE = "спот Binance"
 COLLECTOR_VENUES = ("USD-M Binance", "перп Bybit")  # row (в) "walls of the collector: yes / no"
+# T-B1 (critic B 28.12, round 3): the deficit check of Bybit has no power (short_walls of the next row is 10-189 there),
+# and on USD-M the allowance is weak too (round 4, R4-B1: short_walls of the next row in the "ok" events with deficit
+# 1-2 was 1-69, e.g. 21 and 69), so USD-M and spot show open walls only at deficit 0 (lt.DEFICIT_UNEXPLAINED otherwise)
+# and, round 5 (R5-B1), surplus 0 on each side (lt.SURPLUS_UNEXPLAINED otherwise);
+# the hourly connection journals do not separate a quick restart from a normal hour (probe 28.12:
+# min connected_s over streams < 3590 s in 711 of 774 hours; 2703-3588 s in the hours of m and m + 1 of the 11 events
+# with restart_lost), so Bybit open walls
+# are always "даних нема" (status lt.UNVERIFIED); its closed walls are still shown.
+UNVERIFIED_VENUES = ("перп Bybit",)
 FORWARD_FROM = date(2026, 12, 28)
 CLAUDE = os.environ.get("CLAUDE_BIN", str(Path.home() / ".local" / "bin" / "claude"))
 MODELS = ("sonnet", "opus")
@@ -160,22 +170,30 @@ def registered_events(days: list[date], factors_dir: Path) -> tuple[list[tuple[d
 
 def db_walls(
     con: sqlite3.Connection, m: int
-) -> tuple[dict[str, list[lt.Wall] | None], dict[str, bool], dict[str, str], dict[str, int | None]]:
+) -> tuple[dict[str, list[lt.Wall] | None], dict[str, bool], dict[str, str], dict[str, int | None], dict[str, int | None]]:
     """Wall events of the collector around m (closed in [m-30 min, m + 24 h]). Coverage by the collector's minute rows
     (``book_depth_minute``; critic B 28.12, blocker 6): any minute of [m-60, m) missing -> the venue is None ("даних
     нема"); any minute of [m, m + 24 h) missing -> open walls unknown (only closed ones shown). Round 2 (N-B1): a quick
     collector restart leaves no missing minute but drops the walls open at that moment, so the row of minute m (the
     collector's own count of walls open in memory) is compared with the walls restored from the events (open_ms <= t <
     close_ms, any distance); a deficit above ``short_walls`` of the next row -> open walls unknown ("restart_lost").
-    Returns walls, open-walls-ok, coverage status and the deficit by venue label (None where not measured)."""
+    Round 4 (R4-B1): on USD-M and spot any other deficit > 0 (absorbed by the allowance) -> open walls unknown
+    ("deficit_unexplained", this venue only; Bybit keeps the allowance and becomes "unverified" anyway).
+    Round 5 (R5-B1): on USD-M and spot open walls are shown only at an exact per-side match of the minute row and the
+    restored walls; restored walls beyond the row on any side -> open walls unknown ("surplus_unexplained", this venue
+    only), since a surplus could hide a missing wall on the same side. Round 3: a recovered wall open at m that closed after m + 24 h -> open walls unknown ("long_open", T-B4); then
+    ``lt.process_wide_coverage``: restart_lost on any venue -> "restart_lost_process" on every other "ok" venue, and
+    Bybit "ok" -> "unverified" (T-B1); open walls of all these are "даних нема". Returns walls, open-walls-ok, coverage status, the deficit and the surplus
+    by venue label (None where not measured)."""
     walls: dict[str, list[lt.Wall] | None] = {}
     ok: dict[str, bool] = {}
     cov: dict[str, str] = {}
     deficit: dict[str, int | None] = {}
+    surplus: dict[str, int | None] = {}
     t = m * sef.MINUTE_MS
     horizon_min = lt.OPEN_WALL_HORIZON_MS // sef.MINUTE_MS
     for venue, label in DB_VENUES.items():
-        deficit[label] = None
+        deficit[label] = surplus[label] = None
         mins = {
             ts // 60
             for (ts,) in con.execute(
@@ -211,11 +229,23 @@ def db_walls(
                     (venue, m * 60, (m + 1) * 60),
                 )
             }
-            deficit[label], lost = lt.open_wall_deficit(mrow[m][:2], (cnt.get("bid", 0), cnt.get("ask", 0)), mrow[m + 1][2])
-            if lost:
-                post, status = False, "restart_lost"
+            restored = (cnt.get("bid", 0), cnt.get("ask", 0))
+            deficit[label], lost = lt.open_wall_deficit(mrow[m][:2], restored, mrow[m + 1][2])
+            surplus[label] = lt.open_wall_surplus(mrow[m][:2], restored)
+            strict = lt.strict_deficit_status(deficit[label], lost, label not in UNVERIFIED_VENUES, surplus[label])  # R4-B1, R5-B1
+            if strict is not None:
+                post, status = False, strict
+            else:  # T-B4: a recovered wall closing after m + 24 h is not shown, so the shown rest would leak its life
+                (n_long,) = con.execute(
+                    "SELECT COUNT(*) FROM book_wall_event WHERE venue=? AND symbol='BTCUSDT' AND open_ms <= ? AND close_ms > ?",
+                    (venue, t, t + lt.OPEN_WALL_HORIZON_MS),
+                ).fetchone()
+                if n_long:
+                    post, status = False, lt.LONG_OPEN
         ok[label], cov[label] = post, status
-    return walls, ok, cov, deficit
+    # T-B1: one process for all venues (a restart seen anywhere drops every venue's open walls); Bybit is never verified
+    cov, ok = lt.process_wide_coverage(cov, ok, UNVERIFIED_VENUES)
+    return walls, ok, cov, deficit, surplus
 
 
 def fold_walls(ws: list[dict] | None) -> list[lt.Wall] | None:
@@ -270,7 +300,7 @@ async def day_snapshots(
         t = m * sef.MINUTE_MS
         w15, w60 = t - 15 * sef.MINUTE_MS, t - 60 * sef.MINUTE_MS
         rows, fw = book.inputs(m)
-        walls, ok, cov, deficit = db_walls(con, m)
+        walls, ok, cov, deficit, surplus = db_walls(con, m)
         if walls[FOLD_VENUE] is None:
             walls[FOLD_VENUE], ok[FOLD_VENUE] = fold_walls(fw), False
         inp = lt.SnapshotInputs(
@@ -304,6 +334,7 @@ async def day_snapshots(
                 "wall_sources": src,
                 "collector_coverage": cov,
                 "open_wall_deficit": deficit,
+                "open_wall_surplus": surplus,
                 "prompt": prompt,
             }
         )
@@ -398,10 +429,30 @@ def run_snapshot(a: argparse.Namespace) -> int:
             k: {str(x): n for x, n in sorted(c.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))}
             for k, c in tally_raw("open_wall_deficit").items()
         },
+        # round 5 (R5-B1): restored walls beyond the minute row (sum over sides), by venue (value: count of events)
+        "open_wall_surplus": {
+            k: {str(x): n for x, n in sorted(c.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))}
+            for k, c in tally_raw("open_wall_surplus").items()
+        },
         "restart_lost_events": {k: sum(1 for r in recs if r["collector_coverage"].get(k) == "restart_lost") for k in DB_VENUES.values()},
         "restart_lost_any_collector_perp": sum(
             1 for r in recs if any(r["collector_coverage"].get(k) == "restart_lost" for k in COLLECTOR_VENUES)
         ),
+        # round 3 (T-B1, T-B4): events with restart_lost on any venue (open walls of all venues "даних нема"), the
+        # venues whose open walls are never shown, and events with a recovered wall living past m + 24 h
+        "restart_lost_any_venue": sum(1 for r in recs if "restart_lost" in r["collector_coverage"].values()),
+        "unverified_venues": list(UNVERIFIED_VENUES),
+        "long_open_events": {k: sum(1 for r in recs if r["collector_coverage"].get(k) == lt.LONG_OPEN) for k in DB_VENUES.values()},
+        # round 4 (R4-B1): deficit > 0 absorbed by the allowance on USD-M / spot, and the events whose "даних нема" depends
+        # on the future (long_open or deficit_unexplained on any venue; the L2 report gives the result without them too)
+        "deficit_unexplained_events": {
+            k: sum(1 for r in recs if r["collector_coverage"].get(k) == lt.DEFICIT_UNEXPLAINED) for k in DB_VENUES.values()
+        },
+        "surplus_unexplained_events": {
+            k: sum(1 for r in recs if r["collector_coverage"].get(k) == lt.SURPLUS_UNEXPLAINED) for k in DB_VENUES.values()
+        },
+        "future_dependent_no_data_events": sum(1 for r in recs if lt.future_dependent(r["collector_coverage"])),
+        "open_walls_shown_events": {k: sum(1 for r in recs if r["collector_coverage"].get(k) == "ok") for k in DB_VENUES.values()},
         "days": [str(days[0]), str(days[-1])] if days else None,
         "short_day_snapshots": sum(1 for r in recs if date.fromisoformat(r["day"]) in ssf.SHORT_DAYS),
         "prompt_chars_median": int(np.median([len(r["prompt"]) for r in recs])) if recs else 0,
@@ -472,7 +523,7 @@ def ask_model(prompt: str, model_id: str, verbose: bool = False) -> dict:
                 call_argv(model_id, verbose), input=prompt, cwd=tmp, env=env, capture_output=True, text=True, timeout=CALL_SECONDS
             )
     except subprocess.TimeoutExpired:
-        return {"is_error": True, "result": f"timeout {CALL_SECONDS}s"}  # scope "prompt" (lt.failure_scope)
+        return {"is_error": True, "timeout": True, "result": f"timeout {CALL_SECONDS}s"}  # scope "prompt" (lt.failure_scope)
     except OSError as e:
         return {"is_error": True, "no_envelope": True, "result": f"OSError {e}"}  # CLI missing: scope "global"
     keys = ("result", "is_error", "usage", "total_cost_usd", "modelUsage", "num_turns")
@@ -601,9 +652,36 @@ def ask_events(
     A "global" failure (``lt.failure_scope``: limit, auth, network, non-JSON) stops at once with nothing written for the
     event; so do two consecutive failed events (neither is written). A failed event is written as ``failed`` only when
     the event processed next in this launch (or, for the last one, the one before it) got a valid answer. Refuses (2)
-    before any call if an event already has an answer under another prompt sha256. Returns 0 done / limit reached,
-    4 stopped on a failure, 5 stopped on the cost cap."""
-    ask = ask or ask_model
+    before any call if an event already has an answer under another prompt sha256. Round 3: a valid envelope whose
+    answer is not single-turn or not of the pinned model (``lt.answer_problem`` "turns" / "model") stops as "global"
+    (T-B2); the whole loop holds an exclusive ``flock`` on ``ans_dir/.run.lock`` (busy -> 2) and never overwrites an
+    existing answer file (T-B3); a timed-out attempt is charged ``lt.timeout_charge`` (N8). Returns 0 done / limit
+    reached, 2 refused, 4 stopped on a failure, 5 stopped on the cost cap."""
+    lock = (ans_dir / ".run.lock").open("a")
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"refusing: another run holds {ans_dir / '.run.lock'}")
+            return 2
+        return _ask_events_locked(recs, ans_dir, ledger, model=model, model_id=model_id, call_sha=call_sha,
+                                  max_cost=max_cost, limit=limit, ask=ask or ask_model, sleep=sleep)  # fmt: skip
+    finally:
+        lock.close()  # releases the lock
+
+
+def _write_new(p: Path, doc: dict) -> bool:
+    """Write an answer file only if it does not exist yet (T-B3: the first answer of an event is never replaced)."""
+    if p.exists():
+        log(f"WARNING: {p.name} already exists (another writer?): kept, the new answer is not written")
+        return False
+    v._atomic_write(p, json.dumps(doc, ensure_ascii=False))
+    return True
+
+
+def _ask_events_locked(
+    recs: list[dict], ans_dir: Path, ledger: Path, *, model: str, model_id: str, call_sha: str, max_cost: float, limit: int, ask, sleep
+) -> int:
     have = read_answers(ans_dir)
     answered: dict[tuple[str, int], set[str]] = {}
     for sha, doc in have.items():
@@ -615,7 +693,7 @@ def ask_events(
         return 2
     led = [json.loads(x) for x in ledger.read_text().splitlines() if x.strip()] if ledger.exists() else []
     spent = lt.spent_usd(led, list(have.values()))
-    t0, calls, retries, rc = time.time(), 0, 0, 0
+    t0, calls, retries, rc, timeouts = time.time(), 0, 0, 0, 0
     pending: tuple[Path, dict, bool] | None = None  # a failed event waiting for the next event (and whether the one before was ok)
     last_ok = False
     todo = [r for r in recs if r["prompt_sha256"] not in have]
@@ -635,12 +713,16 @@ def ask_events(
                 sleep(lt.RETRY_PAUSES_S[attempt - 2])
             env = ask(r["prompt"], model_id)
             calls += 1
-            c = float(env.get("total_cost_usd") or 0.0)
+            timed_out = bool(env.get("timeout"))
+            c = lt.timeout_charge(led) if timed_out else float(env.get("total_cost_usd") or 0.0)  # N8
             cost += c
             spent += c
+            entry = {"prompt_sha256": r["prompt_sha256"], "attempt": attempt, "total_cost_usd": c, "is_error": bool(env.get("is_error")),
+                     "timeout": timed_out, "at": datetime.now(UTC).isoformat()}  # fmt: skip
+            led.append(entry)
+            timeouts += timed_out
             with ledger.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"prompt_sha256": r["prompt_sha256"], "attempt": attempt, "total_cost_usd": c,
-                                    "is_error": bool(env.get("is_error")), "at": datetime.now(UTC).isoformat()}) + "\n")  # fmt: skip
+                f.write(json.dumps(entry) + "\n")
             scope = lt.failure_scope(env)
             if scope is None:
                 break
@@ -650,6 +732,12 @@ def ask_events(
         p = ans_dir / f"{r['prompt_sha256']}.json"
         doc = {"model": model, "model_id": model_id, "call_sha256": call_sha, "prompt_sha256": r["prompt_sha256"], "day": str(r["day"]),
                "m": int(r["m"]), "attempts": attempt, "cost_usd_attempts": cost, "at": datetime.now(UTC).isoformat(), **env}  # fmt: skip
+        why = lt.answer_problem(doc, model_id, call_sha) if scope is None else None
+        if why in ("model", "turns"):  # T-B2: the CLI answered with another model / several turns: not about this prompt
+            log(f"stop: valid envelope but answer_problem {why!r} (modelUsage {sorted(env.get('modelUsage') or {})}, "
+                f"num_turns {env.get('num_turns')}); nothing written, rerun continues")  # fmt: skip
+            rc = 4
+            break
         if scope == "global":
             log(f"stop: failure not tied to the prompt ({str(env.get('result'))[:200]!r}); nothing written, rerun continues")
             rc = 4
@@ -664,14 +752,15 @@ def ask_events(
             log(f"{i + 1}/{len(todo)} FAILED (attempts {attempt}), held until the next event; spent {spent:.2f}")
             continue
         if pending is not None:  # the failure held on one prompt only: an invalid skip, never asked again
-            v._atomic_write(pending[0], json.dumps(pending[1], ensure_ascii=False))
+            _write_new(pending[0], pending[1])
             pending = None
-        v._atomic_write(p, json.dumps(doc, ensure_ascii=False))
+        _write_new(p, doc)
         last_ok = True
         log(f"{i + 1}/{len(todo)} ok (attempts {attempt}), spent {spent:.2f}, retries {retries}, {time.time() - t0:.0f}s")
     else:
         if pending is not None and pending[2]:  # the last event failed alone: the one before it in this launch was valid
-            v._atomic_write(pending[0], json.dumps(pending[1], ensure_ascii=False))
+            _write_new(pending[0], pending[1])
+    log(f"run {model}: {calls} calls, {timeouts} timed out (charged at the median valid cost), spent {spent:.2f}")
     return rc
 
 
@@ -711,6 +800,7 @@ def run_score(a: argparse.Namespace) -> int:
         end = ssf.session_end_minute(d)
         walls = any(r["wall_sources"].get(k) != "none" for k in COLLECTOR_VENUES)
         row = {"day": d, "m": m, "dec": why or dec.action, "walls": walls, "fwd": d >= FORWARD_FROM}  # type: ignore[union-attr]
+        row["fut"] = lt.future_dependent(r["collector_coverage"])  # R4-B1: "даних нема" that depends on the future
         for name, fees in (("taker", lt.BYBIT_TAKER), ("maker", lt.BYBIT_MAKER)):
             g, c = lt.base_trade(ohlc[d], m, r["c1_side"], end, fees)
             row[f"base_{name}"] = g - c
@@ -726,7 +816,12 @@ def run_score(a: argparse.Namespace) -> int:
     ent = [x for x in rows if "model_taker" in x]
     out: dict[str, object] = {"look": "L2" if any(x["fwd"] for x in rows) else "L1", "events": len(rows), "no_answer": missing}
     out["duplicate_records_dropped"] = dup
+    led_p = cache / "answers" / f"{a.model}.ledger.jsonl"  # N8, N9: one ledger per model over L1, pilot and every L2 batch
+    led = [json.loads(x) for x in led_p.read_text().splitlines() if x.strip()] if led_p.exists() else []
+    out["ledger"] = {"attempts": len(led), "timeouts": sum(1 for x in led if x.get("timeout")),
+                     "spent_usd": round(sum(float(x.get("total_cost_usd") or 0.0) for x in led), 4)}  # fmt: skip
     out |= {"invalid": invalid, "entries": len(ent), "skips": sum(x["dec"] == "skip" for x in rows)}
+    out["future_dependent_no_data"] = {"events": sum(x["fut"] for x in rows), "entries": sum(x["fut"] for x in ent)}
     for name in ("taker", "maker"):
         arm_m = ssf.day_sums(all_days, [(x["day"], x[f"model_{name}"]) for x in ent])
         arm_b = ssf.day_sums(all_days, [(x["day"], x[f"base_{name}"]) for x in rows])
@@ -749,6 +844,8 @@ def run_score(a: argparse.Namespace) -> int:
         for flag, label in ((True, "walls_yes"), (False, "walls_no")):  # row (в)
             sub = [x["model_taker"] for x in ent if x["walls"] is flag]
             out[f"model_taker_{label}"] = {"n": len(sub), "mean": float(np.mean(sub)) if sub else None}
+        sub_f = [(x["day"], x["model_taker"]) for x in ent if not x["fut"]]  # R4-B1: without future-dependent no-data events
+        out["model_taker_without_future_dependent"] = ci_of(all_days, sub_f, a.level) if sub_f else None
         fwd = [x["model_taker"] for x in ent if x["fwd"]]
         out["forward_only_point"] = float(np.mean(fwd)) if fwd else None
         out["forward_only_n"] = len(fwd)

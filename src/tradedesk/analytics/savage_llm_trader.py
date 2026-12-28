@@ -19,7 +19,10 @@ Pure functions only (no I/O, time is the event minute ``m`` passed in):
 * round 2 of critic B 28.12: ``open_wall_deficit`` (walls lost by a collector restart), ``owner_status`` (the second
   key needs an answered option 1 / 2), ``failure_scope`` / ``spent_usd`` (run failures and the cap over the whole run),
   ``answer_conflicts`` / ``first_answers`` / ``forward_batch_days`` (append-only forward batches, one answer per
-  event).
+  event);
+* round 3 of critic B 28.12: ``process_wide_coverage`` (a restart seen on one venue drops the open walls of all;
+  venues whose deficit check has no power never show open walls), ``timeout_charge`` (a timed-out call is charged at
+  the median cost of valid calls).
 
 The rule set is frozen: the runner reads ``scripts/savage_llm_p13/rules.frozen.txt`` and checks it against
 ``RULES_SHA256``; the template and the system prompt are pinned by ``TEMPLATE_SHA256`` / ``SYSTEM_PROMPT_SHA256``
@@ -45,8 +48,9 @@ from tradedesk.analytics import savage_setup_filter as ssf
 from tradedesk.analytics.book_walls import MIN_LIFE_MS
 from tradedesk.analytics.savage_entry_factors import ET, MINUTE_MS
 
-PROMPT_VERSION = 3  # 2: fix round of critic B 28.12 (ranges, session end, fates, wall ages, frozen rules); 3: round 2
-# (open walls lost by a collector restart -> "даних нема", wall age labelled "since the collector saw it")
+PROMPT_VERSION = 6  # 6: round 5 (exact per-side match, "surplus_unexplained"); 5: round 4 (USD-M / spot open walls only at deficit 0, "deficit_unexplained"); 2: fix round of critic B 28.12 (ranges, session end, fates, wall ages, frozen rules); 3: round 2
+# (open walls lost by a collector restart -> "даних нема", wall age labelled "since the collector saw it"); 4: round 3
+# (a restart is process-wide; Bybit open walls never shown; a recovered wall living past m + 24 h -> "даних нема")
 RULES_SHA256 = "f26be9785e881d7ee60a96eb627e5f24101a4ffda58e0824a9069f6f2968592d"  # rules.frozen.txt (utf-8 bytes)
 GRACE_MS = 1_000  # a closed wall is known at close_ms + 1 s (fold / collector classification, as item 5)
 # The collector drops 'withdrawn' walls that lived < MIN_LIFE_MS, so a wall open at m younger than that is in the store
@@ -174,6 +178,74 @@ def open_wall_deficit(row: tuple[int | None, int | None], restored: tuple[int, i
         return None, True
     deficit = max(0, int(wb) - restored[0]) + max(0, int(wa) - restored[1])
     return deficit, deficit > int(next_short or 0)
+
+
+def open_wall_surplus(row: tuple[int | None, int | None], restored: tuple[int, int]) -> int | None:
+    """Walls restored from the events beyond the collector's own count at m (critic B 28.12, round 5, R5-B1): sum over
+    sides of max(0, restored - row); None for a row without counts. ``open_wall_deficit`` clips this to 0 per side, so a
+    surplus on a side could hide a wall missing on the same side (one extra restored wall + one wall without an event row
+    -> deficit 0). On USD-M 12 of 115 "ok" events had a surplus with no explained mechanism, hence a strict venue shows
+    open walls only at an exact per-side match (``strict_deficit_status``)."""
+    wb, wa = row
+    if wb is None or wa is None:
+        return None
+    return max(0, restored[0] - int(wb)) + max(0, restored[1] - int(wa))
+
+
+# Statuses of `collector_coverage` that keep the open walls of a venue (critic B 28.12, round 3: T-B1, T-B4).
+RESTART_PROCESS = "restart_lost_process"  # restart_lost seen on another venue of the same process (one service)
+UNVERIFIED = "unverified"  # the venue's deficit check has no power (Bybit: dozens of short walls per minute)
+LONG_OPEN = "long_open"  # a recovered wall open at m closed after m + 24 h: showing the rest would leak its life
+# Round 4 (R4-B1): on a venue whose deficit check has power (USD-M, spot) any deficit > 0 that is not restart_lost (the
+# short_walls allowance absorbed it) may be a wall still open at the snapshot or dropped by a restart after m + 24 h (no
+# event row): open walls "даних нема", per venue only (a venue with deficit 0 has its own open walls complete).
+DEFICIT_UNEXPLAINED = "deficit_unexplained"
+# Round 5 (R5-B1): on a strict venue restored walls beyond the minute row on any side (the restored set depends on later
+# closes) -> open walls "даних нема", this venue only.
+SURPLUS_UNEXPLAINED = "surplus_unexplained"
+# Statuses whose "даних нема" depends on what happened after m (a wall's life past m + 24 h, the set of later closes):
+# the L2 report counts the events with any of them and gives the result without them as well (R4-B1, R5-B1).
+FUTURE_DEPENDENT = (LONG_OPEN, DEFICIT_UNEXPLAINED, SURPLUS_UNEXPLAINED)
+
+
+def strict_deficit_status(deficit: int | None, lost: bool, strict: bool, surplus: int | None = 0) -> str | None:
+    """Coverage status from the deficit check of one venue (R4-B1, R5-B1), or None when it leaves the venue "ok" (the
+    long_open check follows). ``lost`` -> "restart_lost" (spreads to the other venues in ``process_wide_coverage``). On a
+    ``strict`` venue open walls are shown only at an exact per-side match of the minute row and the restored walls: a
+    deficit > 0 that the ``short_walls`` allowance absorbed -> ``DEFICIT_UNEXPLAINED``, else a surplus > 0 ->
+    ``SURPLUS_UNEXPLAINED`` (neither spreads); on a non-strict venue (Bybit, open walls never shown anyway) the
+    allowance stands and a surplus is ignored."""
+    if lost:
+        return "restart_lost"
+    if strict and deficit:
+        return DEFICIT_UNEXPLAINED
+    if strict and surplus:
+        return SURPLUS_UNEXPLAINED
+    return None
+
+
+def future_dependent(cov: Mapping[str, str]) -> bool:
+    """True if any venue's open walls are "даних нема" for a reason that depends on the future (``FUTURE_DEPENDENT``)."""
+    return any(s in FUTURE_DEPENDENT for s in cov.values())
+
+
+def process_wide_coverage(
+    cov: Mapping[str, str], ok: Mapping[str, bool], unverified: Sequence[str]
+) -> tuple[dict[str, str], dict[str, bool]]:
+    """Coverage after the process-wide rules (T-B1). The collector's venues run in one process, so ``restart_lost`` on any
+    venue means the walls of every venue open at m may have been dropped by the same restart: each venue still "ok"
+    becomes ``RESTART_PROCESS``. A venue in ``unverified`` (its own deficit check cannot detect a restart) that is still
+    "ok" becomes ``UNVERIFIED``. In both cases its open walls are "даних нема"; other statuses are kept."""
+    lost = any(s == "restart_lost" for s in cov.values())
+    cov2, ok2 = dict(cov), dict(ok)
+    for k, s in cov.items():
+        if s != "ok":
+            continue
+        if lost:
+            cov2[k], ok2[k] = RESTART_PROCESS, False
+        elif k in unverified:
+            cov2[k], ok2[k] = UNVERIFIED, False
+    return cov2, ok2
 
 
 def _pct(x: float, ref: float) -> float:
@@ -763,6 +835,13 @@ def failure_scope(env: Mapping) -> str | None:
 
 
 RETRY_PAUSES_S = (30, 120)  # pauses before attempts 2 and 3 (N-B2)
+
+
+def timeout_charge(ledger: Sequence[Mapping]) -> float:
+    """USD-equivalent charged to a timed-out attempt (N8: the CLI may have spent the call without reporting it): the
+    median ``total_cost_usd`` of the valid attempts in the ledger so far (not errors, not timeouts), 0 before any."""
+    costs = [float(x.get("total_cost_usd") or 0.0) for x in ledger if not x.get("is_error") and not x.get("timeout")]
+    return float(np.median(costs)) if costs else 0.0
 
 
 def spent_usd(ledger: Sequence[Mapping], answers: Sequence[Mapping]) -> float:

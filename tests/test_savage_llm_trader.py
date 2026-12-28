@@ -441,22 +441,218 @@ def test_db_walls_coverage_and_walls_lost_by_a_quick_restart(vlt):
         [("bybit", "bid", REF * 0.998, t - 600_000, t + 3_600_000, 40.0, 60.0, "withdrawn")],
     )
     con.execute("UPDATE book_depth_minute SET walls_bid = 1 WHERE ts = ? AND venue IN ('binanceusdm', 'bybit')", (M * 60,))
-    walls, ok, cov, deficit = vlt.db_walls(con, M)
-    assert cov == {"USD-M Binance": "restart_lost", "перп Bybit": "ok", "спот Binance": "gap_before"}
+    walls, ok, cov, deficit, _ = vlt.db_walls(con, M)
+    # round 3 (T-B1): the USD-M restart is the process's, so Bybit's open walls are "даних нема" too
+    assert cov == {"USD-M Binance": "restart_lost", "перп Bybit": lt.RESTART_PROCESS, "спот Binance": "gap_before"}
     assert deficit == {"USD-M Binance": 1, "перп Bybit": 0, "спот Binance": None}
-    assert ok == {"USD-M Binance": False, "перп Bybit": True, "спот Binance": False} and walls["спот Binance"] is None
+    assert ok == {"USD-M Binance": False, "перп Bybit": False, "спот Binance": False} and walls["спот Binance"] is None
     s = lt.build_snapshot(inputs(flat_bars(), walls=walls, open_walls_ok=ok))
     text = lt.render_snapshot(s)
     assert "Стіни USD-M Binance, відкриті зараз: даних нема." in text and "Стіни спот Binance: даних нема." in text
-    assert [round(r["dist_pct"], 6) for r in s["walls"]["перп Bybit"]["open"]] == [-0.2]
-    # the next row counts one short withdrawn wall: the deficit of 1 may be it -> covered
+    assert "Стіни перп Bybit, відкриті зараз: даних нема." in text
+    # the next row counts one short withdrawn wall: the deficit of 1 is absorbed (no restart), but on USD-M it may be a
+    # wall still open at the snapshot -> R4-B1 "deficit_unexplained" (not spread); Bybit is never verified
     con.execute("UPDATE book_depth_minute SET short_walls = 1 WHERE ts = ? AND venue = 'binanceusdm'", ((M + 1) * 60,))
-    assert vlt.db_walls(con, M)[2]["USD-M Binance"] == "ok"
+    walls, ok, cov, _, _ = vlt.db_walls(con, M)
+    assert (cov["USD-M Binance"], cov["перп Bybit"], ok["USD-M Binance"], ok["перп Bybit"]) == (
+        lt.DEFICIT_UNEXPLAINED,
+        lt.UNVERIFIED,
+        False,
+        False,
+    )
+    assert lt.build_snapshot(inputs(flat_bars(), walls=walls, open_walls_ok=ok))["walls"]["перп Bybit"]["open"] is None
     con.execute("DELETE FROM book_depth_minute WHERE ts = ? AND venue = 'bybit'", ((M + 700) * 60,))
-    _, ok2, cov2, _ = vlt.db_walls(con, M)
+    _, ok2, cov2, _, _ = vlt.db_walls(con, M)
     assert cov2["перп Bybit"] == "gap_after" and ok2["перп Bybit"] is False
     con.execute("DELETE FROM book_depth_minute WHERE venue = 'binance'")
     assert vlt.db_walls(con, M)[2]["спот Binance"] == "no_rows"
+
+
+def test_process_wide_coverage():
+    cov = {"a": "ok", "b": "ok", "c": "gap_after"}
+    ok = {"a": True, "b": True, "c": False}
+    assert lt.process_wide_coverage(cov, ok, ("b",)) == (
+        {"a": "ok", "b": lt.UNVERIFIED, "c": "gap_after"},
+        {"a": True, "b": False, "c": False},
+    )
+    cov2, ok2 = lt.process_wide_coverage({**cov, "c": "restart_lost"}, ok, ())
+    assert cov2 == {"a": lt.RESTART_PROCESS, "b": lt.RESTART_PROCESS, "c": "restart_lost"} and not any(ok2.values())
+    assert lt.process_wide_coverage(cov, ok, ()) == (cov, ok)  # inputs not mutated, nothing to change
+
+
+def test_db_walls_bybit_deficit_hidden_by_short_walls_is_no_data_after_a_usdm_restart(vlt):
+    """T-B1 (critic's case): Bybit next row short_walls 100, deficit 5 (its own check passes), restart_lost on USD-M in
+    the same event -> Bybit open walls "даних нема"; spot, otherwise ok, too."""
+    full = range(M - 60, M + 1440)
+    con = _store({"binanceusdm": full, "bybit": full, "binance": full}, [])
+    con.execute("UPDATE book_depth_minute SET walls_bid = 1 WHERE ts = ? AND venue = 'binanceusdm'", (M * 60,))
+    con.execute("UPDATE book_depth_minute SET walls_bid = 3, walls_ask = 2 WHERE ts = ? AND venue = 'bybit'", (M * 60,))
+    con.execute("UPDATE book_depth_minute SET short_walls = 100 WHERE ts = ? AND venue = 'bybit'", ((M + 1) * 60,))
+    _, ok, cov, deficit, _ = vlt.db_walls(con, M)
+    assert deficit == {"USD-M Binance": 1, "перп Bybit": 5, "спот Binance": 0}
+    assert cov == {"USD-M Binance": "restart_lost", "перп Bybit": lt.RESTART_PROCESS, "спот Binance": lt.RESTART_PROCESS}
+    assert not any(ok.values())
+
+
+def test_db_walls_a_wall_living_past_the_horizon_makes_open_walls_unknown(vlt):
+    """T-B4: a recovered wall open at m that closed after m + 24 h is not shown, so the rest of the open list is not shown
+    either ("long_open"); the deficit check counts it (deficit 0). Without it the venue is "ok"."""
+    t = M * 60_000
+    full = range(M - 60, M + 1440)
+    long_wall = ("binanceusdm", "ask", REF * 1.003, t - 600_000, t + lt.OPEN_WALL_HORIZON_MS + 60_000, 30.0, 50.0, "withdrawn")
+    short_wall = ("binanceusdm", "bid", REF * 0.997, t - 600_000, t + 3_600_000, 30.0, 50.0, "withdrawn")
+    con = _store({"binanceusdm": full, "bybit": full, "binance": full}, [long_wall, short_wall])
+    con.execute("UPDATE book_depth_minute SET walls_bid = 1, walls_ask = 1 WHERE ts = ? AND venue = 'binanceusdm'", (M * 60,))
+    walls, ok, cov, deficit, _ = vlt.db_walls(con, M)
+    assert (cov["USD-M Binance"], ok["USD-M Binance"], deficit["USD-M Binance"]) == (lt.LONG_OPEN, False, 0)
+    assert cov["спот Binance"] == "ok" and cov["перп Bybit"] == lt.UNVERIFIED  # long_open is per venue, not a restart
+    assert [w.side for w in walls["USD-M Binance"]] == ["bid"]  # the long wall is outside the shown window
+    con.execute("DELETE FROM book_wall_event WHERE side = 'ask'")
+    con.execute("UPDATE book_depth_minute SET walls_ask = 0 WHERE venue = 'binanceusdm'")
+    assert vlt.db_walls(con, M)[2]["USD-M Binance"] == "ok"
+
+
+def test_strict_deficit_status():
+    assert lt.strict_deficit_status(3, True, True) == "restart_lost"
+    assert lt.strict_deficit_status(3, True, False) == "restart_lost"
+    assert lt.strict_deficit_status(1, False, True) == lt.DEFICIT_UNEXPLAINED
+    assert lt.strict_deficit_status(1, False, False) is None  # Bybit: allowance stands (then "unverified")
+    assert lt.strict_deficit_status(0, False, True) is None
+    # R5-B1: exact per-side match on a strict venue; a surplus on any side -> no data; Bybit ignores it
+    assert lt.strict_deficit_status(0, False, True, 1) == lt.SURPLUS_UNEXPLAINED
+    assert lt.strict_deficit_status(0, False, False, 1) is None
+    assert lt.strict_deficit_status(0, False, True, 0) is None
+    assert lt.strict_deficit_status(1, False, True, 1) == lt.DEFICIT_UNEXPLAINED
+    assert lt.strict_deficit_status(5, True, True, 1) == "restart_lost"
+    assert lt.future_dependent({"a": "ok", "b": lt.UNVERIFIED, "c": "restart_lost", "d": lt.RESTART_PROCESS}) is False
+    assert lt.future_dependent({"a": lt.LONG_OPEN}) and lt.future_dependent({"a": "ok", "b": lt.DEFICIT_UNEXPLAINED})
+    assert lt.future_dependent({"a": "ok", "b": lt.SURPLUS_UNEXPLAINED})
+
+
+def test_open_wall_surplus():
+    assert lt.open_wall_surplus((3, 2), (3, 2)) == 0
+    assert lt.open_wall_surplus((1, 0), (2, 0)) == 1  # the deficit clip would call this 0
+    assert lt.open_wall_surplus((2, 5), (4, 1)) == 2  # per side: the ask deficit does not offset the bid surplus
+    assert lt.open_wall_surplus((0, 0), (2, 1)) == 3
+    assert lt.open_wall_surplus((None, 0), (0, 0)) is None
+
+
+def test_db_walls_surplus_on_a_side_is_no_data_on_usdm_only(vlt):
+    """R5-B1: USD-M row bid 1, two restored bid walls (deficit 0 after the per-side clip) -> "surplus_unexplained", open
+    walls "даних нема", not spread to spot (exact match there); an exact match on USD-M -> "ok"."""
+    t = M * 60_000
+    full = range(M - 60, M + 1440)
+    bid = ("binanceusdm", "bid", REF * 0.997, t - 30_000, t + 20_000, 30.0, 50.0, "out_of_view")
+    bid2 = ("binanceusdm", "bid", REF * 0.996, t - 20_000, t + 30_000, 30.0, 50.0, "out_of_view")
+    spot = ("binance", "ask", REF * 1.002, t - 600_000, t + 3_600_000, 30.0, 50.0, "withdrawn")
+    con = _store({"binanceusdm": full, "bybit": full, "binance": full}, [bid, bid2, spot])
+    con.execute("UPDATE book_depth_minute SET walls_bid = 1 WHERE ts = ? AND venue = 'binanceusdm'", (M * 60,))
+    con.execute("UPDATE book_depth_minute SET walls_ask = 1 WHERE ts = ? AND venue = 'binance'", (M * 60,))
+    walls, ok, cov, deficit, surplus = vlt.db_walls(con, M)
+    assert deficit == {"USD-M Binance": 0, "перп Bybit": 0, "спот Binance": 0}
+    assert surplus == {"USD-M Binance": 1, "перп Bybit": 0, "спот Binance": 0}
+    assert cov == {"USD-M Binance": lt.SURPLUS_UNEXPLAINED, "перп Bybit": lt.UNVERIFIED, "спот Binance": "ok"}
+    assert ok == {"USD-M Binance": False, "перп Bybit": False, "спот Binance": True}
+    text = lt.render_snapshot(lt.build_snapshot(inputs(flat_bars(), walls=walls, open_walls_ok=ok)))
+    assert "Стіни USD-M Binance, відкриті зараз: даних нема." in text
+    assert "Стіни спот Binance, відкриті зараз: даних нема." not in text
+    # exact per-side match (row bid 2 = restored bid 2) -> "ok"
+    con.execute("UPDATE book_depth_minute SET walls_bid = 2 WHERE ts = ? AND venue = 'binanceusdm'", (M * 60,))
+    _, ok, cov, deficit, surplus = vlt.db_walls(con, M)
+    assert (cov["USD-M Binance"], ok["USD-M Binance"], deficit["USD-M Binance"], surplus["USD-M Binance"]) == ("ok", True, 0, 0)
+    # a surplus on Bybit is ignored (its own check has no power; "unverified" anyway)
+    con.execute(
+        "INSERT INTO book_wall_event VALUES ('bybit', 'BTCUSDT', 'bid', ?, ?, ?, 30.0, 50.0, 'withdrawn')",
+        (REF * 0.99, t - 60_000, t + 60_000),
+    )
+    _, _, cov, _, surplus = vlt.db_walls(con, M)
+    assert surplus["перп Bybit"] == 1 and cov["перп Bybit"] == lt.UNVERIFIED and cov["USD-M Binance"] == "ok"
+
+
+def test_run_score_counts_future_dependent_events_and_the_ledger(vlt, tmp_path, monkeypatch):
+    """R5-N1: run_score on synthetic answers. One entry event has "даних нема" that depends on the future: it is counted
+    in ``future_dependent_no_data`` and the subsample without it has n - 1; the ledger totals come from the model ledger."""
+    import argparse
+
+    days = [date(2026, 11, 3), date(2026, 11, 4), date(2026, 11, 5), date(2026, 11, 6)]
+    model_id, csha = "claude-test-model", "c" * 64
+    monkeypatch.setattr(vlt, "load_run_reg", lambda: {"model_ids": {"sonnet": model_id}, "call_sha256": csha})
+    bars_by_day = {}
+    for d in days:
+        m0 = int(datetime(d.year, d.month, d.day, 15, 0, tzinfo=UTC).timestamp()) // 60
+        end = ssf.session_end_minute(d)
+        rows = {k: [100.0 + 0.001 * (k - m0)] * 4 for k in range(m0 - 120, end + 10)}
+        for k in rows:  # a little range so every bar has high > low
+            o = rows[k][0]
+            rows[k] = [o, o + 0.01, o - 0.01, o]
+        bars_by_day[d] = ohlc(rows)
+    monkeypatch.setattr(vlt, "load_bars", lambda ds: {d: bars_by_day[d] for d in ds})
+    cov_ok = {"USD-M Binance": "ok", "перп Bybit": lt.UNVERIFIED, "спот Binance": "ok"}
+    recs, ans_dir = [], tmp_path / "answers" / "sonnet"
+    ans_dir.mkdir(parents=True)
+    enter = '{"action": "enter", "side": "long", "stop_pct": 0.4, "target_pct": 0.8, "confidence": 0.6, "why": "x"}'
+    skip = '{"action": "skip", "confidence": 0.5, "why": "y"}'
+    for i, d in enumerate(days):
+        m0 = int(datetime(d.year, d.month, d.day, 15, 0, tzinfo=UTC).timestamp()) // 60
+        cov = {**cov_ok, "USD-M Binance": lt.SURPLUS_UNEXPLAINED} if i == 1 else cov_ok
+        sha = f"{i:064d}"
+        src = {"USD-M Binance": "open+closed", "перп Bybit": "closed only", "спот Binance": "open+closed"}
+        recs.append({"day": str(d), "m": m0, "c1_side": 1, "prompt_sha256": sha, "wall_sources": src, "collector_coverage": cov})
+        ans = {
+            "call_sha256": csha,
+            "num_turns": 1,
+            "modelUsage": {model_id: {}},
+            "result": skip if i == 3 else enter,
+            "at": f"2026-12-29T0{i}",
+        }
+        (ans_dir / f"{sha}.json").write_text(json.dumps(ans))
+    (tmp_path / "snap.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    led = [{"total_cost_usd": 0.1}, {"total_cost_usd": 0.2, "timeout": True}, {"total_cost_usd": 0.05, "is_error": True}]
+    (tmp_path / "answers" / "sonnet.ledger.jsonl").write_text("".join(json.dumps(x) + "\n" for x in led))
+    a = argparse.Namespace(cache_dir=str(tmp_path), snapshots="snap.jsonl", model="sonnet", level=0.975)
+    assert vlt.run_score(a) == 0
+    out = json.loads((tmp_path / "score_sonnet_snap.jsonl.json").read_text())
+    assert (out["events"], out["entries"], out["skips"], out["no_answer"], out["invalid"]) == (4, 3, 1, 0, {})
+    assert out["future_dependent_no_data"] == {"events": 1, "entries": 1}
+    assert out["model_taker"]["n"] == 3 and out["model_taker_without_future_dependent"]["n"] == 2
+    assert out["ledger"]["attempts"] == 3 and out["ledger"]["timeouts"] == 1
+    assert out["ledger"]["spent_usd"] == pytest.approx(0.35)
+    # no future-dependent event: the subsample is the full sample
+    recs[1]["collector_coverage"] = cov_ok
+    (tmp_path / "snap.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    assert vlt.run_score(a) == 0
+    out = json.loads((tmp_path / "score_sonnet_snap.jsonl.json").read_text())
+    assert out["future_dependent_no_data"] == {"events": 0, "entries": 0}
+    assert out["model_taker_without_future_dependent"]["n"] == 3
+
+
+@pytest.mark.parametrize("deficit_walls", [1, 2])
+def test_db_walls_deficit_hidden_by_short_walls_is_no_data_on_usdm_and_spot_only(vlt, deficit_walls):
+    """R4-B1: USD-M / spot, next row short_walls 5, deficit 1-2 with no stored event (a wall still open at the snapshot or
+    dropped by a restart after m + 24 h) -> "deficit_unexplained", open walls "даних нема"; the other Binance venue with
+    deficit 0 stays "ok" (not spread, unlike restart_lost); a stored event for every wall in memory -> "ok"."""
+    t = M * 60_000
+    full = range(M - 60, M + 1440)
+    shown = ("binance", "bid", REF * 0.997, t - 600_000, t + 3_600_000, 30.0, 50.0, "withdrawn")
+    con = _store({"binanceusdm": full, "bybit": full, "binance": full}, [shown])
+    con.execute("UPDATE book_depth_minute SET walls_bid = 1 WHERE ts = ? AND venue = 'binance'", (M * 60,))
+    con.execute("UPDATE book_depth_minute SET walls_ask = ? WHERE ts = ? AND venue = 'binanceusdm'", (deficit_walls, M * 60))
+    con.execute("UPDATE book_depth_minute SET short_walls = 5 WHERE ts = ? AND venue IN ('binanceusdm', 'binance')", ((M + 1) * 60,))
+    walls, ok, cov, deficit, _ = vlt.db_walls(con, M)
+    assert deficit == {"USD-M Binance": deficit_walls, "перп Bybit": 0, "спот Binance": 0}
+    assert cov == {"USD-M Binance": lt.DEFICIT_UNEXPLAINED, "перп Bybit": lt.UNVERIFIED, "спот Binance": "ok"}
+    assert ok == {"USD-M Binance": False, "перп Bybit": False, "спот Binance": True}
+    text = lt.render_snapshot(lt.build_snapshot(inputs(flat_bars(), walls=walls, open_walls_ok=ok)))
+    assert "Стіни USD-M Binance, відкриті зараз: даних нема." in text
+    assert "Стіни спот Binance, відкриті зараз: даних нема." not in text
+    # the same deficit on spot instead: spot is strict too, USD-M back to "ok"
+    con.execute("UPDATE book_depth_minute SET walls_ask = 0 WHERE venue = 'binanceusdm'")
+    con.execute("UPDATE book_depth_minute SET walls_ask = ? WHERE ts = ? AND venue = 'binance'", (deficit_walls, M * 60))
+    _, ok, cov, _, _ = vlt.db_walls(con, M)
+    assert (cov["спот Binance"], cov["USD-M Binance"], ok["USD-M Binance"]) == (lt.DEFICIT_UNEXPLAINED, "ok", True)
+    # deficit 0 (the wall in memory is a stored event) -> "ok"
+    con.execute("UPDATE book_depth_minute SET walls_ask = 0 WHERE venue = 'binance'")
+    assert vlt.db_walls(con, M)[2]["спот Binance"] == "ok"
 
 
 def test_failure_scope():
@@ -554,6 +750,65 @@ def test_ask_events_refuses_an_event_answered_under_another_prompt(vlt, tmp_path
     assert rc == 2 and calls == []
     assert lt.answer_conflicts(recs_of(3), {("2026-11-03", M + 1): {"old"}}) == [("2026-11-03", M + 1)]
     assert lt.answer_conflicts(recs_of(3), {("2026-11-03", M + 1): {"s1"}}) == []
+
+
+@pytest.mark.parametrize("bad", [{"modelUsage": {"other": {}}}, {"modelUsage": {"id": {}, "other": {}}}, {"num_turns": 2}])
+def test_ask_events_stops_on_a_valid_envelope_of_another_model_or_several_turns(vlt, tmp_path, bad):
+    """T-B2: a valid envelope that answer_problem rejects as "model" / "turns" stops as global (rc 4), nothing written,
+    and the next launch asks the event again."""
+    ask, calls = scripted({"p1": [{**OK_ENV, **bad}]})
+    rc, files, pauses, _ = run_events(vlt, tmp_path, recs_of(3), ask)
+    assert (rc, files, pauses, calls) == (4, ["s0"], [], ["p0", "p1"])
+    ask, calls = scripted({})
+    rc, files, _, _ = run_events(vlt, tmp_path, recs_of(3), ask)
+    assert (rc, files, calls) == (0, ["s0", "s1", "s2"], ["p1", "p2"])
+
+
+def test_ask_events_refuses_while_another_run_holds_the_lock(vlt, tmp_path):
+    """T-B3: an exclusive flock on answers/<model>/.run.lock for the whole loop; a second launch refuses (2)."""
+    import fcntl
+
+    ans = tmp_path / "answers" / "sonnet"
+    ans.mkdir(parents=True)
+    with (ans / ".run.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ask, calls = scripted({})
+        rc, files, _, _ = run_events(vlt, tmp_path, recs_of(2), ask)
+        assert (rc, files, calls) == (2, [], [])
+    ask, calls = scripted({})
+    assert run_events(vlt, tmp_path, recs_of(2), ask)[:2] == (0, ["s0", "s1"])  # released -> runs
+
+
+def test_ask_events_never_overwrites_an_existing_answer_file(vlt, tmp_path, capsys):
+    """T-B3: an answer file that appears during the call (another writer) is kept; the new answer is not written."""
+    ans = tmp_path / "answers" / "sonnet"
+    first = {**OK_ENV, "prompt_sha256": "s1", "day": "2026-11-03", "m": M + 1, "result": "FIRST"}
+
+    def ask(prompt, model_id):
+        if prompt == "p1":
+            (ans / "s1.json").write_text(json.dumps(first))
+        return OK_ENV
+
+    rc, files, _, _ = run_events(vlt, tmp_path, recs_of(3), ask)
+    assert rc == 0 and files == ["s0", "s1", "s2"]
+    assert json.loads((ans / "s1.json").read_text())["result"] == "FIRST"
+    assert "WARNING: s1.json already exists" in capsys.readouterr().out
+
+
+def test_a_timeout_is_charged_at_the_median_valid_cost(vlt, tmp_path):
+    """N8: a timed-out attempt costs the median of the valid attempts so far in the ledger (0 before any)."""
+    assert lt.timeout_charge([]) == 0.0
+    led = [{"total_cost_usd": 0.1}, {"total_cost_usd": 0.3}, {"total_cost_usd": 0.2}, {"total_cost_usd": 9, "is_error": True}]
+    assert lt.timeout_charge(led + [{"total_cost_usd": 5, "timeout": True}]) == pytest.approx(0.2)
+    tmo = {"is_error": True, "timeout": True, "result": "timeout 180s"}
+    ask, _ = scripted({"p1": [tmo, OK_ENV]})
+    run_events(vlt, tmp_path, recs_of(2), ask)
+    rows = [json.loads(x) for x in (tmp_path / "answers" / "sonnet.ledger.jsonl").read_text().splitlines()]
+    assert [(r["prompt_sha256"], r["timeout"], r["total_cost_usd"]) for r in rows] == [
+        ("s0", False, 0.1),
+        ("s1", True, 0.1),
+        ("s1", False, 0.1),
+    ]
 
 
 def test_first_answers_keeps_the_first_written_answer_per_event():

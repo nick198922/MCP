@@ -1,0 +1,1 @@
+- Savage п. 10: розклад розриву між угодами автора (H91) і нашими подіями (E136) — код `analytics/savage_gap.py`, `scripts/verify_savage_gap.py`, `scripts/explore_savage_gap.py`, звіт `docs/verification/2026-12-28-savage-gap-decomposition.md` і рев'ю критика B (approve).

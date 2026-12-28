@@ -97,7 +97,7 @@ CARD = "docs/ideas/IDEA-20261219-savage-system.md"
 REG_BLOCK_START = "**Попередня реєстрація п. 12"
 REG_LINE = "REG: dict = "
 # Filled in a separate commit after the registration commit; --run refuses while it is None.
-REG: dict = {"registration_commit": None}
+REG: dict = {"registration_commit": "4c7a183b"}
 
 
 def log(msg: str) -> None:

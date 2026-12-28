@@ -40,6 +40,30 @@ def test_merge_main_cannot_reach_the_real_clone_from_a_test(monkeypatch):
     assert ran == [["git", "remote", "get-url", "origin"]]  # no clone, fetch or push
 
 
+def test_merge_main_leaves_a_branch_alone_while_a_run_works_on_it(log_dir, monkeypatch):
+    """The watch once pushed a merge of main mid-run, and the run's own push was rejected (fetch first)."""
+    ran = []
+    monkeypatch.setattr(pw.subprocess, "run", lambda args, **kw: ran.append(args))
+    log_dir.mkdir()
+    (log_dir / "run.active").write_text("2026-10-20_172102\n")
+    (log_dir / "work.state").write_text("agent/2026-10-20-x 2 2026-10-20_120000 0\n")
+    assert pw.merge_main("agent/2026-10-20-x")[0] == "busy"
+    assert ran == []
+    # another branch, or no run under way: merged as before (here it reaches git)
+    for other, active in (("agent/2026-10-20-y", True), ("agent/2026-10-20-x", False)):
+        if not active:
+            (log_dir / "run.active").unlink()
+        assert pw.in_use(other) is False
+
+
+def test_busy_branch_is_tried_again_and_not_counted(monkeypatch):
+    seen = []
+    busy = lambda ref: seen.append(ref) or ("busy", ["прогін агентів працює на гілці"])  # noqa: E731
+    msgs, state = pw.watch(fake([pr(ready=True, updated="2026-10-20T08:00:00Z")], {"abc": []}), "o/r", {}, NOW, fix=busy)
+    assert seen and state["1"].get("kicks", 0) == 0
+    assert not any("Конфлікт" in m for m, _ in msgs)
+
+
 def pr(number=1, ref="agent/2026-10-20-x", sha="abc", updated="2026-10-20T11:30:00Z", ready=False):
     return {
         "number": number,

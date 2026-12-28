@@ -1,0 +1,2 @@
+- Savage п. 13, крок 3а реєстрації: знімки перебудовано на чистому дереві, sha256 `snapshots_test.jsonl` збігся з раундом 5 (`dc5a9839…0e93`).
+- У `scripts/savage_llm_p13/run_reg.json` записано `snapshots_sha256` і `registration_commit` (`3d4012cf`); `cli_version`, `model_ids`, `call_sha256` лишаються `null`, `run` закритий.

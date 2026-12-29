@@ -1,0 +1,1 @@
+- Звіт про заклики `docs/calls/REPORT.md` оновлено на 2026-12-29 (`scripts/calls_check.py`, 91 заклик).

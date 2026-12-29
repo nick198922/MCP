@@ -1213,6 +1213,52 @@ async def test_a_kill_between_snapshot_and_minute_row_cannot_mix_two_book_states
         await p2.aclose()
 
 
+async def test_snapshot_error_that_rolled_back_the_transaction_surfaces_not_the_lost_savepoint(tmp_path, monkeypatch):
+    # Review 2026-12-29, finding 6: a failure that rolls back the whole transaction (disk full) also drops the savepoint,
+    # so ROLLBACK TO fails with "no such savepoint"; that error hid the real cause from system_health.last_error.
+    s = Store(tmp_path / "full.sqlite")
+    await s.init()
+    real_execute, real_many = s.conn.execute, s.conn.executemany
+    disk_full = sqlite3.OperationalError("database or disk is full")
+
+    async def snapshot_fails(sql, params):
+        if "INTO book_wall_open" in sql:
+            raise disk_full
+        return await real_many(sql, params)
+
+    async def savepoint_gone(sql, *args):
+        if sql.startswith(("ROLLBACK TO", "RELEASE")):
+            raise sqlite3.OperationalError("no such savepoint: book_wall_open")
+        return await real_execute(sql, *args)
+
+    monkeypatch.setattr(s.conn, "executemany", snapshot_fails)
+    monkeypatch.setattr(s.conn, "execute", savepoint_gone)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="disk is full") as info:
+            await s.insert_book_minutes([_row_depth(1)], [_row_open(100.0)])
+        assert info.value is disk_full and "no such savepoint" in str(info.value.__cause__)
+        monkeypatch.setattr(s.conn, "executemany", real_many)
+        monkeypatch.setattr(s.conn, "execute", real_execute)
+        assert await s.book_depth_rows() == [] and not s.conn.in_transaction  # nothing half-written
+    finally:
+        await s.aclose()
+
+
+async def test_snapshot_trigger_rollback_surfaces_its_own_error(tmp_path):
+    # The same on a real database: RAISE(ROLLBACK) ends the whole transaction, as a disk-full error does.
+    s = Store(tmp_path / "rollback.sqlite")
+    await s.init()
+    try:
+        await s.conn.execute("CREATE TRIGGER gone BEFORE INSERT ON book_wall_open BEGIN SELECT RAISE(ROLLBACK, 'whole tx gone'); END")
+        await s.conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="whole tx gone"):
+            await s.insert_book_minutes([_row_depth(1)], [_row_open(100.0)])
+        assert await s.book_depth_rows() == [] and not s.conn.in_transaction
+        assert await s.insert_book_minutes([_row_depth(0, ts=180)], []) == (1, None)  # the next write goes through
+    finally:
+        await s.aclose()
+
+
 async def test_job_killed_in_the_minute_write_then_restarted_in_that_minute_keeps_one_state(state, tmp_path, monkeypatch):
     # The same at the job level: the first process dies in the minute write of minute 1, a new one starts inside minute
     # 1 with another wall; minute 1 holds exactly the new state's walls, as many as its depth row counts.

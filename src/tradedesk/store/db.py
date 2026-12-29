@@ -1154,6 +1154,7 @@ class Store:
             "coinalyze_history",
             "tradfi_spread",
             "margin_borrow_snapshot",
+            "book_wall_open",
         }:
             raise ValueError(f"unknown table {table!r}")
         async with self._write():

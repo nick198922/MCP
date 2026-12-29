@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 49
+SCHEMA_VERSION = 50
 
 # Each migration is a list of SQL statements executed in a single transaction.
 # `PRAGMA user_version` is bumped by Store.init() inside the same explicit transaction,
@@ -1236,5 +1236,40 @@ MIGRATIONS: dict[int, list[str]] = {
         )
         """,
         "CREATE INDEX IF NOT EXISTS margin_signal_event_pending ON margin_signal_event (done, entry_ts)",
+    ],
+    50: [
+        # Open order-book walls once a minute (collector/book_walls.py; item 634 of the standing card): one row per wall
+        # open at the book state of the book_depth_minute row with the same (venue, symbol, ts), read from
+        # analytics.book_walls.WallTracker.open, so its walls_bid / walls_ask count these rows. That state is the first
+        # book update inside the minute (venue time in [ts, ts + 60 s), as the depth row), so open_ms can be later than
+        # ts * 1000 (live 29.12: 12 s on the minute of a connect): a consumer without look-ahead reads minute ts only
+        # from ts + 60 s on. Every minute, not every 5: on the 13 full days 2026-12-16..28 the enabled jobs (binance,
+        # bybit, binance_spot) held 25-47k open walls x minute a day (Bybit ~80 %), ~86 bytes a row packed (up to ~2x in
+        # a live file), so ~2-8 MB a day (the 5-minute fallback was for > 30 MB). No age cut: a consumer filters on
+        # open_ms. Written in the same transaction as the depth row (Store.insert_book_minutes, the snapshot under a
+        # SAVEPOINT), so a killed process leaves both or neither. A minute already stored by an earlier process (a
+        # restart inside the minute) keeps that process's walls, as its depth row keeps the first book state. A depth
+        # row that counts walls but has no rows here is one of: (i) a failed snapshot write (shown as the job's error);
+        # (ii) any minute before this migration (the table starts at the first minute after the deploy); (iii) the
+        # deploy minute, when the old code had already written its depth row and the new process started inside that
+        # minute (skipped as a stored minute). (ii) and (iii) give no job error. Walls open when the process stops stay
+        # here as of the last minute row. Forward-only, not pruned.
+        """
+        CREATE TABLE IF NOT EXISTS book_wall_open (
+            venue TEXT NOT NULL,                   -- as book_wall_event: 'binanceusdm' | 'bybit' | 'binance' | 'coinbase'
+            symbol TEXT NOT NULL,
+            ts INTEGER NOT NULL,                   -- unix seconds, start of the UTC minute = book_depth_minute.ts
+            side TEXT NOT NULL,                    -- 'bid' | 'ask'
+            price REAL NOT NULL,
+            open_ms INTEGER NOT NULL,              -- venue time (unix ms) the level first passed the bar
+            size_open REAL NOT NULL,               -- coins, at the open
+            size_max REAL NOT NULL,                -- coins, largest seen up to this book state
+            size_now REAL NOT NULL,                -- coins on the level in this book state
+            threshold REAL NOT NULL,               -- the bar it opened at (book_wall_event.threshold)
+            dist_now REAL NOT NULL,                -- decimal distance from the mid of this book state (0.001 = 10 bp)
+            gaps INTEGER NOT NULL DEFAULT 0,       -- feed breaks while open so far (book_wall_event.gaps)
+            PRIMARY KEY (venue, symbol, ts, side, price)
+        ) WITHOUT ROWID
+        """,
     ],
 }

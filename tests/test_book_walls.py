@@ -21,7 +21,7 @@ from conftest import FakeEx, make_transports
 from tradedesk.analytics import book_walls as bw
 from tradedesk.analytics.book_walls import Book, DiffSequencer, WallTracker
 from tradedesk.collector.bad_rows import count_bad_rows
-from tradedesk.collector.book_walls import BookWallsJob
+from tradedesk.collector.book_walls import BookWallsJob, open_wall_rows
 from tradedesk.collector.scheduler import build_default_scheduler
 from tradedesk.config import Settings
 from tradedesk.core.envelope import Evidence, Fetched
@@ -961,21 +961,21 @@ def _wall_then_minute_stream(monkeypatch):
 
 
 async def test_job_cancelled_while_writing_depth_stores_each_wall_once(state, tmp_path, monkeypatch):
-    # Item 537: Scheduler.stop() lands in insert_book_depth after the walls of the same flush committed; finally must
+    # Item 537: Scheduler.stop() lands in the minute write after the walls of the same flush committed; finally must
     # not insert them again (book_wall_event has no unique key), and it still writes the minute row.
     _wall_then_minute_stream(monkeypatch)
     rt = await _rt(state, tmp_path)
     job = BookWallsJob("bybit", ["BTCUSDT"])
-    real = rt.store.insert_book_depth
+    real = rt.store.insert_book_minutes
     in_write = asyncio.Event()
 
-    async def hanging_after_the_wall(rows):
+    async def hanging_after_the_wall(rows, walls_open):
         if not in_write.is_set() and await rt.store.book_wall_events():  # the depth write that follows the wall
             in_write.set()
             await asyncio.Event().wait()  # cancelled here
-        return await real(rows)
+        return await real(rows, walls_open)
 
-    monkeypatch.setattr(rt.store, "insert_book_depth", hanging_after_the_wall)
+    monkeypatch.setattr(rt.store, "insert_book_minutes", hanging_after_the_wall)
     run = asyncio.create_task(job(rt))
     try:
         await asyncio.wait_for(in_write.wait(), 2)
@@ -991,20 +991,20 @@ async def test_job_cancelled_while_writing_depth_stores_each_wall_once(state, tm
 
 
 async def test_job_failing_to_write_depth_stores_each_wall_once(state, tmp_path, monkeypatch):
-    # Item 537: a plain error in insert_book_depth after the walls committed: finally retries the minute row only.
+    # Item 537: a plain error in the minute write after the walls committed: finally retries the minute row only.
     _wall_then_minute_stream(monkeypatch)
     rt = await _rt(state, tmp_path)
     job = BookWallsJob("bybit", ["BTCUSDT"])
-    real = rt.store.insert_book_depth
+    real = rt.store.insert_book_minutes
     failed = []
 
-    async def failing_after_the_wall(rows):
+    async def failing_after_the_wall(rows, walls_open):
         if not failed and await rt.store.book_wall_events():
             failed.append(True)
             raise sqlite3.OperationalError("database is locked")
-        return await real(rows)
+        return await real(rows, walls_open)
 
-    monkeypatch.setattr(rt.store, "insert_book_depth", failing_after_the_wall)
+    monkeypatch.setattr(rt.store, "insert_book_minutes", failing_after_the_wall)
     try:
         with pytest.raises(sqlite3.OperationalError):
             await job(rt)
@@ -1038,6 +1038,293 @@ async def test_job_failing_to_write_walls_retries_them_once_in_finally(state, tm
         assert len(await rt.store.book_wall_events()) == 1
     finally:
         await rt.aclose()
+
+
+# ---------- open-walls snapshot (book_wall_open, item 634) ----------
+
+
+async def _open_rows(rt) -> list[dict]:
+    cur = await rt.store.conn.execute(
+        "SELECT venue, symbol, ts, side, price, open_ms, size_open, size_max, size_now, threshold, dist_now, gaps"
+        " FROM book_wall_open ORDER BY ts, side, price"
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
+def _two_walls_stream(monkeypatch):
+    """Bybit rows: a bid and an ask wall at T0 (minute 1), the bid trimmed and the ask pulled in minute 1, minute 2."""
+    bids, asks = [*BTC_BIDS, (62_850.0, 40.0)], [*BTC_ASKS, (63_100.0, 30.0)]
+    rows = [
+        {"kind": "_open", "feed": "book"},
+        {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0, "u": 10, "bids": bids, "asks": asks},
+        {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 20_000, "u": 11, "bids": [(62_850.0, 18.0)], "asks": []},  # 18 >= 12.5: open
+        {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 30_000, "u": 12, "bids": [], "asks": [(63_100.0, 0.0)]},  # closed
+        {"kind": "delta", "symbol": "BTCUSDT", "ts": T0 + 61_000, "u": 13, "bids": [], "asks": [(63_010.0, 2.0)]},
+    ]
+    _fake_stream(monkeypatch, "bybit_book_stream", rows)
+
+
+def test_open_wall_rows_read_the_tracker_and_the_book():
+    t, book = _tracker(), _book(extra_bids=[(99.05, 20.0)], extra_asks=[(101.05, 30.0)])
+    _, row = t.on_book(T0, book)
+    rows = open_wall_rows(t, book, row["ts"])
+    assert [(r["side"], r["price"], r["open_ms"], r["size_now"]) for r in rows] == [("bid", 99.05, T0, 20.0), ("ask", 101.05, T0, 30.0)]
+    assert all(r["ts"] == T0 // 1000 and r["venue"] == "bybit" and r["symbol"] == "BTCUSDT" for r in rows)
+    assert rows[0]["dist_now"] == pytest.approx(0.0095) and rows[0]["threshold"] == 10.0 and rows[0]["gaps"] == 0
+    assert len(rows) == row["walls_bid"] + row["walls_ask"]
+
+
+async def test_job_snapshots_the_open_walls_with_each_minute_row(state, tmp_path, monkeypatch):
+    _two_walls_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    try:
+        assert await BookWallsJob("bybit", ["BTCUSDT"])(rt) == 3  # 1 wall + 2 minute rows; snapshot rows not counted
+        m1, m2 = T0 // 1000, T0 // 1000 + 60
+        got = await _open_rows(rt)
+        assert [(r["ts"], r["side"], r["price"], r["open_ms"], r["size_now"]) for r in got] == [
+            (m1, "ask", 63_100.0, T0, 30.0),
+            (m1, "bid", 62_850.0, T0, 40.0),
+            (m2, "bid", 62_850.0, T0, 18.0),  # trimmed but open; the pulled ask is not in minute 2
+        ]
+        bid2 = got[2]
+        assert (bid2["venue"], bid2["symbol"], bid2["threshold"]) == ("bybit", "BTCUSDT", 25.0)
+        assert (bid2["size_open"], bid2["size_max"]) == (40.0, 40.0)
+        mid2 = (63_000.0 + 63_010.0) / 2
+        assert bid2["dist_now"] == pytest.approx((mid2 - 62_850.0) / mid2)
+        depth = {d["ts"]: d["walls_bid"] + d["walls_ask"] for d in await rt.store.book_depth_rows()}
+        assert depth == {m1: 2, m2: 1}  # the counts of the same book state
+        (e,) = await rt.store.book_wall_events()
+        assert e["side"] == "ask" and e["price"] == 63_100.0
+    finally:
+        await rt.aclose()
+
+
+async def _break_snapshots(store: Store) -> None:
+    """Make every book_wall_open insert fail inside the minute transaction (a real statement error, the table stays)."""
+    await store.conn.execute("CREATE TRIGGER break_open BEFORE INSERT ON book_wall_open BEGIN SELECT RAISE(ABORT, 'snapshot broken'); END")
+    await store.conn.commit()
+
+
+async def test_snapshot_write_failure_keeps_walls_and_minute_rows_and_fails_the_run(state, tmp_path, monkeypatch, caplog):
+    # The snapshot statement fails inside the transaction that also writes the minute row: only its savepoint is
+    # rolled back, the minute rows and the wall are written.
+    caplog.set_level("WARNING", logger="tradedesk.collector")
+    _two_walls_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    await _break_snapshots(rt.store)
+    real = rt.store.insert_book_minutes
+    calls = []
+
+    async def counting(rows, walls_open):
+        calls.append(len(walls_open))
+        return await real(rows, walls_open)
+
+    monkeypatch.setattr(rt.store, "insert_book_minutes", counting)
+    try:
+        with pytest.raises(RuntimeError, match=r"book_wall_open\) not written 2 time\(s\).*IntegrityError: snapshot broken"):
+            await BookWallsJob("bybit", ["BTCUSDT"])(rt)
+        assert calls == [2, 1, 0]  # each minute tried once and dropped; finally has nothing left
+        depth = await rt.store.book_depth_rows()
+        assert [d["ts"] for d in depth] == [T0 // 1000, T0 // 1000 + 60] and depth[0]["walls_bid"] + depth[0]["walls_ask"] == 2
+        assert len(await rt.store.book_wall_events()) == 1 and await _open_rows(rt) == []
+        assert "open-walls snapshot of 2 rows not written" in caplog.text
+        assert not rt.store.conn.in_transaction  # the savepoint was released and the transaction committed
+    finally:
+        await rt.aclose()
+
+
+async def test_snapshot_failure_shows_in_job_health_and_clears_on_the_next_run(state, tmp_path, monkeypatch):
+    from tradedesk.collector.scheduler import PeriodicJob, Scheduler  # noqa: PLC0415
+
+    _two_walls_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    await _break_snapshots(rt.store)
+    walls = BookWallsJob("bybit", ["BTCUSDT"])
+    job = PeriodicJob(name="book_walls:bybit", period_seconds=3600, fn=walls)
+    sched = Scheduler(rt, [job])
+    try:
+        await sched.start()
+        for _ in range(100):
+            if job.metrics.runs:
+                break
+            await asyncio.sleep(0.01)
+        await sched.stop()
+        assert job.metrics.failures == 1 and "snapshot broken" in job.metrics.last_error and "book_wall_open" in job.metrics.last_failure
+        await rt.store.conn.execute("DROP TRIGGER break_open")
+        await rt.store.conn.commit()
+        await walls(rt)  # the next run (no minute row: the same minutes again) starts clean, no error carried over
+        assert walls.open_failures == 0 and walls.open_error is None
+    finally:
+        await sched.stop()
+        await rt.aclose()
+
+
+def _row_open(price: float, ts: int = 120) -> dict:
+    return {
+        "venue": "bybit", "symbol": "BTCUSDT", "ts": ts, "side": "bid", "price": price, "open_ms": ts * 1000,
+        "size_open": 30.0, "size_max": 30.0, "size_now": 30.0, "threshold": 25.0, "dist_now": 0.001, "gaps": 0,
+    }  # fmt: skip
+
+
+def _row_depth(walls_bid: int, ts: int = 120) -> dict:
+    return dict.fromkeys(Store.BOOK_DEPTH_COLUMNS, 0.0) | {
+        "venue": "bybit", "symbol": "BTCUSDT", "ts": ts, "mid": 100.0, "walls_bid": walls_bid, "walls_ask": 0, "gaps": 0,
+    }  # fmt: skip
+
+
+class _Killed(BaseException):
+    """The process dies here (SIGKILL / OOM): nothing after this statement runs."""
+
+
+async def test_a_kill_between_snapshot_and_minute_row_cannot_mix_two_book_states(tmp_path, monkeypatch):
+    # Critic probe 634 (review 2026-12-29, blocker 1): process 1 wrote the snapshot of minute 120 (walls 100, 101) and
+    # died before the depth row; process 2 restarted inside that minute with walls 100 and 102. With two commits the
+    # probe printed "snapshot rows of minute 120: [100.0, 101.0, 102.0]; depth row walls: 2".
+    path = tmp_path / "kill.sqlite"
+    p1 = Store(path)
+    await p1.init()
+    real = p1.conn.executemany
+    seen = []
+
+    async def killed_at_the_depth_row(sql, params):
+        if "INTO book_depth_minute" in sql:
+            # What a restarted process would read at this instant: the snapshot statement has run, nothing is committed.
+            with contextlib.closing(sqlite3.connect(path)) as other:
+                seen.append(other.execute("SELECT price FROM book_wall_open").fetchall())
+            raise _Killed
+        return await real(sql, params)
+
+    monkeypatch.setattr(p1.conn, "executemany", killed_at_the_depth_row)
+    try:
+        with pytest.raises(_Killed):
+            await p1.insert_book_minutes([_row_depth(2)], [_row_open(100.0), _row_open(101.0)])
+        assert seen == [[]]  # before the fix: [(100.0,), (101.0,)], already committed
+    finally:
+        await p1.aclose()
+    p2 = Store(path)
+    await p2.init()
+    try:
+        assert await p2.insert_book_minutes([_row_depth(2)], [_row_open(100.0), _row_open(102.0)]) == (1, None)
+        cur = await p2.conn.execute("SELECT price FROM book_wall_open WHERE ts = 120 ORDER BY price")
+        prices = [r[0] for r in await cur.fetchall()]
+        (d,) = await p2.book_depth_rows()
+        assert prices == [100.0, 102.0] and d["walls_bid"] + d["walls_ask"] == len(prices)
+    finally:
+        await p2.aclose()
+
+
+async def test_job_killed_in_the_minute_write_then_restarted_in_that_minute_keeps_one_state(state, tmp_path, monkeypatch):
+    # The same at the job level: the first process dies in the minute write of minute 1, a new one starts inside minute
+    # 1 with another wall; minute 1 holds exactly the new state's walls, as many as its depth row counts.
+    _two_walls_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    real = rt.store.conn.executemany
+
+    async def killed(sql, params):
+        if "INTO book_depth_minute" in sql:
+            raise _Killed
+        return await real(sql, params)
+
+    try:
+        monkeypatch.setattr(rt.store.conn, "executemany", killed)
+        with pytest.raises(_Killed):
+            await BookWallsJob("bybit", ["BTCUSDT"])(rt)
+        monkeypatch.setattr(rt.store.conn, "executemany", real)
+        assert await _open_rows(rt) == [] and await rt.store.book_depth_rows() == []
+        other = (62_900.0, 50.0)
+        _fake_stream(
+            monkeypatch,
+            "bybit_book_stream",
+            [
+                {"kind": "_open", "feed": "book"},
+                {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0 + 5_000, "u": 1, "bids": [*BTC_BIDS, other], "asks": BTC_ASKS},
+            ],
+        )
+        await BookWallsJob("bybit", ["BTCUSDT"])(rt)  # the restarted process, inside minute 1
+        assert [(r["ts"], r["price"], r["open_ms"]) for r in await _open_rows(rt)] == [(T0 // 1000, 62_900.0, T0 + 5_000)]
+        (d,) = await rt.store.book_depth_rows()
+        assert d["walls_bid"] + d["walls_ask"] == 1
+    finally:
+        await rt.aclose()
+
+
+async def test_snapshot_of_a_minute_stored_before_a_restart_is_not_mixed(state, tmp_path, monkeypatch):
+    # A new process inside a stored minute: its depth row keeps the first book state, so the snapshot does too.
+    _two_walls_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    try:
+        await BookWallsJob("bybit", ["BTCUSDT"])(rt)
+        other = (62_900.0, 50.0)
+        _fake_stream(
+            monkeypatch,
+            "bybit_book_stream",
+            [
+                {"kind": "_open", "feed": "book"},
+                {"kind": "snapshot", "symbol": "BTCUSDT", "ts": T0 + 65_000, "u": 1, "bids": [*BTC_BIDS, other], "asks": BTC_ASKS},
+            ],
+        )
+        await BookWallsJob("bybit", ["BTCUSDT"])(rt)  # the restarted process: minute 2 again, another wall
+        m2 = [r for r in await _open_rows(rt) if r["ts"] == T0 // 1000 + 60]
+        assert [(r["price"], r["size_now"]) for r in m2] == [(62_850.0, 18.0)]
+    finally:
+        await rt.aclose()
+
+
+async def test_snapshot_cancelled_mid_write_is_written_once_by_finally(state, tmp_path, monkeypatch):
+    _wall_then_minute_stream(monkeypatch)
+    rt = await _rt(state, tmp_path)
+    real = rt.store.insert_book_minutes
+    in_write = asyncio.Event()
+    calls = []
+
+    async def hanging_once(rows, walls_open):
+        calls.append(len(walls_open))
+        if not in_write.is_set():
+            in_write.set()
+            await asyncio.Event().wait()  # cancelled here
+        return await real(rows, walls_open)
+
+    monkeypatch.setattr(rt.store, "insert_book_minutes", hanging_once)
+    run = asyncio.create_task(BookWallsJob("bybit", ["BTCUSDT"])(rt))
+    try:
+        await asyncio.wait_for(in_write.wait(), 2)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+        assert calls == [1, 1]  # both buffers kept, written by finally in one transaction
+        assert [(r["ts"], r["price"]) for r in await _open_rows(rt)] == [(T0 // 1000, 62_850.0)]
+        assert [d["ts"] for d in await rt.store.book_depth_rows()] == [T0 // 1000]
+    finally:
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+        await rt.aclose()
+
+
+async def test_migration_50_adds_book_wall_open_to_a_v49_store(tmp_path):
+    path = tmp_path / "v49.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA synchronous=OFF")
+    for v in sorted(MIGRATIONS):
+        if v <= 49:
+            for stmt in MIGRATIONS[v]:
+                con.execute(stmt)
+    con.execute("INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread) VALUES ('bybit', 'BTCUSDT', 60, 100.0, 0.001)")
+    con.execute("PRAGMA user_version = 49")
+    con.commit()
+    con.close()
+    s = Store(path)
+    await s.init()
+    try:
+        assert await s.version() == SCHEMA_VERSION >= 50
+        assert len(await s.book_depth_rows()) == 1  # kept
+        row = dict.fromkeys(Store.BOOK_WALL_OPEN_COLUMNS, 1.0) | {"venue": "bybit", "symbol": "BTCUSDT", "side": "bid", "gaps": 0}
+        assert await s.insert_book_minutes([], [row | {"ts": 120}, row | {"ts": 120}, row | {"ts": 60}]) == (0, None)
+        cur = await s.conn.execute("SELECT ts FROM book_wall_open")
+        assert [r[0] for r in await cur.fetchall()] == [120]  # duplicate ignored; minute 60 already had its depth row
+        cur = await s.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'book_wall_open'")
+        assert "WITHOUT ROWID" in (await cur.fetchone())[0]
+    finally:
+        await s.aclose()
 
 
 async def test_job_run_fails_when_the_book_stream_is_down(state, tmp_path, monkeypatch):

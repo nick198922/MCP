@@ -2057,25 +2057,65 @@ class Store:
         return len(payload)
 
     async def insert_book_depth(self, rows: list[Mapping[str, Any]]) -> int:
-        """Minute depth rows into ``book_depth_minute``. A minute already stored (the collector restarted inside it) keeps
-        its first book state and adds the new row's ``gaps`` and ``short_walls``: replacing it lost the counts of the
-        earlier stretch (critic bench 06.12; the walls test reads these counters)."""
-        if not rows:
-            return 0
-        payload = [tuple(r.get(c) for c in self.BOOK_DEPTH_COLUMNS) for r in rows]
-        async with self._write():
-            await self.conn.executemany(
-                "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, bid_05, bid_1, bid_2, ask_05,"
-                " ask_1, ask_2, bid_view, ask_view, walls_bid, walls_ask, gaps, short_walls)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT (venue, symbol, ts) DO UPDATE SET"
-                " gaps = CASE WHEN gaps IS NULL AND excluded.gaps IS NULL THEN NULL"
-                " ELSE COALESCE(gaps, 0) + COALESCE(excluded.gaps, 0) END,"
-                " short_walls = CASE WHEN short_walls IS NULL AND excluded.short_walls IS NULL THEN NULL"
-                " ELSE COALESCE(short_walls, 0) + COALESCE(excluded.short_walls, 0) END",
-                payload,
-            )
-        return len(payload)
+        """Minute depth rows into ``book_depth_minute`` (no open-walls snapshot; see ``insert_book_minutes``)."""
+        n, _ = await self.insert_book_minutes(rows, [])
+        return n
+
+    BOOK_WALL_OPEN_COLUMNS = (
+        "venue", "symbol", "ts", "side", "price", "open_ms", "size_open", "size_max", "size_now", "threshold", "dist_now", "gaps",
+    )  # fmt: skip
+
+    async def insert_book_minutes(
+        self, depth: list[Mapping[str, Any]], walls_open: list[Mapping[str, Any]]
+    ) -> tuple[int, Exception | None]:
+        """Minute depth rows into ``book_depth_minute`` and the open walls of the same book states into ``book_wall_open``,
+        in ONE transaction, so no process (a restart after a kill) ever sees one without the other (critic review
+        2026-12-29, blocker 1: two commits let a restart inside the minute mix two book states). Returns (depth rows
+        given, the snapshot's error or None).
+
+        A minute already stored (the collector restarted inside it) keeps its first book state and adds the new row's
+        ``gaps`` and ``short_walls``: replacing it lost the counts of the earlier stretch (critic bench 06.12; the walls
+        test reads these counters). Its snapshot is skipped for the same reason (the minute keeps the walls of its first
+        state); a repeated snapshot row is ignored. The snapshot goes first, under a SAVEPOINT: a failed snapshot
+        statement is rolled back alone and returned, and the depth rows are still written. Any other error or a cancel
+        rolls back both and raises."""
+        if not depth and not walls_open:
+            return 0, None
+        error: Exception | None = None
+        async with self._write() as conn:
+            if not conn.in_transaction:
+                # The legacy sqlite3 mode opens no transaction before SAVEPOINT, and RELEASE of an outermost savepoint
+                # commits: without this BEGIN the snapshot would be its own commit again.
+                await conn.execute("BEGIN IMMEDIATE")
+            if walls_open:
+                payload = [
+                    (*(r.get(c) for c in self.BOOK_WALL_OPEN_COLUMNS), r.get("venue"), r.get("symbol"), r.get("ts")) for r in walls_open
+                ]
+                await conn.execute("SAVEPOINT book_wall_open")
+                try:
+                    await conn.executemany(
+                        "INSERT OR IGNORE INTO book_wall_open (venue, symbol, ts, side, price, open_ms, size_open, size_max,"
+                        " size_now, threshold, dist_now, gaps) SELECT ?,?,?,?,?,?,?,?,?,?,?,?"
+                        " WHERE NOT EXISTS (SELECT 1 FROM book_depth_minute WHERE venue = ? AND symbol = ? AND ts = ?)",
+                        payload,
+                    )
+                except Exception as e:  # noqa: BLE001 - the snapshot must not stop the minute rows
+                    error = e
+                    await conn.execute("ROLLBACK TO book_wall_open")
+                await conn.execute("RELEASE book_wall_open")
+            if depth:
+                await conn.executemany(
+                    "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, bid_05, bid_1, bid_2, ask_05,"
+                    " ask_1, ask_2, bid_view, ask_view, walls_bid, walls_ask, gaps, short_walls)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT (venue, symbol, ts) DO UPDATE SET"
+                    " gaps = CASE WHEN gaps IS NULL AND excluded.gaps IS NULL THEN NULL"
+                    " ELSE COALESCE(gaps, 0) + COALESCE(excluded.gaps, 0) END,"
+                    " short_walls = CASE WHEN short_walls IS NULL AND excluded.short_walls IS NULL THEN NULL"
+                    " ELSE COALESCE(short_walls, 0) + COALESCE(excluded.short_walls, 0) END",
+                    [tuple(r.get(c) for c in self.BOOK_DEPTH_COLUMNS) for r in depth],
+                )
+        return len(depth), error
 
     async def book_wall_events(
         self, *, since_ms: int = 0, until_ms: int | None = None, venue: str | None = None, symbol: str | None = None

@@ -1,0 +1,2 @@
+- Savage п. 7: звірка 29.12 за сесію після відкриття NYSE (детектор `absorbed`, автор без нових угод, мінімум дня 47 906).
+- `quant-methods.md`: уточнення про `dump_ms` і перезапис `trades-extracted.jsonl`.

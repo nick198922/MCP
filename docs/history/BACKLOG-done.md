@@ -642,3 +642,7 @@
 - ~~`scripts/verify_nyse_dump.py:151`: `archive_obs_times(...)` без `lag_ms`.~~ (зроблено 29.12, п. 632, [зміни](../changes/2026-12-29-verify-lag-ms.md): лаг кожного файлу через `scripts/_metrics_lag.py`, попередження у звіті.)
 - ~~`scripts/verify_savage_confluence.py:171`: `archive_obs_times(...)` без `lag_ms`.~~ (зроблено 29.12, п. 632.)
 - ~~`scripts/verify_taker_imbalance.py:224`: `archive_obs_times(c[keep])` без `lag_ms`.~~ (зроблено 29.12, п. 632.)
+
+## Перенесено 2026-12-29 (пункт 643)
+Прибирання документів за тижневим аудитом 29.12 (пункт 643 картки [standing-improvements](../ideas/IDEA-20261102-standing-improvements.md), [зміни](../changes/2026-12-29-cleanup-handoff-643.md)); розділ BACKLOG «З тижневого аудиту 2026-12-22».
+- ~~**Claude в сесії: файл досвіду кванта — бюджет у байтах** — `docs/agents/expertise/quant.md`: 70 рядків 08.12 → 152 рядки і 86 КБ 22.12 → 193 КБ 29.12 (правило «≤ 150 рядків» обходилось довгими рядками).~~ (зроблено 29.12, п. 633, [зміни](../changes/2026-12-29-quant-expertise-20kb.md): 193 359 Б → ≈ 16,4 КБ, 89 рядків, перший рядок — правило бюджету; факти Savage — у `docs/library/savage-streams/quant-methods.md`. Частина `.claude/agents/quant.md`, рядки 15 і 43, лишилась відкритим рядком у BACKLOG.)

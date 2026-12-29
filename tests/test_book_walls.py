@@ -830,6 +830,8 @@ async def test_binance_reseed_older_than_the_book_is_discarded(state, tmp_path, 
         w = job.trackers["BTCUSDT"].open[("bid", 62_950.0)]
         assert w.open_ms == T0 and w.gaps == 0 and job.books["BTCUSDT"].ready  # the open wall was not marked as a gap
         assert "snapshot 150 older than the book (200)" in caplog.text and await rt.store.book_wall_events() == []
+        # item 637 on the Binance diff path: each minute's first applied diff (T0, +60 s, +120 s) is the state time
+        assert [(r["ts"] * 1000, r["state_ms"]) for r in await _open_rows(rt)] == [(T0 + d, T0 + d) for d in (0, 60_000, 120_000)]
     finally:
         await rt.aclose()
 
@@ -1045,7 +1047,7 @@ async def test_job_failing_to_write_walls_retries_them_once_in_finally(state, tm
 
 async def _open_rows(rt) -> list[dict]:
     cur = await rt.store.conn.execute(
-        "SELECT venue, symbol, ts, side, price, open_ms, size_open, size_max, size_now, threshold, dist_now, gaps"
+        "SELECT venue, symbol, ts, side, price, open_ms, size_open, size_max, size_now, threshold, dist_now, gaps, state_ms"
         " FROM book_wall_open ORDER BY ts, side, price"
     )
     return [dict(r) for r in await cur.fetchall()]
@@ -1067,8 +1069,9 @@ def _two_walls_stream(monkeypatch):
 def test_open_wall_rows_read_the_tracker_and_the_book():
     t, book = _tracker(), _book(extra_bids=[(99.05, 20.0)], extra_asks=[(101.05, 30.0)])
     _, row = t.on_book(T0, book)
-    rows = open_wall_rows(t, book, row["ts"])
+    rows = open_wall_rows(t, book, row["ts"], T0)
     assert [(r["side"], r["price"], r["open_ms"], r["size_now"]) for r in rows] == [("bid", 99.05, T0, 20.0), ("ask", 101.05, T0, 30.0)]
+    assert all(r["state_ms"] == T0 for r in rows) and open_wall_rows(t, book, row["ts"])[0]["state_ms"] is None
     assert all(r["ts"] == T0 // 1000 and r["venue"] == "bybit" and r["symbol"] == "BTCUSDT" for r in rows)
     assert rows[0]["dist_now"] == pytest.approx(0.0095) and rows[0]["threshold"] == 10.0 and rows[0]["gaps"] == 0
     assert len(rows) == row["walls_bid"] + row["walls_ask"]
@@ -1086,6 +1089,8 @@ async def test_job_snapshots_the_open_walls_with_each_minute_row(state, tmp_path
             (m1, "bid", 62_850.0, T0, 40.0),
             (m2, "bid", 62_850.0, T0, 18.0),  # trimmed but open; the pulled ask is not in minute 2
         ]
+        # item 637: the venue time of the book state each minute row was read at (minute 2: the delta at T0 + 61 s)
+        assert [r["state_ms"] for r in got] == [T0, T0, T0 + 61_000]
         bid2 = got[2]
         assert (bid2["venue"], bid2["symbol"], bid2["threshold"]) == ("bybit", "BTCUSDT", 25.0)
         assert (bid2["size_open"], bid2["size_max"]) == (40.0, 40.0)
@@ -1287,7 +1292,9 @@ async def test_job_killed_in_the_minute_write_then_restarted_in_that_minute_keep
             ],
         )
         await BookWallsJob("bybit", ["BTCUSDT"])(rt)  # the restarted process, inside minute 1
-        assert [(r["ts"], r["price"], r["open_ms"]) for r in await _open_rows(rt)] == [(T0 // 1000, 62_900.0, T0 + 5_000)]
+        assert [(r["ts"], r["price"], r["open_ms"], r["state_ms"]) for r in await _open_rows(rt)] == [
+            (T0 // 1000, 62_900.0, T0 + 5_000, T0 + 5_000)
+        ]
         (d,) = await rt.store.book_depth_rows()
         assert d["walls_bid"] + d["walls_ask"] == 1
     finally:
@@ -1367,6 +1374,36 @@ async def test_migration_50_adds_book_wall_open_to_a_v49_store(tmp_path):
         assert await s.insert_book_minutes([], [row | {"ts": 120}, row | {"ts": 120}, row | {"ts": 60}]) == (0, None)
         cur = await s.conn.execute("SELECT ts FROM book_wall_open")
         assert [r[0] for r in await cur.fetchall()] == [120]  # duplicate ignored; minute 60 already had its depth row
+        cur = await s.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'book_wall_open'")
+        assert "WITHOUT ROWID" in (await cur.fetchone())[0]
+    finally:
+        await s.aclose()
+
+
+async def test_migration_51_adds_state_ms_to_book_wall_open_old_rows_null(tmp_path):
+    # item 637: a v50 store with snapshot rows gets the column; the old rows keep NULL, new rows carry the state time.
+    path = tmp_path / "v50.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA synchronous=OFF")
+    for v in sorted(MIGRATIONS):
+        if v <= 50:
+            for stmt in MIGRATIONS[v]:
+                con.execute(stmt)
+    con.execute(
+        "INSERT INTO book_wall_open (venue, symbol, ts, side, price, open_ms, size_open, size_max, size_now, threshold,"
+        " dist_now, gaps) VALUES ('bybit', 'BTCUSDT', 60, 'bid', 100.0, 60000, 30.0, 30.0, 30.0, 25.0, 0.001, 0)"
+    )
+    con.execute("PRAGMA user_version = 50")
+    con.commit()
+    con.close()
+    s = Store(path)
+    await s.init()
+    try:
+        assert await s.version() == SCHEMA_VERSION >= 51
+        new = _row_open(100.0, ts=120) | {"state_ms": 120_000 + 12_345}
+        assert await s.insert_book_minutes([_row_depth(1, ts=120)], [new, _row_open(101.0, ts=120)]) == (1, None)
+        cur = await s.conn.execute("SELECT ts, price, state_ms FROM book_wall_open ORDER BY ts, price")
+        assert [tuple(r) for r in await cur.fetchall()] == [(60, 100.0, None), (120, 100.0, 132_345), (120, 101.0, None)]
         cur = await s.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'book_wall_open'")
         assert "WITHOUT ROWID" in (await cur.fetchone())[0]
     finally:

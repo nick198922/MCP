@@ -26,7 +26,8 @@ per hour in ``book_stream_hour`` (written with every batch of minute rows and at
 With every minute row go the walls open at that book state (``book_wall_open``, item 634 of the standing card: one row
 per ``WallTracker.open`` entry, ``open_wall_rows``, at the first book state of the minute like the minute row), so the
 open walls of minute m are known without data from later (from m + 60 s on: that state can be anywhere inside the
-minute), and the last snapshot before a restart stays in the table. They are written in the minute row's transaction,
+minute; each row's ``state_ms``, item 637, is the venue ms of that state, the ``ts_ms`` given to ``on_book``), and the
+last snapshot before a restart stays in the table. They are written in the minute row's transaction,
 so a killed process leaves both or neither, under a savepoint: a failed snapshot statement is logged and dropped, the
 walls and minute rows are still written, and the run then ends with an error naming it (``system_health``
 ``collector[].last_error`` / ``last_failure``; ``last_rows_written`` then still shows the previous run). The run's row
@@ -73,10 +74,11 @@ SNAPSHOT_RETRY_MS = 5_000
 FLUSH_EVENTS = 100
 
 
-def open_wall_rows(tracker: WallTracker, book: Book, ts: int) -> list[dict[str, Any]]:
-    """One ``book_wall_open`` row per wall open in ``tracker`` (``ts`` = unix s of the minute row). Call it right after
-    the ``on_book`` that returned the minute row, on the same ``book``: every wall still open then passed that book
-    state, so its size on ``book`` is its current size and ``dist_last`` its distance from that book's mid."""
+def open_wall_rows(tracker: WallTracker, book: Book, ts: int, state_ms: int | None = None) -> list[dict[str, Any]]:
+    """One ``book_wall_open`` row per wall open in ``tracker`` (``ts`` = unix s of the minute row, ``state_ms`` = the
+    venue ms given to that ``on_book``, NULL in the table when None). Call it right after the ``on_book`` that returned
+    the minute row, on the same ``book``: every wall still open then passed that book state, so its size on ``book`` is
+    its current size and ``dist_last`` its distance from that book's mid."""
     rows = []
     for (side, price), w in tracker.open.items():
         levels = book.bids if side == "bid" else book.asks
@@ -85,6 +87,7 @@ def open_wall_rows(tracker: WallTracker, book: Book, ts: int) -> list[dict[str, 
                 "venue": tracker.venue, "symbol": tracker.symbol, "ts": ts, "side": side, "price": price,
                 "open_ms": w.open_ms, "size_open": w.size_open, "size_max": w.size_max,
                 "size_now": levels.get(price, 0.0), "threshold": w.threshold, "dist_now": w.dist_last, "gaps": w.gaps,
+                "state_ms": state_ms,
             }
         )  # fmt: skip
     return rows
@@ -116,6 +119,7 @@ class BookWallsJob:
         self.snapshot_ms: dict[str, int | None] = dict.fromkeys(self.symbols)
         self.retry_ms: dict[str, int] = dict.fromkeys(self.symbols, 0)
         self.last_u: dict[str, int | None] = dict.fromkeys(self.symbols)
+        self.state_ms: dict[str, int | None] = dict.fromkeys(self.symbols)  # ts_ms of the last on_book (book_wall_open)
         self.resyncs = 0
         self.stale_snapshots = 0  # Binance re-seeds discarded as older than the book
         self.restart = False
@@ -154,7 +158,7 @@ class BookWallsJob:
                 if dr is not None:
                     depth.append(dr)
                     sym = dr["symbol"]  # no await since the on_book that made the row: the book is still that state
-                    walls_open += open_wall_rows(self.trackers[sym], self.books[sym], dr["ts"])
+                    walls_open += open_wall_rows(self.trackers[sym], self.books[sym], dr["ts"], self.state_ms[sym])
                 if depth or len(events) >= FLUSH_EVENTS:  # a minute row is due: write what we have
                     had_depth = bool(depth)
                     written += await self._flush(rt, events, depth, stored, walls_open)  # empties the buffers
@@ -266,7 +270,7 @@ class BookWallsJob:
                 bids, asks = cut
             book.reset(bids, asks)
             self.last_u[sym] = row["u"]
-            return tracker.on_book(row["ts"], book)
+            return self._on_book(sym, row["ts"], book, tracker)
         if kind == "delta":
             if not book.ready:
                 return [], None
@@ -278,8 +282,13 @@ class BookWallsJob:
                 self.restart = True  # Bybit sends a snapshot only on (re)subscribe: end the run, the next one reconnects
                 return [], None
             book.apply(row["bids"], row["asks"])
-            return tracker.on_book(row["ts"], book)
+            return self._on_book(sym, row["ts"], book, tracker)
         return [], None
+
+    def _on_book(self, sym: str, ts_ms: int, book: Book, tracker: WallTracker) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """``tracker.on_book`` with its ``ts_ms`` kept as the state time of the snapshot rows (``book_wall_open.state_ms``)."""
+        self.state_ms[sym] = int(ts_ms)
+        return tracker.on_book(ts_ms, book)
 
     def _feed_event(self, feed: str, *, up: bool) -> None:
         """A connection opened or dropped: the book (depth feeds) is unknown until the next snapshot; trades may be missed."""
@@ -312,7 +321,7 @@ class BookWallsJob:
         verdict = seq.check(row["U"], row["u"], row["pu"])
         if verdict == "apply":
             book.apply(row["bids"], row["asks"])
-            return tracker.on_book(ts, book)
+            return self._on_book(sym, ts, book, tracker)
         if verdict == "gap":
             self._resync(sym, f"diff U={row['U']} pu={row['pu']} after {seq.last}")
         return [], None

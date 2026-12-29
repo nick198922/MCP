@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 50
+SCHEMA_VERSION = 51
 
 # Each migration is a list of SQL statements executed in a single transaction.
 # `PRAGMA user_version` is bumped by Store.init() inside the same explicit transaction,
@@ -1272,5 +1272,12 @@ MIGRATIONS: dict[int, list[str]] = {
             PRIMARY KEY (venue, symbol, ts, side, price)
         ) WITHOUT ROWID
         """,
+    ],
+    51: [
+        # book_wall_open point-in-time (item 637 of the standing card): venue time (unix ms) of the book state the row
+        # was read at, the same ts_ms the collector passed to WallTracker.on_book for the update that made the minute's
+        # book_depth_minute row (in [ts * 1000, ts * 1000 + 60 000)). A consumer without look-ahead may read the row
+        # from state_ms on instead of ts + 60 s. NULL on rows written before this migration (keep the ts + 60 s rule).
+        "ALTER TABLE book_wall_open ADD COLUMN state_ms INTEGER",
     ],
 }

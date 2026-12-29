@@ -292,3 +292,95 @@ def test_an_unexpected_c1_failure_still_posts_and_writes_the_tables(
     assert any(r["phase"] == "evening" for r in read_csv(t / "factors.csv"))
     (r,) = read_csv(t / det.C1_TABLE)
     assert r["t_utc"] == "" and r["day_events"] == "" and r["missing"] == "c1: RuntimeError: runner import failed"
+
+
+def _c1_with(rows: list[list], ff: FakeFF | None = None) -> dict:
+    return asyncio.run(det.c1_collect(DAY, NOW, SimpleNamespace(binance_futures=FakeFutures(rows), forexfactory=ff or FakeFF())))
+
+
+def _gappy(rows: list[list], n: int) -> list[list]:
+    hole = ssf.et_minute(DAY, 9, 0)
+    return [r for r in rows if not hole <= r[0] // MIN < hole + n]
+
+
+FF_429 = ProviderError("forexfactory", "rate_limited", "429")
+
+
+@pytest.mark.parametrize("defect", ["k1m_missing", "news_cal_feed"])
+def test_a_defective_rerun_keeps_complete_rows(tmp_path: Path, defect: str) -> None:
+    """Review 12б finding 4: a manual rerun after a REST gap or a ForexFactory 429 must not replace the complete live
+    rows of the day (H3 is judged on run_kind live only)."""
+    rows = kline_rows()
+    good = _c1_with(rows)
+    assert det.c1_complete([good])
+    table = tmp_path / "t"
+    det.write_tables(table, DAY, evening(), [], good)
+    before = (table / det.C1_TABLE).read_text()
+    bad = _c1_with(_gappy(rows, 2)) if defect == "k1m_missing" else _c1_with(rows, FakeFF(err=FF_429))
+    assert bad["n"] is not None and (bad["k1m_missing"] == 2 if defect == "k1m_missing" else bad["news_cal_feed"] is False)
+    det.write_tables(table, DAY, evening(), [], bad)
+    assert (table / det.C1_TABLE).read_text() == before  # unchanged, run_id included
+    assert len(read_csv(table / "factors.csv")) == 1  # the evening row is still written
+    # Another run_kind has no rows yet: the defective run's rows are written there.
+    det.write_tables(table, DAY, evening("backfill"), [], bad)
+    back = [r for r in read_csv(table / det.C1_TABLE) if r["run_kind"] == "backfill"]
+    live = [r for r in read_csv(table / det.C1_TABLE) if r["run_kind"] == "live"]
+    assert len(back) == bad["n"] and len(live) == good["n"] and all(r["k1m_missing"] == "0" for r in live)
+
+
+@pytest.mark.parametrize("defect", ["k1m_missing", "news_cal_feed"])
+def test_a_complete_rerun_replaces_defective_rows(tmp_path: Path, defect: str) -> None:
+    rows = kline_rows()
+    bad = _c1_with(_gappy(rows, 2)) if defect == "k1m_missing" else _c1_with(rows, FakeFF(err=FF_429))
+    table = tmp_path / "t"
+    det.write_tables(table, DAY, evening(), [], bad)
+    good = _c1_with(rows)
+    det.write_tables(table, DAY, evening(), [], good)
+    got = read_csv(table / det.C1_TABLE)
+    assert len(got) == good["n"] and all(r["k1m_missing"] == "0" and r["news_cal_feed"] == "1" for r in got)
+    assert {r["run_id"] for r in got} == {read_csv(table / "factors.csv")[0]["run_id"]}
+    # Defective over defective is replaced as before: the latest run wins.
+    other = tmp_path / "u"
+    det.write_tables(other, DAY, evening(), [], bad)
+    worse = _c1_with(_gappy(rows, 3))
+    det.write_tables(other, DAY, evening(), [], worse)
+    assert {r["k1m_missing"] for r in read_csv(other / det.C1_TABLE)} == {"3"}
+
+
+def test_c1_complete_reads_table_cells_and_collect_output() -> None:
+    assert det.c1_complete([{"k1m_missing": "0", "news_cal_feed": "1"}, {"k1m_missing": "0", "news_cal_feed": "1"}])
+    assert not det.c1_complete([{"k1m_missing": "0", "news_cal_feed": "1"}, {"k1m_missing": "2", "news_cal_feed": "1"}])
+    assert not det.c1_complete([{"k1m_missing": "0", "news_cal_feed": ""}])  # a failed run's row is not complete
+    assert not det.c1_complete([])
+    assert det.c1_complete([{"k1m_missing": 0, "news_cal_feed": True}])
+    assert not det.c1_complete([{"k1m_missing": 0, "news_cal_feed": False}])
+
+
+def test_an_unreadable_c1_table_is_moved_aside_by_a_defective_run(tmp_path: Path) -> None:
+    table = tmp_path / "t"
+    table.mkdir()
+    (table / det.C1_TABLE).write_bytes(b"\xff\xfe not utf-8")
+    bad = _c1_with(kline_rows(), FakeFF(err=FF_429))
+    det.write_tables(table, DAY, evening(), [], bad)
+    assert len(read_csv(table / det.C1_TABLE)) == bad["n"]
+    assert len(list(table.glob(f"{det.C1_TABLE}.corrupt-*"))) == 1
+
+
+def test_a_hung_c1_collect_times_out_and_the_post_and_factors_still_go_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review 12б finding 5: c1_collect runs under its own budget; past it the C1 row carries the timeout reason."""
+
+    async def hang(*_: object) -> dict:
+        await asyncio.sleep(3600)
+        return {}
+
+    monkeypatch.setattr(det, "c1_collect", hang)
+    monkeypatch.setattr(det, "C1_BUDGET_S", 0.05)
+    t = tmp_path / "t"
+    argv = ["--date", "2027-01-08", "--no-net", "--now", "2027-01-08T22:00:00+00:00", "--db", str(tmp_path / "none.sqlite")]
+    assert det.main([*argv, "--coinglass-dir", str(tmp_path / "cg"), "--table-dir", str(t)]) == 0
+    assert "Детектор Savage · BTC · 2027-01-08" in capsys.readouterr().out
+    assert any(r["phase"] == "evening" for r in read_csv(t / "factors.csv"))
+    (r,) = read_csv(t / det.C1_TABLE)
+    assert r["t_utc"] == "" and r["day_events"] == "" and r["missing"] == "c1: TimeoutError: no C1 events in 0.05 s"

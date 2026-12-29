@@ -47,7 +47,8 @@ Outputs in ``--table-dir`` (outside git): ``factors.csv`` (one row per date, pha
 backfill (aggTrades POC) does not overwrite the live snapshot the post showed. A rerun of the same date and kind replaces
 its rows; ``minutes.csv`` keeps the latest session run of the day that has minute rows (a backfill without any, or
 whose 1m bars failed for spot or the perp, leaves the day's rows alone when the file has any, else writes the minutes it
-has; match their ``run_id`` to the session row). On a
+has; match their ``run_id`` to the session row); ``c1_events.csv`` keeps the day's rows when a rerun found no bars, or
+when they had every 1m bar and the feed (``k1m_missing`` 0, ``news_cal_feed`` 1) and the rerun's do not. On a
 live run the 60 min ``liq_stream_*`` figure may lack the collector's last ~10 min of rows: ``missing`` says so. An
 unreadable old table is renamed to ``<name>.corrupt-<run>``, never deleted.
 The minute ``cg_taker_*_delta_usd`` lags its bar by the poll offset (about 45 s, see ``minute_taker_delta``). The
@@ -58,7 +59,8 @@ Daily schedule: user timers in deploy/user-units/tradedesk-savage-detector-*.tim
 11:02 session, 13:05 and 16:05 evening (on a normal day the close is not reached at 13:05; on an early-close day
 ``--live`` skips the 16:05 run, 3 h after the close), and ``--previous`` at 08:00 New York (its own ``backfill`` rows,
 the block from the archive). The live units stop a run after TimeoutStartSec=5min, so the REST aggTrades walk has its
-own ``REST_BUDGET_S`` (90 s); past it the block's POC is from 1m bars and the post still goes out.
+own ``REST_BUDGET_S`` (90 s); past it the block's POC is from 1m bars and the post still goes out. The C1 events have
+their own ``C1_BUDGET_S`` (120 s); past it they are a reason in ``missing`` and the post and ``factors.csv`` still go out.
 """
 
 from __future__ import annotations
@@ -101,6 +103,8 @@ LIVE_LAG_MS = 30 * 60_000  # a run this close to a phase's asof is the live snap
 # The REST aggTrades walk (about 60 pages, 15 s when Binance is healthy) must end well inside the units'
 # TimeoutStartSec=5min, with the archive, the 1m bars and CoinGlass still to come; past it the POC is from 1m bars.
 REST_BUDGET_S = 90.0
+# The C1 events (USD-M 1m bars and the ForexFactory feed) of the evening run, under the same unit timeout.
+C1_BUDGET_S = 120.0
 DEFAULT_TABLE = Path.home() / ".cache" / "tradedesk-agents" / "savage_detector"
 SYMBOL = "BTCUSDT"
 PHASES = ("pre_open", "session", "evening")
@@ -903,15 +907,26 @@ def merge_csv(
     cmn.replace_text(path, buf.getvalue(), encoding="utf-8")
 
 
-def has_rows_of(path: Path, day: str, run_kind: str | None = None) -> bool:
-    """Whether the CSV at ``path`` has a row whose ``date`` is ``day`` (and, if given, whose ``run_kind`` is
-    ``run_kind``). A missing or unreadable file has none: in the second case ``merge_csv`` moves it aside whole, so
-    writing new rows loses nothing."""
+def rows_of(path: Path, day: str, run_kind: str | None = None) -> list[dict[str, str]]:
+    """The rows of the CSV at ``path`` whose ``date`` is ``day`` (and, if given, whose ``run_kind`` is ``run_kind``).
+    A missing or unreadable file has none: in the second case ``merge_csv`` moves it aside whole, so writing new rows
+    loses nothing."""
     try:
         with path.open(encoding="utf-8-sig", newline="") as fh:
-            return any(r.get("date") == day and run_kind in (None, r.get("run_kind")) for r in csv.DictReader(fh))
+            return [r for r in csv.DictReader(fh) if r.get("date") == day and run_kind in (None, r.get("run_kind"))]
     except (OSError, csv.Error, ValueError):
-        return False
+        return []
+
+
+def has_rows_of(path: Path, day: str, run_kind: str | None = None) -> bool:
+    """Whether ``rows_of`` finds any row."""
+    return bool(rows_of(path, day, run_kind))
+
+
+def c1_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether C1 rows (``c1_events.csv`` cells, or ``c1_collect`` with its ``k1m_missing`` / ``news_cal_feed``) had
+    every 1m bar and the ForexFactory feed: ``k1m_missing`` 0 and ``news_cal_feed`` 1 on every row, and at least one."""
+    return bool(rows) and all(cell(r.get("k1m_missing")) == "0" and cell(r.get("news_cal_feed")) == "1" for r in rows)
 
 
 def c1_table_rows(day: date, run_kind: str, run: str, run_id: str, c1: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -948,7 +963,8 @@ def write_tables(
 ) -> None:
     """``minutes.csv`` and ``c1_events.csv`` (with ``c1``, the evening phase's C1 events) first, then ``factors.csv``:
     the phase row is the commit marker. A rerun replaces the C1 rows of the same date and ``run_kind``, except that one
-    whose 1m bars failed keeps rows already there. Every row carries ``run_utc``
+    whose 1m bars failed keeps rows already there, and so does one with a defect (``k1m_missing`` > 0 or
+    ``news_cal_feed`` 0) when the rows there have none. Every row carries ``run_utc``
     (the wall clock of this write, with seconds; not ``--now``, which a backfill repeats) and ``run_id`` (random per
     call, so two runs in the same second still differ). A crash between the two writes leaves minute rows whose
     ``run_id`` differs from the session row's, so the mismatch is visible."""
@@ -985,7 +1001,11 @@ def write_tables(
     if c1 is not None and "evening" in phases:
         kind = phases["evening"]["run_kind"]
         path = table_dir / C1_TABLE
-        keep = c1["n"] is None and has_rows_of(path, day.isoformat(), kind)
+        # Keep the rows already there when this run found no event to look for, or when they are complete and this
+        # run's are not: a manual rerun after a ForexFactory 429 or a REST gap must not degrade the live rows of H3
+        # (review 12б, finding 4).
+        old = rows_of(path, day.isoformat(), kind)
+        keep = bool(old) and (c1["n"] is None or (c1_complete(old) and not c1_complete([c1])))
         merge_csv(
             path,
             [] if keep else c1_table_rows(day, kind, run, run_id, c1),
@@ -1077,10 +1097,15 @@ async def _run(
         recs, minutes = await collect(day, phases, now, rt, a.db, a.coinglass_dir)
         c1 = None
         if "evening" in phases and day >= C1_FROM:
+            why = None
             try:
-                c1 = await c1_collect(day, now, rt)
+                c1 = await asyncio.wait_for(c1_collect(day, now, rt), C1_BUDGET_S)
+            except TimeoutError:  # a slow REST 1m walk or feed must not cost the post (review 12б, finding 5)
+                why = f"TimeoutError: no C1 events in {C1_BUDGET_S:g} s"
             except Exception as e:  # e.g. the item-12 runner cannot be imported: the post and the other tables still go out
-                c1 = {"events": [], "n": None, "k1m_missing": None, "news_cal_feed": None, "missing": {"c1": reason_of(e)}}
+                why = reason_of(e)
+            if why is not None:
+                c1 = {"events": [], "n": None, "k1m_missing": None, "news_cal_feed": None, "missing": {"c1": why}}
         return recs, minutes, c1
     finally:
         if rt is not None:

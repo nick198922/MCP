@@ -186,7 +186,7 @@ DEMO: tuple[DemoSpec, ...] = (
         "S17", "Демо S17 1d (лімітка)", frozenset({"v10"}),
         {30: ((-0.335, 0.403), (-0.404, 0.452)), 50: ((-0.247, 0.307), (-0.326, 0.348)), 100: ((-0.169, 0.229), (-0.217, 0.214))},
         timeframe="1d", fill_share=0.888, source="verification/2026-10-31-passport-s17-s23.md",
-        fill_horizon_days=S17_FILL_HORIZON_DAYS,
+        fill_horizon_days=S17_FILL_HORIZON_DAYS, fill_horizon_ref=(256, 317),
     ),
     DemoSpec(
         "S14", "Демо S14 (4h + 1d)", frozenset({"v3"}),

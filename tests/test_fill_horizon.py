@@ -89,8 +89,9 @@ def _t(status: str, sig_day: float | None, opened_day: float | None = None, note
     }
 
 
-def test_s17_spec_registers_14_days_and_no_passport_yet():
+def test_s17_spec_registers_14_days_and_passport_ref():
     assert S17.fill_horizon_days == cp.S17_FILL_HORIZON_DAYS == 14
+    assert S17.fill_horizon_ref == (256, 317)  # passport OOS, run 29.12
 
 
 def test_demo_placements_by_status():
@@ -135,7 +136,9 @@ def test_row_never_gives_a_verdict_even_far_from_the_passport():
 def test_demo_forward_puts_the_row_after_the_fill_row_and_render_reads_it():
     now = 100 * D
     trades = [_t("closed", 0, 3), _t("pending", 50)]
-    rows = cp.demo_forward(S17, trades, now)
+    import dataclasses
+
+    rows = cp.demo_forward(dataclasses.replace(S17, fill_horizon_ref=None), trades, now)
     keys = [r["key"] for r in rows]
     assert keys == ["demo:S17", "demo:S17:fill", "demo:S17:fill_14d"]
     fill = rows[1]

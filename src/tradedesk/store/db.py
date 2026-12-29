@@ -2079,7 +2079,8 @@ class Store:
         test reads these counters). Its snapshot is skipped for the same reason (the minute keeps the walls of its first
         state); a repeated snapshot row is ignored. The snapshot goes first, under a SAVEPOINT: a failed snapshot
         statement is rolled back alone and returned, and the depth rows are still written. Any other error or a cancel
-        rolls back both and raises."""
+        rolls back both and raises; so does a snapshot error that already rolled back the whole transaction (its own
+        error is raised, not the lost savepoint's)."""
         if not depth and not walls_open:
             return 0, None
         error: Exception | None = None
@@ -2102,8 +2103,15 @@ class Store:
                     )
                 except Exception as e:  # noqa: BLE001 - the snapshot must not stop the minute rows
                     error = e
-                    await conn.execute("ROLLBACK TO book_wall_open")
-                await conn.execute("RELEASE book_wall_open")
+                    try:
+                        await conn.execute("ROLLBACK TO book_wall_open")
+                        await conn.execute("RELEASE book_wall_open")
+                    except Exception as gone:
+                        # The error rolled back the whole transaction (disk full, RAISE(ROLLBACK)) and the savepoint
+                        # with it: raise the real cause, not "no such savepoint" (review 2026-12-29, finding 6).
+                        raise e from gone
+                else:
+                    await conn.execute("RELEASE book_wall_open")
             if depth:
                 await conn.executemany(
                     "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, bid_05, bid_1, bid_2, ask_05,"

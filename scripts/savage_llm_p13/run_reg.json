@@ -3,7 +3,10 @@
  "snapshots_sha256": "dc5a983914e824069b38116e06387cf54aae79d66c67b0fd0020361c5c8d0e93",
  "forward_batches": [],
  "registration_commit": "3d4012cf7bee9596965ae9713c40acc59a58f778",
- "cli_version": null,
- "model_ids": {"sonnet": null, "opus": null},
- "call_sha256": null
+ "cli_version": "2.1.346 (Claude Code)",
+ "model_ids": {
+  "sonnet": "claude-sonnet-5-5",
+  "opus": "claude-opus-5-5"
+ },
+ "call_sha256": "36bcab7a0b5f978bd5a5c9dfd30ab62ed20cb5e58170c2809a16970a328e7472"
 }

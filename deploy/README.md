@@ -56,7 +56,7 @@ crontab -e
 # 0 3 * * * cd /opt/tradedesk-mcp && docker compose exec -T tradedesk-mcp bash /app/deploy/backup-sqlite.sh >> /var/log/tradedesk-backup.log 2>&1
 ```
 
-Скрипт `deploy/backup-sqlite.sh` використовує `sqlite3 .backup`, тому колектор може писати під час копіювання (WAL лишається консистентним). Файли gzip'ються і зберігаються в `/data/backups/`, старші за `BACKUP_KEEP_DAYS` (30 за замовчуванням) видаляються.
+Скрипт `deploy/backup-sqlite.sh` використовує `sqlite3 .backup`, тому колектор може писати під час копіювання (WAL лишається консистентним). Файли gzip'ються і зберігаються в `/data/backups/`, старші за `BACKUP_KEEP_DAYS` (13 за замовчуванням, тобто 14 щоденних копій; власник 29.12) видаляються.
 
 Off-site копія: раз на добу `rclone copy /opt/tradedesk-mcp/data/backups remote:tradedesk-backups` або `restic`.
 

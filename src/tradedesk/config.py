@@ -99,7 +99,7 @@ class Settings:
     paper_carry_enabled: bool = False
     paper_carry_seconds: int = 600
     # New entries of carry A: stopped by kill criterion (b) (owner decision 2026-11-11, carry_paper_engine.ENTRIES_STOPPED);
-    # held A positions still close by their exit rule. Off by default; 1 re-opens A's entries. B is not affected.
+    # held A positions still close by their exit rule. Off by default; 1 re-opens A's entries. B is stopped too (2026-12-29), with no setting.
     paper_carry_a_entries_enabled: bool = False
     # Assistant snapshot (docs/ideas/IDEA-20261018-assistant.md): one JSON file for the dashboard, read-only data. Off by default.
     # Empty path = <directory of db_path>/assistant/snapshot.json.

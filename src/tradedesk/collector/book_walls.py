@@ -21,7 +21,16 @@ The job object (books, open walls, connection counters) lives as long as the pro
 ``collect_book_walls_window_seconds`` and the next one reconnects, which the walls see as a feed break (``gaps``).
 Breaks are logged (``tradedesk.collector``), counted per connection in ``system_health`` (``collector[].stream``),
 per hour in ``book_stream_hour`` (written with every batch of minute rows and at the end of the run) and per minute in
-``book_depth_minute.gaps``. Walls still open when the process stops are lost. No key, read-only.
+``book_depth_minute.gaps``. Walls still open when the process stops never get a ``book_wall_event`` row.
+
+With every minute row go the walls open at that book state (``book_wall_open``, item 634 of the standing card: one row
+per ``WallTracker.open`` entry, ``open_wall_rows``, at the first book state of the minute like the minute row), so the
+open walls of minute m are known without data from later (from m + 60 s on: that state can be anywhere inside the
+minute), and the last snapshot before a restart stays in the table. They are written in the minute row's transaction,
+so a killed process leaves both or neither, under a savepoint: a failed snapshot statement is logged and dropped, the
+walls and minute rows are still written, and the run then ends with an error naming it (``system_health``
+``collector[].last_error`` / ``last_failure``; ``last_rows_written`` then still shows the previous run). The run's row
+count (``last_rows_written``) is walls + minute rows, snapshot rows not included. No key, read-only.
 """
 
 from __future__ import annotations
@@ -64,6 +73,23 @@ SNAPSHOT_RETRY_MS = 5_000
 FLUSH_EVENTS = 100
 
 
+def open_wall_rows(tracker: WallTracker, book: Book, ts: int) -> list[dict[str, Any]]:
+    """One ``book_wall_open`` row per wall open in ``tracker`` (``ts`` = unix s of the minute row). Call it right after
+    the ``on_book`` that returned the minute row, on the same ``book``: every wall still open then passed that book
+    state, so its size on ``book`` is its current size and ``dist_last`` its distance from that book's mid."""
+    rows = []
+    for (side, price), w in tracker.open.items():
+        levels = book.bids if side == "bid" else book.asks
+        rows.append(
+            {
+                "venue": tracker.venue, "symbol": tracker.symbol, "ts": ts, "side": side, "price": price,
+                "open_ms": w.open_ms, "size_open": w.size_open, "size_max": w.size_max,
+                "size_now": levels.get(price, 0.0), "threshold": w.threshold, "dist_now": w.dist_last, "gaps": w.gaps,
+            }
+        )  # fmt: skip
+    return rows
+
+
 class BookWallsJob:
     """Callable collector job for one venue (``await job(rt)`` = one run window)."""
 
@@ -93,6 +119,8 @@ class BookWallsJob:
         self.resyncs = 0
         self.stale_snapshots = 0  # Binance re-seeds discarded as older than the book
         self.restart = False
+        self.open_failures = 0  # book_wall_open writes that failed in the current run ...
+        self.open_error: str | None = None  # ... and the last reason
 
     # ---- one run ----
 
@@ -113,9 +141,11 @@ class BookWallsJob:
         assert rt.store is not None
         events: list[dict[str, Any]] = []
         depth: list[dict[str, Any]] = []
+        walls_open: list[dict[str, Any]] = []
         written = 0
         stored: list[dict[str, Any]] = []
         self.restart = False
+        self.open_failures, self.open_error = 0, None
         stream = self._stream(float(rt.settings.collect_book_walls_window_seconds))
         try:
             async for row in stream:
@@ -123,9 +153,11 @@ class BookWallsJob:
                 events += ev
                 if dr is not None:
                     depth.append(dr)
+                    sym = dr["symbol"]  # no await since the on_book that made the row: the book is still that state
+                    walls_open += open_wall_rows(self.trackers[sym], self.books[sym], dr["ts"])
                 if depth or len(events) >= FLUSH_EVENTS:  # a minute row is due: write what we have
                     had_depth = bool(depth)
-                    written += await self._flush(rt, events, depth, stored)  # empties both buffers
+                    written += await self._flush(rt, events, depth, stored, walls_open)  # empties the buffers
                     if had_depth:
                         # The hourly journal goes with the minute rows: a process killed mid-window (SIGKILL, OOM)
                         # loses at most a minute of it, not the window (item 534). take_hours moves the tallies out,
@@ -138,27 +170,50 @@ class BookWallsJob:
                 await stream.aclose()
             except Exception as e:  # noqa: BLE001 - the last write below must still happen
                 log.warning("book walls %s: closing the stream failed: %s", self.venue, e)
-            written += await self._flush(rt, events, depth, stored)
+            written += await self._flush(rt, events, depth, stored, walls_open)
             await self._journal(rt)
         if stored:
             log.info("book walls %s: %d walls stored %s", self.venue, len(stored), walls_summary(stored))
+        if self.open_failures:
+            # Everything else of the run is written: fail it only now, so the reason shows in system_health.
+            raise RuntimeError(
+                f"book walls {self.venue}: open-walls snapshot (book_wall_open) not written {self.open_failures} time(s)"
+                f" this run, walls and minute rows were; last: {self.open_error}"
+            )
         return written
 
-    async def _flush(self, rt: "Runtime", events: list[dict[str, Any]], depth: list[dict[str, Any]], stored: list[dict[str, Any]]) -> int:
-        """Walls, then minute rows. Each buffer is emptied in place as soon as its insert returns (the walls move to
-        ``stored``), so a cancel or an error in the depth write, or in any later await, never makes the run's finally
-        insert the same walls again (book_wall_event has no unique key, item 537); walls whose insert failed stay
-        buffered for that retry. Minute rows are keyed (venue, symbol, ts); a second row for a stored minute adds its
-        counters (a restart inside the minute), so a cancel landing in either commit itself could count a minute's tallies
-        twice or store walls twice (rare, shutdown only).
+    async def _flush(
+        self,
+        rt: "Runtime",
+        events: list[dict[str, Any]],
+        depth: list[dict[str, Any]],
+        stored: list[dict[str, Any]],
+        walls_open: list[dict[str, Any]],
+    ) -> int:
+        """Walls, then the minute rows with their open-walls snapshot. Each buffer is emptied in place as soon as its
+        insert returns (the walls move to ``stored``), so a cancel or an error in the minute write, or in any later await,
+        never makes the run's finally insert the same walls again (book_wall_event has no unique key, item 537); walls
+        whose insert failed stay buffered for that retry. Minute rows are keyed (venue, symbol, ts); a second row for a
+        stored minute adds its counters (a restart inside the minute), so a cancel landing in either commit itself could
+        count a minute's tallies twice or store walls twice (rare, shutdown only).
+
+        Minute rows and snapshot are one transaction (``Store.insert_book_minutes``): a cancel or an error rolls back
+        both and both stay buffered for the run's finally (keyed snapshot rows: a repeat is ignored). A failed snapshot
+        statement alone is rolled back to its savepoint: it is dropped (counted, the run fails at its end) and the
+        minute rows are still written. Snapshot rows are not in the count.
         """
         assert rt.store is not None
         n = await rt.store.insert_book_wall_events(events)
         stored.extend(events)
         events.clear()
-        n += await rt.store.insert_book_depth(depth)
+        written, error = await rt.store.insert_book_minutes(depth, walls_open)
+        if error is not None:
+            self.open_failures += 1
+            self.open_error = f"{type(error).__name__}: {error}"
+            log.warning("book walls %s: open-walls snapshot of %d rows not written: %s", self.venue, len(walls_open), self.open_error)
         depth.clear()
-        return n
+        walls_open.clear()
+        return n + written
 
     async def _journal(self, rt: "Runtime") -> None:
         """Hourly connection tallies of each feed into ``book_stream_hour``; kept for the next write if this one fails."""

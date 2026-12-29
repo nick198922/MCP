@@ -836,7 +836,7 @@ async def test_s12_rejected_by_the_backtest_is_scanned_and_traded_under_the_same
     assert demo_trader.SETUPS == ("S14", "S16", "S3", "S12", "S38", "S39", "S40", "S28", "S17")
     w.signals["4h"] = [_sig(setup="S12", target=104_500.0)]
     await w.enter()
-    assert asked and all(a == demo_trader.SETUPS for a in asked)
+    assert asked and all(a == demo_trader.ACTIVE_SETUPS for a in asked)
     t = (await w.store.demo_trade_list())[0]
     assert t["setup"] == "S12" and t["status"] == "open" and t["link_id"].startswith("td-S12-l-4h-BTC-")
     assert "setup:S12" in (await w.store.journal_get(t["journal_id"]))["tags"]
@@ -992,14 +992,14 @@ async def test_rare_setups_scan_the_thinner_coins_and_s3_s12_stay_on_the_5m_list
         return [("BTC/USDT:USDT", 1e9, ""), (thin, 2e6, ""), (tiny, 5e5, "")]
 
     w.venue.turnovers = turnovers
-    w.signals["4h"] = [_sig(setup="S3", target=104_000.0), _sig(setup="S14", target=110_000.0)]
+    w.signals["4h"] = [_sig(setup="S12", target=104_000.0), _sig(setup="S14", target=110_000.0)]
     res = await w.run()
     ((uni, core),) = seen
     assert core == ("BTC/USDT:USDT",) and uni == ("BTC/USDT:USDT", thin) and res["universe_wide"] == 2
     entered = sorted((t["setup"], t["symbol"]) for t in await w.store.demo_trade_list())
-    assert ("S14", thin) in entered and ("S3", thin) not in entered and all(s != tiny for _, s in entered)
+    assert ("S14", thin) in entered and ("S12", thin) not in entered and all(s != tiny for _, s in entered)
     signals = {(x["setup"], x["symbol"]) for x in await w.store.exec_audit_list(kinds=("signal",))}
-    assert ("S3", "BTC/USDT:USDT") in signals and ("S3", thin) not in signals and ("S14", thin) in signals
+    assert ("S12", "BTC/USDT:USDT") in signals and ("S12", thin) not in signals and ("S14", thin) in signals
 
 
 async def test_the_trade_row_carries_the_rule_version_of_the_placing_code(world):
@@ -1424,3 +1424,10 @@ async def test_brackets_are_not_restored_on_a_position_of_the_other_side(world):
     w.venue.stops.clear()
     await w.run(w.now + 3_600_000)
     assert not w.venue.stops
+
+
+def test_s3_is_retired_from_scanning_but_keeps_its_slot_arithmetic():
+    # Owner 2026-12-29 (Q-20261221-1, answer 2): S3 opens nothing new; the guard's daily cap and the slot split stay.
+    assert demo_trader.RETIRED == frozenset({"S3"})
+    assert "S3" in demo_trader.SETUPS and "S3" not in demo_trader.ACTIVE_SETUPS and "S3" not in demo_trader.WIDE_SETUPS
+    assert demo_trader.ACTIVE_SETUPS == ("S14", "S16", "S12", "S38", "S39", "S40", "S28", "S17")

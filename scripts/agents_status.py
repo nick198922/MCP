@@ -246,9 +246,15 @@ def render(d: dict) -> tuple[str, list[tuple[str, str]]]:
 # ---- collection (I/O, best effort: a failing source is left out) -------------------------------------------
 
 
+# A read-only status reader never starts git's housekeeping: `git fetch` otherwise spawns `git gc --auto`,
+# whose repack inside the dashboard's 300M cgroup ran it out of memory and into a restart loop (29.12).
+GIT_NO_GC = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+
+
 def _git(repo: Path, *args: str) -> str:
     try:
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60).stdout
+        cmd = ["git", "-C", str(repo), *GIT_NO_GC, *args]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
 

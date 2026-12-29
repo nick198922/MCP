@@ -231,7 +231,9 @@ def test_report_on_23_november_shows_immature_forwards_as_early(tmp_path, monkey
         table[cells[0]] = cells
     verdicts = {c[4] for c in table.values()}
     assert verdicts <= {cp.EARLY, cp.OK, "лише лічильники"}, verdicts  # never «ні» on a handful of trades
-    demo = [c for name, c in table.items() if name.startswith("Демо")]
+    descriptive = [c for name, c in table.items() if name.startswith("Демо") and "(описово)" in name]
+    assert len(descriptive) == 1 and descriptive[0][4] == "лише лічильники"  # S17 fill within 14 days (29.12)
+    demo = [c for name, c in table.items() if name.startswith("Демо") and "(описово)" not in name]
     assert len(demo) == 11 and all(c[4] == cp.EARLY for c in demo)  # every demo setup is below n' 30
     for name in ("Папір carry A (cc-paper)", "Папір carry B (pp-paper)", "Кондор: P&L H4 (б)"):
         assert table[name][4] == cp.EARLY, name

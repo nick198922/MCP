@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from . import planned_r, signal_days
+from . import fill_horizon, planned_r, signal_days
 from .assistant import PAPER_MAX_AGE_HOURS
 from .carry_bench import band_check, realized_funding_apr
 from .carry_report import cost_realism
@@ -116,6 +116,11 @@ class DemoSpec:
     source: str = ""
     # S28: the sample starts at this signal time (UTC ms); earlier rows and rows without ``signal_ts`` are outside it
     signal_from: int | None = None
+    # descriptive row «частка заповнення за N днів» (``fill_horizon_row``; registration 29.12): the horizon N in days
+    # and the passport's (filled within N, placements) on the same rule (``scripts/verify_s17_fill_horizon.py``,
+    # OOS of the verdict sample); None = not computed yet
+    fill_horizon_days: int | None = None
+    fill_horizon_ref: tuple[int, int] | None = None
 
 
 MIN_DEMO = 30
@@ -156,6 +161,10 @@ S28_EARLY_NOTE = (
 ORPHAN_STOP_R = -1.0
 ORPHAN_FLAT_R = 0.0  # break-even scenario: an orphan closed flat (0R); not an upper bound (it may have won); a scenario too
 
+# registered 29.12 before any count (card demo-setups-depth, «Прогрес»): S17 placements filled within 14 days of the
+# signal bar's close; the passport reference is filled in by the run of scripts/verify_s17_fill_horizon.py
+S17_FILL_HORIZON_DAYS = 14
+
 DEMO: tuple[DemoSpec, ...] = (
     DemoSpec(
         "S3", "Демо S3 v3 (4h + 1d)", None,
@@ -177,6 +186,7 @@ DEMO: tuple[DemoSpec, ...] = (
         "S17", "Демо S17 1d (лімітка)", frozenset({"v10"}),
         {30: ((-0.335, 0.403), (-0.404, 0.452)), 50: ((-0.247, 0.307), (-0.326, 0.348)), 100: ((-0.169, 0.229), (-0.217, 0.214))},
         timeframe="1d", fill_share=0.888, source="verification/2026-10-31-passport-s17-s23.md",
+        fill_horizon_days=S17_FILL_HORIZON_DAYS, fill_horizon_ref=(256, 317),
     ),
     DemoSpec(
         "S14", "Демо S14 (4h + 1d)", frozenset({"v3"}),
@@ -434,7 +444,80 @@ def demo_forward(
     out = [row]
     if spec.fill_share is not None:
         out.append(fill_forward(spec, cur, now_ms))
+    if spec.fill_horizon_days is not None:
+        out.append(fill_horizon_row(spec, cur, now_ms))
     return out
+
+
+def horizon_placements(trades: Sequence[Mapping[str, Any]], now_ms: int) -> tuple[list[fill_horizon.Placement], int]:
+    """Demo placements for ``fill_horizon`` (registration 29.12): rows of ``FILLED_STATUSES``, ``missed`` and ``pending``
+    (``rejected`` and ``unknown`` never placed a resting order we can read, as in ``fill_forward``). Anchor = the close
+    of the signal bar (``signal_ts`` + the timeframe); fill time = ``opened_ts`` of a filled status (the demo trader
+    sets it again at the fill), None if it is after ``now_ms``; a ``missed`` row whose fill left no position
+    (``FILL_LOST``) filled at an unknown time (``known=False``); other ``missed`` and ``pending`` rows did not fill.
+    Returns the placements and the number of rows without an anchor (no ``signal_ts`` or unknown timeframe)."""
+    out: list[fill_horizon.Placement] = []
+    no_anchor = 0
+    for t in trades:
+        st = t.get("status")
+        if st not in (*FILLED_STATUSES, "missed", "pending"):
+            continue
+        sig, tf = _num(t.get("signal_ts")), TF_MS.get(str(t.get("timeframe")))
+        if sig is None or tf is None:
+            no_anchor += 1
+            continue
+        anchor = int(sig) + tf
+        if _fill_lost(t):
+            out.append(fill_horizon.Placement(anchor, None, known=False))
+        elif st in FILLED_STATUSES:
+            o = _num(t.get("opened_ts"))
+            if o is None:
+                out.append(fill_horizon.Placement(anchor, None, known=False))
+            else:
+                out.append(fill_horizon.Placement(anchor, int(o) if o <= now_ms else None))
+        else:
+            out.append(fill_horizon.Placement(anchor, None))
+    return out, no_anchor
+
+
+def fill_horizon_row(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int) -> dict[str, Any]:
+    """Descriptive row: share of the setup's placements filled within ``spec.fill_horizon_days`` of the signal bar's
+    close, over the placements whose horizon has passed (``fill_horizon.horizon_fill``; registration 29.12), with its
+    Wilson 95 % CI and the passport's share on the same rule (``spec.fill_horizon_ref``). Never a verdict
+    (``COUNTS_ONLY``): the verdict of the fill share stays with ``fill_forward`` (share over the expired deadlines)."""
+    days = int(spec.fill_horizon_days or 0)
+    places, no_anchor = horizon_placements(trades, now_ms)
+    h = fill_horizon.horizon_fill(places, days * DAY_MS, now_ms)
+    ref = spec.fill_horizon_ref
+    p = ref[0] / ref[1] if ref and ref[1] else None
+    row = _row(
+        f"demo:{spec.setup}:fill_{days}d", "demo", f"{spec.name}: частка заповнення за {days} днів (описово)", n=h.n,
+        metric=h.share, metric_name=f"частка розміщень, заповнених за {days} днів від закриття свічки сигналу",
+        band={"passport": p, "wilson": (h.lo, h.hi)}, verdict=COUNTS_ONLY,
+    )  # fmt: skip
+    row["counters"] = {"заповнено за горизонт": h.k, "розміщень із минулим горизонтом": h.n}
+    notes = row["notes"]
+    notes.append(
+        f"описовий рядок (реєстрація 29.12): рахує розміщення, щойно минуло {days} днів від закриття свічки сигналу; "
+        "вердикт частки заповнення — у рядку вище (за строком лімітки)"
+    )
+    if ref and ref[1] and p is not None:
+        plo, phi = wilson_ci(ref[0], ref[1])
+        notes.append(f"паспорт за тим самим правилом (OOS): {ref[0]} з {ref[1]}, 95 % CI {_pc(plo)} … {_pc(phi)}")
+        if h.n >= MIN_DEMO:
+            inside = "так" if h.lo <= p <= h.hi else "ні"
+            notes.append(f"частка паспорта в 95 % CI демо: {inside} (описово, рішення не дає)")
+    else:
+        notes.append("частку паспорта за тим самим правилом ще не пораховано (scripts/verify_s17_fill_horizon.py)")
+    if h.n < MIN_DEMO:
+        notes.append(f"мало: {h.n} з {MIN_DEMO} розміщень, чий горизонт минув")
+    if h.young:
+        notes.append(f"розміщень, чий горизонт ще не минув (у частці не враховані): {h.young}, з них уже заповнені {h.young_filled}")
+    if h.unknown:
+        notes.append(f"заповнені в невідомий час (missed «{FILL_LOST}» або без opened_ts; поза часткою): {h.unknown}")
+    if no_anchor:
+        notes.append(f"без часу сигналу чи з невідомим ТФ (поза часткою): {no_anchor}")
+    return row
 
 
 def fill_forward(spec: DemoSpec, trades: Sequence[Mapping[str, Any]], now_ms: int) -> dict[str, Any]:
@@ -2021,7 +2104,8 @@ def _band_text(r: Mapping[str, Any]) -> str:
         return f"n′ {b['n_ref']}: рішення {dl:+.3f} … {dh:+.3f} (i.i.d. {il:+.3f} … {ih:+.3f})"
     if "passport" in b:
         lo, hi = b["wilson"]
-        return f"паспорт {b['passport'] * 100:.1f} %; 95 % CI демо {_pc(lo)} … {_pc(hi)}"
+        ref = "—" if b["passport"] is None else f"{b['passport'] * 100:.1f} %"
+        return f"паспорт {ref}; 95 % CI демо {_pc(lo)} … {_pc(hi)}"
     if b.get("unit") == "pp":
         lo, hi = b["decision"]
         return f"n′ {b['n_ref']}: {lo:+.1f} … {hi:+.1f} п.п."
@@ -2037,7 +2121,7 @@ def _metric_text(r: Mapping[str, Any]) -> str:
     m = r.get("metric")
     if m is None:
         return "—"
-    if r["key"].endswith(":fill"):
+    if r["key"].endswith(":fill") or ":fill_" in r["key"]:
         return _pc(m)
     if r["key"] == "carry:A2:2":
         return f"{m:+.1f} п.п."

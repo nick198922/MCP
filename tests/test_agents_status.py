@@ -22,6 +22,21 @@ CARD = """# IDEA-20261013-deribit-put-skew-premium: премія за путов
 """
 
 
+def test_git_reader_disables_auto_gc(monkeypatch):
+    # `git fetch` from the dashboard spawned `git gc --auto`, whose repack hit the unit's MemoryMax (29.12).
+    seen = []
+
+    class Done:
+        stdout = "ok"
+
+    monkeypatch.setattr(st.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or Done())
+    assert st._git(Path("/repo"), "fetch", "-q", "origin") == "ok"
+    cmd = seen[0]
+    assert cmd[:3] == ["git", "-C", "/repo"] and cmd[-3:] == ["fetch", "-q", "origin"]
+    assert "gc.auto=0" in cmd and "maintenance.auto=false" in cmd
+    assert cmd.index("gc.auto=0") < cmd.index("fetch")
+
+
 def test_parse_card_reads_title_status_and_latest_verdict():
     title, status, changes = st.parse_card(CARD)
     assert title == "Премія за путовий скью"

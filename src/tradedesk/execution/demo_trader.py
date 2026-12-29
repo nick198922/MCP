@@ -122,6 +122,12 @@ SETUPS = ("S14", "S16", "S3", "S12", "S38", "S39", "S40", "S28", "S17")
 # Its limit rests up to 90 days, so it keeps its own 2 slots but never takes the reserve (NO_RESERVE), and a filled trade
 # is held 20 bars as in the passport (SETUP_HOLD_MS). Version v10; S12 is back to the v4 entry as v9.
 SETUP_TIMEFRAMES = {"S17": ("1d",)}
+# S3 retired (owner 2026-12-29, Q-20261221-1 answer 2): its first 100 trades gave -0.171R [-0.453; +0.138], inside the
+# decision band, no edge; its role as the execution control is done (the demo reproduced the backtest in 93 of 100).
+# It is no longer scanned, so it opens nothing new; its open trades run to their exits as before, and its history stays
+# in the book and the reconciliation. SETUPS keeps it for the slot arithmetic (the guard's daily cap is unchanged).
+RETIRED = frozenset({"S3"})
+ACTIVE_SETUPS = tuple(s for s in SETUPS if s not in RETIRED)
 NO_RESERVE = frozenset({"S17"})
 SETUP_HOLD_MS = {"S17": 20 * 86_400_000}
 # The rare setups also scan the thinner coins (owner 29.10, ADR 0007 p. 8): from $1M of 24h turnover, 216 coins against
@@ -977,7 +983,7 @@ async def _candidates(ctx: Ctx, uni: tuple[str, ...], state: State, core: tuple[
                 continue
             if tf == "1d":
                 htf[symbol] = bars
-            for sig in scan(bars, tf, SETUPS if core is None or symbol in core else WIDE_SETUPS):
+            for sig in scan(bars, tf, ACTIVE_SETUPS if core is None or symbol in core else WIDE_SETUPS):
                 if tf not in SETUP_TIMEFRAMES.get(sig.setup, TIMEFRAMES):
                     continue
                 if sig.signal_ts + TF_MS[tf] < ctx.now - FRESH_MS or link_id(sig, symbol) in state.seen_link_ids:

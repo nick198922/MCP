@@ -203,6 +203,20 @@ def test_hold_times_and_quantile() -> None:
     assert sb.hold_times({}, 0.5) == ({}, 0, 0)
 
 
+def test_hold_times_mean_is_the_default_and_falls_back_to_the_pooled_mean() -> None:
+    # analytic reference: a right-skewed hold time, mean (9 + 91) / 10 = 10, median 1
+    a = [1] * 9 + [91]
+    b = [40, 60]  # < 10 durations -> pooled mean (9 + 91 + 100) / 12 = 200 / 12
+    h, hp, n = sb.hold_times({"A": a, "B": b}, min_n=10)
+    assert n == 12 and h["A"] == 10 and hp == round(200 / 12) == 17 and h["B"] == hp
+    assert sb.hold_times({"A": a}, 0.5)[0]["A"] == 1  # the median, kept as sensitivity
+    assert sb.hold_times({}) == ({}, 0, 0)
+    import pytest
+
+    with pytest.raises(ValueError):
+        sb.hold_times({"A": a}, "median")
+
+
 # ---------------------------------------------------------------- runner on a synthetic store
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -286,13 +300,15 @@ def test_runner_count_and_run_on_synthetic_store(tmp_path: Path, capsys, monkeyp
     assert "золото 1" in out and "незіставлених 0 з 8" in out
     assert "циклів з ключами n_stop 1 (з усіх рядків рішень), 1 (лише з best ключів)" in out
     assert "n_cf" not in out and "E[R]" not in out and "q =" not in out  # stage 0: no counterfactual, no R
+    assert "H середнє (основна, закон Літтла) (дні; інтервалів 0): загальна 0.00" in out and "H p50 (чутливість)" in out
     vb.LINES.clear()
     monkeypatch.setattr(vb, "git_state", lambda root=vb.ROOT: ("deadbeef", ["?? x.py"]))
     vb.stage_run(argparse.Namespace(db=str(db), allow_dirty=True))
     out = capsys.readouterr().out
     assert vb.LINES[0] == "commit deadbeef; allow_dirty True; незакомічених шляхів під охороною 1"
     # one cycle at 2026-11-13 00:02: N 25, one S3 position -> one free place, taken by K1 (score 3 before K2's 2, K8's 1)
-    assert "n_elig 7; n_stop 3; n_cf 1 (послідовний, H = p50); n_cf без переносу (верхня оцінка) 1; n_cf широкий 1" in out
+    assert "n_elig 7; n_stop 3; n_cf 1 (послідовний, H = середнє); n_cf без переносу (верхня оцінка) 1; n_cf широкий 1" in out
+    assert "q при H = p50 (чутливість): 1 / 7" in out and "q при H = p25 (чутливість)" in out
     assert "q = n_cf / n_elig: 1 / 7 = 0.143" in out
     assert (
         "без S28 з балом 1 (рядок за текстом пункту «бал ≥ 2»; вердикт — за основним рядком): виключено 1; n_elig 6, n_stop 2, n_cf 1"
@@ -304,6 +320,17 @@ def test_runner_count_and_run_on_synthetic_store(tmp_path: Path, capsys, monkeyp
     assert "N − (рядки + ноги, відкриті в t) для cap_only з positions_max: {24: 3, 25: 1}; N < M: 0" in out
     assert "N − відкриті < 0: 0 / 4; N < M: 0 / 4" in out
     assert "n_cf: рядків 1, resolved 0, open 0, no_plan 1" in out
+
+
+def test_band_marks_the_edge_of_h() -> None:
+    def q(m: float, lo: float, hi: float) -> dict[str, float]:
+        return {"m": m, "lo": lo, "hi": hi, "wlo": lo, "whi": hi}
+
+    assert vb.band(q(0.03, 0.02, 0.04)) == "✓"
+    assert vb.band(q(0.03, 0.02, 0.04), q(0.04, 0.03, 0.045)) == "✓"  # median in the same band: no H tag
+    assert vb.band(q(0.03, 0.02, 0.04), q(0.07, 0.06, 0.08)) == "✓ (на межі (H): при H = p50 ≈)"
+    assert vb.band(q(0.10, 0.04, 0.16), q(0.20, 0.17, 0.25)) == "≈ (на межі; на межі (H): при H = p50 ✗)"
+    assert vb.GUARDED[-2:] == ("pyproject.toml", "uv.lock")
 
 
 def test_run_guard_refuses(tmp_path: Path, monkeypatch) -> None:

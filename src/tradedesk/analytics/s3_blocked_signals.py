@@ -349,9 +349,20 @@ def quantile(values: Sequence[float], p: float) -> float:
     return v[lo] + (h - lo) * (v[hi] - v[lo])
 
 
-def hold_times(durations: dict[str, Sequence[int]], p: float = 0.5, min_n: int = 10) -> tuple[dict[str, int], int, int]:
-    """Holding time H per setup: the ``p`` quantile of its place-holding durations (ms) if it has at least ``min_n``,
-    else the pooled quantile over all setups given. Returns (H by setup, pooled H, pooled n); pooled H 0 if no data."""
+def hold_times(durations: dict[str, Sequence[int]], p: float | str = "mean", min_n: int = 10) -> tuple[dict[str, int], int, int]:
+    """Holding time H per setup from its place-holding durations (ms): ``p = "mean"`` (the registered H: by Little's law
+    the number of admissions one freed place takes in a time T is T / E[duration], so the mean, not the median, is the
+    centre for a right-skewed duration) or a float = that quantile (sensitivity). A setup with fewer than ``min_n``
+    durations gets the pooled statistic over all setups given. Returns (H by setup, pooled H, pooled n); pooled H 0 if
+    no data."""
+
+    def stat(v: Sequence[int]) -> int:
+        if p == "mean":
+            return round(sum(v) / len(v))
+        if isinstance(p, str):
+            raise ValueError(f"unknown statistic {p!r}")
+        return round(quantile(v, p))
+
     pooled = [x for v in durations.values() for x in v]
-    hp = round(quantile(pooled, p)) if pooled else 0
-    return {s: (round(quantile(v, p)) if len(v) >= min_n else hp) for s, v in durations.items()}, hp, len(pooled)
+    hp = stat(pooled) if pooled else 0
+    return {s: (stat(v) if len(v) >= min_n else hp) for s, v in durations.items()}, hp, len(pooled)

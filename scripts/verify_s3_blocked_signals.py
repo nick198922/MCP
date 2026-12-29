@@ -10,8 +10,11 @@ Registration: the card's section «Попередня реєстрація — S
 ``count`` (stage 0) prints only data presence, integrity counts, the number of keys, of eligible keys and of keys
 stopped only by capacity while an S3 position was open, cycle counts and the holding times H; no counterfactual, no
 class table, no R. ``run`` computes the registered numbers; it refuses while ``GUARDED`` (src/, scripts/, the tests,
-the card) has uncommitted changes or git fails (``--allow-dirty``: tests only), always writes ``--out`` (default
-``<cache-dir>/run.txt``, never overwritten) and records the commit and the guard flag in its first line.
+the card, pyproject.toml, uv.lock) has uncommitted changes or git fails (``--allow-dirty``: tests only), always writes
+``--out`` (default ``<cache-dir>/run.txt``, never overwritten) and records the commit and the guard flag in its first
+line. A run that breaks off leaves a partial file that blocks a rerun: report it as is with the reason, never delete it
+silently (card rule). The sequential counterfactual uses H = the per-setup MEAN holding time (Little's law); the
+median and p25 / p75 are sensitivity rows.
 """
 
 from __future__ import annotations
@@ -60,7 +63,14 @@ NEG_MAX = 0.05  # registered: ◯ if N - open < 0 (or N < M) in >= 5 % of cap_on
 # paths whose uncommitted changes refuse a registered run: all code producing the numbers (the runner, this analytics
 # module and its imports s17_slot_stops, sample_pace, setup_passport, demo_shadow, course_s14_ema; scripts
 # demo_vs_backtest, common_helpers), the tests and the card with the registration
-GUARDED = ("src/", "scripts/", "tests/test_s3_blocked_signals.py", "docs/ideas/IDEA-20261030-demo-setups-depth.md")
+GUARDED = (
+    "src/",
+    "scripts/",
+    "tests/test_s3_blocked_signals.py",
+    "docs/ideas/IDEA-20261030-demo-setups-depth.md",
+    "pyproject.toml",  # the numpy version moves the bootstrap CI (review B, 29.12)
+    "uv.lock",
+)
 LINES: list[str] = []
 OUT: Any = None  # the --out file, written line by line
 OUT_SPEC: tuple[Path, str] | None = None  # (path, mode) of --out, opened by the first emit
@@ -327,13 +337,15 @@ def stage_count(a: argparse.Namespace) -> None:
         f"циклів рядків рішень усього {len(end)}; циклів з ключами n_stop {len({of[k.best.ts] for k in stopped})} (з усіх рядків рішень), "
         f"{len({old_of[k.link_id] for k in stopped})} (лише з best ключів)"
     )
-    h, hp, n_pool = sb.hold_times(st["hold"], 0.5, MIN_N)
-    emit(
-        f"H p50 (дні; інтервалів {n_pool}): загальна {hp / DAY_MS:.2f}; "
-        + ", ".join(
-            f"{s} {h[s] / DAY_MS:.2f} (n {len(st['hold'][s])}{'' if len(st['hold'][s]) >= MIN_N else ' < 10: загальна'})" for s in sorted(h)
+    for p, name in ((0.5, "H p50 (чутливість)"), ("mean", "H середнє (основна, закон Літтла)")):
+        h, hp, n_pool = sb.hold_times(st["hold"], p, MIN_N)
+        emit(
+            f"{name} (дні; інтервалів {n_pool}): загальна {hp / DAY_MS:.2f}; "
+            + ", ".join(
+                f"{s} {h[s] / DAY_MS:.2f} (n {len(st['hold'][s])}{'' if len(st['hold'][s]) >= MIN_N else ' < 10: загальна'})"
+                for s in sorted(h)
+            )
         )
-    )
     emit(f"час {time.time() - t0:.1f} с, peak RSS {cmn.rss_mb():.0f} MB")
 
 
@@ -376,10 +388,20 @@ def share(name: str, flags: list[float], days: list[str], weeks: list[str]) -> d
     return {"m": r["m"], "lo": r["lo"], "hi": r["hi"], "wlo": w["lo"], "whi": w["hi"]}
 
 
-def band(q: dict[str, float]) -> str:
-    v = "✓" if q["m"] < BANDS[0] else ("≈" if q["m"] < BANDS[1] else "✗")
-    edge = any(lo < b <= hi for b in BANDS for lo, hi in ((q["lo"], q["hi"]), (q["wlo"], q["whi"])))
-    return v + (" (на межі)" if edge else "")
+def band_of(m: float) -> str:
+    return "✓" if m < BANDS[0] else ("≈" if m < BANDS[1] else "✗")
+
+
+def band(q: dict[str, float], q_median: dict[str, float] | None = None) -> str:
+    """Band of the point q (H = mean); «на межі» if a threshold lies in either CI; «на межі (H)» if the point q at
+    H = median falls in another band (registered after review B, 29.12)."""
+    v = band_of(q["m"])
+    tags = []
+    if any(lo < b <= hi for b in BANDS for lo, hi in ((q["lo"], q["hi"]), (q["wlo"], q["whi"]))):
+        tags.append("на межі")
+    if q_median is not None and band_of(q_median["m"]) != v:
+        tags.append(f"на межі (H): при H = p50 {band_of(q_median['m'])}")
+    return v + (f" ({'; '.join(tags)})" if tags else "")
 
 
 def r_line(name: str, rows: list[demo_shadow.ShadowRow]) -> None:
@@ -417,26 +439,32 @@ def stage_run(a: argparse.Namespace) -> None:
     unm = counts["unmatched"]
     stop = {k.link_id for k in stopped_keys(main, st)}
     emit("## Час утримання H (мс → дні; інтервал займання від sent до закриття, сетапи ≠ S3, старт у вікні, закриті до CUTOFF)")
-    hq: dict[float, tuple[dict[str, int], int, int]] = {p: sb.hold_times(st["hold"], p, MIN_N) for p in (0.25, 0.5, 0.75)}
-    h50, hp50, n_pool = hq[0.5]
+    # registered H = the per-setup mean (Little's law, review B 29.12); quantiles are sensitivity only
+    hq: dict[float | str, tuple[dict[str, int], int, int]] = {p: sb.hold_times(st["hold"], p, MIN_N) for p in ("mean", 0.25, 0.5, 0.75)}
+    hm, hpm, n_pool = hq["mean"]
+
+    def at(p: float | str, s: str) -> float:
+        return hq[p][0].get(s, hq[p][1]) / DAY_MS
+
     for s in sorted(set(st["hold"]) | {d["setup"][k.link_id] for k in elig}):
         n_s = len(st["hold"].get(s, []))
         emit(
-            f"H {s}: n {n_s}, p25 / p50 / p75 {hq[0.25][0].get(s, hq[0.25][1]) / DAY_MS:.2f} / {h50.get(s, hp50) / DAY_MS:.2f} / "
-            f"{hq[0.75][0].get(s, hq[0.75][1]) / DAY_MS:.2f} дня{'' if n_s >= MIN_N else ' (< 10: загальна)'}"
+            f"H {s}: n {n_s}, середнє {at('mean', s):.2f}; p25 / p50 / p75 {at(0.25, s):.2f} / {at(0.5, s):.2f} / {at(0.75, s):.2f} дня"
+            f"{'' if n_s >= MIN_N else ' (< 10: загальна)'}"
         )
     fl = [x for v in st["hold_filled"].values() for x in v]
     emit(
-        f"H загальна: n {n_pool}, p25 / p50 / p75 {hq[0.25][1] / DAY_MS:.2f} / {hp50 / DAY_MS:.2f} / {hq[0.75][1] / DAY_MS:.2f} дня; "
-        f"довідково заповнені closed (opened → closed): n {len(fl)}, медіана {sb.quantile(fl, 0.5) / DAY_MS if fl else float('nan'):.2f} дня"
+        f"H загальна: n {n_pool}, середнє {hpm / DAY_MS:.2f}; p25 / p50 / p75 {hq[0.25][1] / DAY_MS:.2f} / {hq[0.5][1] / DAY_MS:.2f} / "
+        f"{hq[0.75][1] / DAY_MS:.2f} дня; довідково заповнені closed (opened → closed): n {len(fl)}, "
+        f"медіана {sb.quantile(fl, 0.5) / DAY_MS if fl else float('nan'):.2f} дня"
     )
     cfr = {p: counterfactual(main, st, d, False, h, hp) for p, (h, hp, _) in hq.items()}
-    cfw = counterfactual(main, st, d, True, h50, hp50)
-    cf = cfr[0.5]["seq"]
+    cfw = counterfactual(main, st, d, True, hm, hpm)
+    cf = cfr["mean"]["seq"]
     emit(
-        f"n_elig {len(elig)}; n_stop {len(stop)}; n_cf {len(cf)} (послідовний, H = p50); n_cf без переносу (верхня оцінка) {len(cfr[0.5]['one'])}; "
-        f"n_cf широкий {len(cfw['seq'])} (без переносу {len(cfw['one'])}); циклів зі зупиненими: {cfr[0.5]['n_cyc']} (усі рядки рішень), "
-        f"{cfr[0.5]['n_cyc_best']} (лише best ключів)"
+        f"n_elig {len(elig)}; n_stop {len(stop)}; n_cf {len(cf)} (послідовний, H = середнє); "
+        f"n_cf без переносу (верхня оцінка) {len(cfr['mean']['one'])}; n_cf широкий {len(cfw['seq'])} (без переносу {len(cfw['one'])}); "
+        f"циклів зі зупиненими: {cfr['mean']['n_cyc']} (усі рядки рішень), {cfr['mean']['n_cyc_best']} (лише best ключів)"
     )
     pos_keys = [k for k in main.values() if k.cls == "cap_only" and "positions_max" in k.cats]
     unread = sum(1 for k in pos_keys if k.best is not None and sb.positions_text(k.best.violations) is None)
@@ -455,10 +483,12 @@ def stage_run(a: argparse.Namespace) -> None:
     emit("## Частки (основне — q послідовного контрфакту)")
     q = share("q = n_cf / n_elig", [1.0 if k.link_id in cf else 0.0 for k in elig], days, wks)
     share("s = n_stop / n_elig", [1.0 if k.link_id in stop else 0.0 for k in elig], days, wks)
-    share("q без переносу (один крок, верхня оцінка)", [1.0 if k.link_id in cfr[0.5]["one"] else 0.0 for k in elig], days, wks)
-    for p in (0.25, 0.75):
-        share(f"q при H = p{int(p * 100)} (чутливість)", [1.0 if k.link_id in cfr[p]["seq"] else 0.0 for k in elig], days, wks)
-    share("q широкий (cap_wide, day_caps; H = p50)", [1.0 if k.link_id in cfw["seq"] else 0.0 for k in elig], days, wks)
+    share("q без переносу (один крок, верхня оцінка)", [1.0 if k.link_id in cfr["mean"]["one"] else 0.0 for k in elig], days, wks)
+    q_med: dict[str, float] = {}
+    for p in (0.25, 0.5, 0.75):
+        r = share(f"q при H = p{int(p * 100)} (чутливість)", [1.0 if k.link_id in cfr[p]["seq"] else 0.0 for k in elig], days, wks)
+        q_med = r if p == 0.5 else q_med
+    share("q широкий (cap_wide, day_caps; H = середнє)", [1.0 if k.link_id in cfw["seq"] else 0.0 for k in elig], days, wks)
     s28 = {k.link_id for k in elig if d["setup"][k.link_id] == "S28" and k.best is not None and k.best.score == 1}
     el2 = [k for k in elig if k.link_id not in s28]
     emit(
@@ -488,7 +518,7 @@ def stage_run(a: argparse.Namespace) -> None:
         f"◯-умови: n_elig {len(elig)} (< 10: {len(elig) < MIN_N}); unmatched {unm} / {len(main)}; N не читається {unread} / {len(pos_keys)}; "
         f"N − відкриті < 0: {neg} / {n_read}; N < M: {below} / {n_read}; інтервалів для H {n_pool}"
     )
-    emit(f"ВЕРДИКТ за q: {'◯ (' + ', '.join(o_reasons) + ')' if o_reasons else band(q)}")
+    emit(f"ВЕРДИКТ за q: {'◯ (' + ', '.join(o_reasons) + ')' if o_reasons else band(q, q_med)}")
     weeks = (CUTOFF - W0) / (7 * DAY_MS)
     lo, hi = poisson_ci(len(cf))
     emit(f"темп n_cf {len(cf) / weeks:.2f} / тиждень [{lo / weeks:.2f}; {hi / weeks:.2f}] за {weeks:.1f} тижня")
@@ -497,7 +527,7 @@ def stage_run(a: argparse.Namespace) -> None:
         ks = [k for k in elig if d["setup"][k.link_id] == s]
         emit(
             f"{s}: {len(ks)} / {sum(k.link_id in stop for k in ks)} / {sum(k.link_id in cf for k in ks)} / "
-            f"{sum(k.link_id in cfr[0.5]['one'] for k in ks)} / {sum(k.link_id in cfw['seq'] for k in ks)} / "
+            f"{sum(k.link_id in cfr['mean']['one'] for k in ks)} / {sum(k.link_id in cfw['seq'] for k in ks)} / "
             f"{sum(k.cls == 'same_coin' for k in ks)} / {sum('own_slots' in k.cats for k in ks)}"
         )
     emit("## За періодом (описово; межа ліміту 15 → 25)")
@@ -530,7 +560,7 @@ def stage_run(a: argparse.Namespace) -> None:
 
     r_line("n_stop", pick(stop))
     r_line("n_cf", pick(cf))
-    r_line("n_cf без переносу", pick(cfr[0.5]["one"]))
+    r_line("n_cf без переносу", pick(cfr["mean"]["one"]))
     r_line("n_cf широкий", pick(cfw["seq"]))
     taken = [r for r in rows if r.group == "taken" and r.setup != "S3" and W0 <= r.decided_ts < CUTOFF and r.link_id in main]
     r_line("еталон taken (ті самі сетапи)", taken)

@@ -2064,6 +2064,7 @@ class Store:
 
     BOOK_WALL_OPEN_COLUMNS = (
         "venue", "symbol", "ts", "side", "price", "open_ms", "size_open", "size_max", "size_now", "threshold", "dist_now", "gaps",
+        "state_ms",
     )  # fmt: skip
 
     async def insert_book_minutes(
@@ -2072,7 +2073,7 @@ class Store:
         """Minute depth rows into ``book_depth_minute`` and the open walls of the same book states into ``book_wall_open``,
         in ONE transaction, so no process (a restart after a kill) ever sees one without the other (critic review
         2026-12-29, blocker 1: two commits let a restart inside the minute mix two book states). Returns (depth rows
-        given, the snapshot's error or None).
+        given, the snapshot's error or None). A snapshot row without ``state_ms`` stores NULL there.
 
         A minute already stored (the collector restarted inside it) keeps its first book state and adds the new row's
         ``gaps`` and ``short_walls``: replacing it lost the counts of the earlier stretch (critic bench 06.12; the walls
@@ -2097,7 +2098,7 @@ class Store:
                 try:
                     await conn.executemany(
                         "INSERT OR IGNORE INTO book_wall_open (venue, symbol, ts, side, price, open_ms, size_open, size_max,"
-                        " size_now, threshold, dist_now, gaps) SELECT ?,?,?,?,?,?,?,?,?,?,?,?"
+                        " size_now, threshold, dist_now, gaps, state_ms) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?"
                         " WHERE NOT EXISTS (SELECT 1 FROM book_depth_minute WHERE venue = ? AND symbol = ? AND ts = ?)",
                         payload,
                     )

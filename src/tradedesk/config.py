@@ -72,6 +72,9 @@ class Settings:
     collect_book_walls_symbols: str = "BTCUSDT,ETHUSDT"  # bases need a coin minimum in analytics.book_walls.MIN_QTY
     collect_book_walls_window_seconds: int = 900
     collect_book_walls_restart_seconds: int = 2
+    # Days of the minute open-walls snapshot (table book_wall_open, ~2-8 MB a day) kept by the retention sweep, by ts;
+    # 0 = never pruned (item 635 of the standing card). Closed walls and depth rows are not touched.
+    retention_book_wall_open_days: int = 0
     # Historical OHLCV collector
     collect_ohlcv_hist_enabled: bool = False
     collect_ohlcv_hist_markets: str = ""  # "venue:symbol:timeframe,..."
@@ -249,6 +252,7 @@ class Settings:
             collect_book_walls_symbols=os.environ.get("TRADEDESK_COLLECT_BOOK_WALLS_SYMBOLS", "BTCUSDT,ETHUSDT"),
             collect_book_walls_window_seconds=int(_float("TRADEDESK_COLLECT_BOOK_WALLS_WINDOW_SECONDS", 900)),
             collect_book_walls_restart_seconds=int(_float("TRADEDESK_COLLECT_BOOK_WALLS_RESTART_SECONDS", 2)),
+            retention_book_wall_open_days=int(_float("TRADEDESK_RETENTION_BOOK_WALL_OPEN_DAYS", 0)),
             collect_ohlcv_hist_enabled=os.environ.get("TRADEDESK_COLLECT_OHLCV_HIST_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_ohlcv_hist_markets=os.environ.get("TRADEDESK_COLLECT_OHLCV_HIST_MARKETS", ""),
             collect_ohlcv_hist_seconds=int(_float("TRADEDESK_COLLECT_OHLCV_HIST_SECONDS", 3600)),

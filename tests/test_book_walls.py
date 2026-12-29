@@ -22,7 +22,7 @@ from tradedesk.analytics import book_walls as bw
 from tradedesk.analytics.book_walls import Book, DiffSequencer, WallTracker
 from tradedesk.collector.bad_rows import count_bad_rows
 from tradedesk.collector.book_walls import BookWallsJob, open_wall_rows
-from tradedesk.collector.scheduler import build_default_scheduler
+from tradedesk.collector.scheduler import _retention_sweep, build_default_scheduler
 from tradedesk.config import Settings
 from tradedesk.core.envelope import Evidence, Fetched
 from tradedesk.core.errors import ProviderError
@@ -1371,6 +1371,30 @@ async def test_migration_50_adds_book_wall_open_to_a_v49_store(tmp_path):
         assert "WITHOUT ROWID" in (await cur.fetchone())[0]
     finally:
         await s.aclose()
+
+
+async def test_open_walls_retention_is_off_by_default_and_prunes_by_ts_when_set(state, tmp_path, monkeypatch):
+    # item 635: TRADEDESK_RETENTION_BOOK_WALL_OPEN_DAYS, 0 = never pruned; old rows go, fresh rows and depth rows stay.
+    assert Settings().retention_book_wall_open_days == 0 and allowed("TRADEDESK_RETENTION_BOOK_WALL_OPEN_DAYS")
+    monkeypatch.setenv("TRADEDESK_RETENTION_BOOK_WALL_OPEN_DAYS", "30")
+    assert Settings.from_env().retention_book_wall_open_days == 30
+    now = T0 // 1000  # _rt pins rt.now to T0
+    old, edge, fresh = now - 31 * 86_400 - 60, now - 30 * 86_400, now - 60  # edge: exactly at the cutoff, kept (ts < cutoff goes)
+    base = dict.fromkeys(Store.BOOK_WALL_OPEN_COLUMNS, 1.0) | {"venue": "bybit", "symbol": "BTCUSDT", "side": "bid", "gaps": 0}
+    for days, left in ((0, [old, edge, fresh]), (30, [edge, fresh])):
+        sub = tmp_path / f"d{days}"
+        sub.mkdir()
+        rt = await _rt(state, sub, retention_book_wall_open_days=days)
+        try:
+            depth = {"venue": "bybit", "symbol": "BTCUSDT", "ts": old, "mid": 100.0, "spread": 0.001}
+            assert await rt.store.insert_book_minutes([], [base | {"ts": ts} for ts in (old, edge, fresh)]) == (0, None)
+            assert await rt.store.insert_book_minutes([depth], []) == (1, None)
+            deleted = await _retention_sweep(rt)
+            assert sorted({r["ts"] for r in await _open_rows(rt)}) == left
+            assert deleted == 3 - len(left)
+            assert [d["ts"] for d in await rt.store.book_depth_rows()] == [old]  # depth rows are not pruned
+        finally:
+            await rt.aclose()
 
 
 async def test_job_run_fails_when_the_book_stream_is_down(state, tmp_path, monkeypatch):

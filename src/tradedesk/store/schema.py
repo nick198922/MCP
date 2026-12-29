@@ -1253,7 +1253,8 @@ MIGRATIONS: dict[int, list[str]] = {
         # (ii) any minute before this migration (the table starts at the first minute after the deploy); (iii) the
         # deploy minute, when the old code had already written its depth row and the new process started inside that
         # minute (skipped as a stored minute). (ii) and (iii) give no job error. Walls open when the process stops stay
-        # here as of the last minute row. Forward-only, not pruned.
+        # here as of the last minute row. Forward-only. TRADEDESK_RETENTION_BOOK_WALL_OPEN_DAYS prunes by ts (item 635),
+        # 0 = never pruned (default); the DELETE scans the table (no index leads with ts), once per retention sweep.
         """
         CREATE TABLE IF NOT EXISTS book_wall_open (
             venue TEXT NOT NULL,                   -- as book_wall_event: 'binanceusdm' | 'bybit' | 'binance' | 'coinbase'

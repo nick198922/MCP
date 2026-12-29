@@ -875,6 +875,7 @@ async def _retention_sweep(rt: "Runtime") -> int:
         ("coinalyze_history", s.retention_coinalyze_history_days),
         ("tradfi_spread", s.retention_tradfi_spread_days),
         ("margin_borrow_snapshot", s.retention_margin_borrow_days),
+        ("book_wall_open", s.retention_book_wall_open_days),
     )
     for table, days in pairs:
         if days <= 0:

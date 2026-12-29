@@ -7,13 +7,13 @@
 #
 # Defaults: SRC=/data/tradedesk.sqlite, DEST_DIR=/data/backups.
 # A YYYY-MM-DD timestamp is appended to the filename; the script keeps the last
-# BACKUP_KEEP_DAYS files (default 30).
+# BACKUP_KEEP_DAYS + 1 files (default 13: 14 daily copies; owner 2026-12-29, restic keeps its own 14 daily).
 
 set -euo pipefail
 
 SRC="${1:-/data/tradedesk.sqlite}"
 DEST_DIR="${2:-/data/backups}"
-KEEP="${BACKUP_KEEP_DAYS:-30}"
+KEEP="${BACKUP_KEEP_DAYS:-13}"
 
 if [ ! -f "$SRC" ]; then
   echo "backup: source $SRC not found" >&2

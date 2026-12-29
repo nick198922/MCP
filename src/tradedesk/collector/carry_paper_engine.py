@@ -83,6 +83,9 @@ PARAMS = {"A": PARAMS_A, "B": PARAMS_B}
 # stays the same. The collector setting ``paper_carry_a_entries_enabled`` (default off) re-opens A's entries.
 ENTRIES_STOPPED = {
     "A": "kill criterion (b): actual leg-side costs 2.27x modelled (threshold 1.5), owner decision 2026-11-11",
+    # B: the same criterion on its 90+ sides (1.51 on 26.11, 1.66 on 29.12; excess on the Bybit leg), owner decision
+    # 2026-12-29 (Q-20261126-2, answer 1). No setting re-opens B: a new registration would.
+    "B": "kill criterion (b): actual leg-side costs 1.66x modelled (threshold 1.5), owner decision 2026-12-29",
 }
 
 

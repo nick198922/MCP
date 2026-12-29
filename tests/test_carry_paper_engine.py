@@ -849,11 +849,13 @@ def test_registered_variants():
     assert PARAMS_A.tag == "cc-paper" and PARAMS_B.tag == "pp-paper"
 
 
-def test_entry_stop_switch_stops_a_only():
-    # Kill criterion (b), owner decision 2026-11-11: A opens nothing new unless the setting re-opens it; B is never stopped.
+def test_entry_stop_switch_stops_a_and_b():
+    # Kill criterion (b): A stopped by the owner 2026-11-11 (the setting re-opens it), B 2026-12-29 (Q-20261126-2; no
+    # setting re-opens B).
     assert entry_stop_reason("A") == ENTRIES_STOPPED["A"] and "(b)" in ENTRIES_STOPPED["A"]
     assert entry_stop_reason("A", a_entries_enabled=True) is None
-    assert entry_stop_reason("B") is None and entry_stop_reason("B", a_entries_enabled=True) is None
+    assert entry_stop_reason("B") == ENTRIES_STOPPED["B"] and "(b)" in ENTRIES_STOPPED["B"]
+    assert entry_stop_reason("B", a_entries_enabled=True) == ENTRIES_STOPPED["B"]
     assert "entries" not in repr(PARAMS_A)  # not a registered parameter: the params hash of the record is unchanged
 
 
@@ -961,7 +963,7 @@ async def test_scheduler_job_stops_a_entries_and_leaves_b_alone(monkeypatch):
             now=lambda: datetime(2026, 11, 11, tzinfo=UTC),
         )
         assert await scheduler._paper_carry(rt) == 2  # type: ignore[arg-type]
-        assert seen == {"A": want_a, "B": None}
+        assert seen == {"A": want_a, "B": ENTRIES_STOPPED["B"]}
 
 
 def test_a_entries_setting_defaults_off(monkeypatch):

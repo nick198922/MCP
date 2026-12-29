@@ -26,12 +26,12 @@ from typing import Any
 
 import numpy as np
 import verify_nyse_open_absorption as noa
+from _metrics_lag import MetricsLags
 from common_helpers import rss_mb, write_json
 
 from tradedesk.analytics import nyse_dump as nd
 from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci, cluster_bootstrap_p, holm, without_top_days
 from tradedesk.analytics.nyse_open_absorption import split_days
-from tradedesk.analytics.oi_flush import archive_obs_times
 from tradedesk.analytics.tradfi_offhours import et_ms
 from tradedesk.core.errors import ProviderError
 
@@ -136,19 +136,27 @@ def depth_at(sym: str, ms: int) -> float | None:
     return x["v"][(t.hour * 60 + t.minute) // 5] if x else None
 
 
-_oi: dict[tuple[str, str], Any] = {}
+_oi: dict[tuple[str, str], list[tuple[int, float]]] = {}
+LAGS = MetricsLags()  # stamp lag of every OI file read; count() and report() print its lines
 
 
-def oi_change(sym: str, t0: int, t1: int) -> float | None:
-    """Relative change of open interest (coins) from the last reading before t0 to the last one before t1."""
-    key = (sym, f"{datetime.fromtimestamp(t0 / 1000, UTC):%Y-%m-%d}")
+def oi_change(z: Sym, t0: int, t1: int) -> float | None:
+    """Relative change of open interest (coins) from the last reading before t0 to the last one before t1. The day's
+    file is timed by its own stamp lag against ``z``'s 1m closes (``LAGS``); None also for a day with an undecided lag."""
+    day = f"{datetime.fromtimestamp(t0 / 1000, UTC):%Y-%m-%d}"
+    key = (z.name, day)
     if key not in _oi:
         p = CACHE / "oi" / f"{key[0]}_{key[1]}.json"
-        _oi[key] = json.loads(p.read_text()) if p.exists() else []
-    rows = _oi[key]
-    if not rows:
+        rows = json.loads(p.read_text()) if p.exists() else []
+        if rows:
+            i0 = (int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp() * 1000) - T0) // MIN
+            i1 = min(N, i0 + 1440 + 5)  # the day and the first minutes of the next one (its last row's lag)
+            obs = LAGS.times(f"{z.name} {day}", rows, 1, T0 + np.arange(i0, i1, dtype=np.int64) * MIN, z.um[i0:i1, 3])
+            rows = [] if obs is None else list(zip(obs.tolist(), [r[1] for r in rows], strict=True))  # undecided: no OI
+        _oi[key] = rows
+    seen = _oi[key]
+    if not seen:
         return None
-    seen = list(zip(archive_obs_times([r[0] for r in rows]), [r[1] for r in rows], strict=True))
     a, b = ([v for t, v in seen if x - 900_000 <= t < x and v > 0] for x in (t0, t1))
     return b[-1] / a[-1] - 1 if a and b else None
 
@@ -159,7 +167,7 @@ def features(z: Sym, i: int, d: nd.Day, e: nd.Entry) -> dict[str, Any]:
     net5 = float((2 * a[e.sig - 4 : e.sig + 1, 5] - a[e.sig - 4 : e.sig + 1, 4]).sum())
     sp = z.net[i : i + EXIT]
     ask = depth_at(z.name, T0 + (i + e.sig + 1) * MIN)
-    oi = oi_change(z.name, T0 + (i + 30) * MIN, T0 + (i + e.sig + 1) * MIN)
+    oi = oi_change(z, T0 + (i + 30) * MIN, T0 + (i + e.sig + 1) * MIN)
     b = z.um[max(0, i + 30 - 1440) : i + 30]
     mid = (np.nanmax(b[:, 1]) + np.nanmin(b[:, 2])) / 2
     px = e.side * e.fill
@@ -215,7 +223,7 @@ async def fetch_oi() -> None:
             except ProviderError as e:
                 bad.append(f"{s} {d} {e.reason}")
                 return
-            write_json(p, [[int(r[0]), r[1]] for r in rows])
+            write_json(p, [[int(r[0]), r[1], r[2]] for r in rows])  # create_ms, OI, OI value (times the file)
 
     try:
         await asyncio.gather(*[one(*j) for j in jobs])
@@ -253,6 +261,7 @@ def count() -> None:
     print("   share of signs >= 2/3", Counter(str(np.array(sign_share(x)) >= 2 / 3) if sign_share(x) is not None else None for x in f))
     for k in SIGNS:
         print("  ", k, Counter(x[k] for x in f))
+    print("\n".join(LAGS.lines()))
 
 
 Row = dict[str, Any]
@@ -301,6 +310,7 @@ def diff(a: list[Row], b: list[Row], key: str = "net", n: int = 10_000) -> tuple
 def report() -> None:
     syms = {s: Sym.load(s) for s in SYMS}
     raw = {sh: [x for z in syms.values() for x in entries(z, sh)[0]] for sh in SHIFTS}
+    print("\n".join(LAGS.lines()))  # the sign "oi" rests on these times
     res = {sh: [outcome(x) for x in raw[sh]] for sh in SHIFTS}
     nyse, plac = res[0], [x for sh in SHIFTS[1:] for x in res[sh]]
     h1 = [x for x in nyse if x["h"] == "H1"]

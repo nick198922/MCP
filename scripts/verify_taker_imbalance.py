@@ -2,7 +2,7 @@
 
 Stages (``python scripts/verify_taker_imbalance.py <stage>``):
     universe     fixed universe from cached klines (volume and coverage only, no returns) -> universe.json
-    fetch        archive ``metrics`` daily files of the universe -> compact per-file JSON cache (taker ratio only)
+    fetch        archive ``metrics`` daily files of the universe -> compact per-file JSON cache (taker ratio, OI)
     semantics    BTCUSDT metrics taker ratio vs 1m kline taker volumes, 2024-03-02..05 and 2026-09-20 (no returns)
     stage0       coverage by quarter and coin, power gates G1-G3, leak detector (no forward returns)
     full         registered run (H1-H3, placebo, baskets, controls, permutation, IS/OOS, by year) -> --out
@@ -31,9 +31,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common_helpers as cmn  # noqa: E402  (scripts/common_helpers.py)
 import verify_liquidation_flush as vlf  # noqa: E402  (per-file JSON Fetcher)
+from _metrics_lag import MetricsLags  # noqa: E402  (per-file stamp lag of the metrics cache)
 
 from tradedesk.analytics import taker_imbalance as ta  # noqa: E402
-from tradedesk.analytics.oi_flush import SEMANTICS_SWITCH_MS, archive_obs_times  # noqa: E402
+from tradedesk.analytics.oi_flush import SEMANTICS_SWITCH_MS  # noqa: E402
 from tradedesk.analytics.per_asset import heterogeneity, permutation_q, persistence  # noqa: E402
 from tradedesk.analytics.xs_factors import ic_products, rank_ic, without_top  # noqa: E402
 from tradedesk.server import build_server  # noqa: E402
@@ -103,8 +104,9 @@ def stage_universe(cache: Path) -> None:
 
 
 def compact(rows: list[list[float]]) -> dict[str, Any]:
-    """Keep only create_time and sum_taker_long_short_vol_ratio (index 6); NaN -> None."""
-    out = [[int(r[0]), (None if r[6] != r[6] else r[6])] for r in rows]
+    """Keep create_time, sum_taker_long_short_vol_ratio (index 6) and OI, OI value (indexes 1, 2: they time the file,
+    ``_metrics_lag``); NaN -> None."""
+    out = [[int(r[0]), *(None if r[j] != r[j] else r[j] for j in (6, 1, 2))] for r in rows]
     return {"n_rows": len(rows), "rows": out}
 
 
@@ -204,24 +206,32 @@ BLOCK = 12  # 4 days of 8h windows
 SPLIT = int(datetime(2024, 6, 1, tzinfo=UTC).timestamp() * 1000)  # registered after stage0 (condition 1)
 
 
-def load_metrics(cache: Path, s: str) -> tuple[np.ndarray, np.ndarray, Counter[str], Counter[str]]:
-    """(obs_ms, ratio) sorted, plus per-quarter counts of finite rows and of days with a file."""
-    ct, rr, fin, nday = [], [], Counter(), Counter()
+def load_metrics(
+    cache: Path, s: str, bar_t: np.ndarray, bar_c: np.ndarray, lags: MetricsLags
+) -> tuple[np.ndarray, np.ndarray, Counter[str], Counter[str]]:
+    """(obs_ms, ratio) sorted by observation time, one row per time, plus per-quarter counts of finite rows and of days
+    with a file. Each daily file is timed by its own stamp lag against the 5m closes ``bar_t`` / ``bar_c`` (``lags``:
+    ``MetricsLags(ta.M5_MS)``; a file with an undecided lag is left out and not counted, and ``lags`` records it and the
+    files cached without OI for the report)."""
+    obs, rr, fin, nday = [], [], Counter(), Counter()
     for p in sorted((cache / "metrics" / s).glob("*.json")):
         v = cmn.read_json(p)
         q = f"{p.stem[:4]}Q{(int(p.stem[5:7]) - 1) // 3 + 1}"
         if not v:
             continue
+        t = lags.times(f"{s} {p.stem}", v["rows"], 2, bar_t, bar_c) if v["rows"] else np.zeros(0, dtype=np.int64)
+        if t is None:
+            continue
         nday[q] += 1
-        for c, r in v["rows"]:
-            ct.append(c)
-            rr.append(np.nan if r is None else r)
-            fin[q] += r is not None
-    c = np.asarray(ct, dtype=np.int64)
+        obs.append(t)
+        rr.append(np.asarray([np.nan if row[1] is None else row[1] for row in v["rows"]], dtype=float))
+        fin[q] += sum(row[1] is not None for row in v["rows"])
+    c = np.concatenate(obs) if obs else np.zeros(0, dtype=np.int64)
+    r = np.concatenate(rr) if rr else np.zeros(0)
     o = np.argsort(c, kind="stable")
-    c, r = c[o], np.asarray(rr, dtype=float)[o]
+    c, r = c[o], r[o]
     keep = np.concatenate([[True], np.diff(c) > 0]) if c.size else np.zeros(0, bool)
-    return archive_obs_times(c[keep]), r[keep], fin, nday
+    return c[keep], r[keep], fin, nday
 
 
 def load_k5m(cache: Path, s: str) -> dict[str, np.ndarray]:
@@ -252,10 +262,10 @@ def gi(t_ms: int | np.ndarray) -> Any:
     return (np.asarray(t_ms) - GRID0) // ta.M5_MS
 
 
-def coin_panel(cache: Path, s: str, ts: np.ndarray, btc_hr: np.ndarray | None) -> dict[str, Any]:
-    obs, ratio, fin, nday = load_metrics(cache, s)
-    imb = ta.imbalance(ratio)
+def coin_panel(cache: Path, s: str, ts: np.ndarray, btc_hr: np.ndarray | None, lags: MetricsLags) -> dict[str, Any]:
     g = load_k5m(cache, s)
+    obs, ratio, fin, nday = load_metrics(cache, s, GRID0 + np.arange(g["c"].size, dtype=np.int64) * ta.M5_MS, g["c"], lags)
+    imb = ta.imbalance(ratio)
     # quote volume of the 5m kline covering each metrics row's interval [obs - 5m, obs)
     j = gi(obs - ta.M5_MS)
     w = np.full(obs.size, np.nan)
@@ -329,16 +339,30 @@ def build_panel(cache: Path, uni: list[str]) -> dict[str, Any]:
     mats: dict[str, Any] = {k: np.full((ts.size, len(uni)), np.nan) for k in keys}
     mats["bars"] = np.full((ts.size, len(uni), 8), np.nan)
     cov: dict[str, Any] = {}
+    lags = MetricsLags(ta.M5_MS)
     for j, s in enumerate(uni):
-        cp = coin_panel(cache, s, ts, btc_hr)
+        cp = coin_panel(cache, s, ts, btc_hr, lags)
         for k in keys:
             mats[k][:, j] = cp[k]
         mats["bars"][:, j, :] = cp["bars"]
         cov[s] = {q: [cp["fin"][q], cp["nday"][q]] for q in sorted(cp["nday"])}
         print(f"  panel {j + 1}/{len(uni)} {s} {time.time() - t0:.0f}s {rss()}", flush=True)
-    meta = {"uni": uni, "cov": cov}
+    meta = {"uni": uni, "cov": cov, "stamp_lag": lags.summary()}
     np.savez(p, ts=ts, btc_r8=btc["r8"], btc_r4=btc["r4"], btc_r12=btc["r12"], btc_f=btc_f, meta_json=json.dumps(meta), **mats)
     return build_panel(cache, uni)
+
+
+OLD_PANEL = (
+    "WARNING stamp lag: the panel was built before per-file stamp lags (2026-12-29): every metrics file is timed by "
+    "the first-version rule, 5 min late on a reissued file; delete the panel_*.npz to rebuild"
+)
+
+
+def stamp_lag_note(P: dict[str, Any]) -> dict[str, Any]:
+    """The panel's stamp-lag record (a warning for a panel built before it existed), printed for the report."""
+    note = P["meta"].get("stamp_lag") or {"warning": OLD_PANEL}
+    print(f"stamp lag: measured {note.get('measured_min', {})}" + (f"\n{note['warning']}" if note["warning"] else ""), flush=True)
+    return note
 
 
 def mean_ic(sig: np.ndarray, ret: np.ndarray, rows: np.ndarray | None = None) -> np.ndarray:
@@ -423,6 +447,7 @@ def stage0(cache: Path, uni: list[str], out: Path) -> None:
         "leak_detector_mean_ic": leak,
         "leak_by_regime": by_regime,
         "coverage_by_quarter": qtab,
+        "stamp_lag": stamp_lag_note(P),
     }
     out.write_text(json.dumps(res, indent=1))
     print(json.dumps({k: v for k, v in res.items() if k != "coverage_by_quarter"}, indent=1))
@@ -478,7 +503,7 @@ def full(cache: Path, uni: list[str], out: Path, n_perm: int) -> None:
     P = build_panel(cache, uni)
     ts = P["ts"]
     R8 = P["r8"] - P["beta"] * P["btc_r8"][:, None]
-    res: dict[str, Any] = {"split": "2024-06-01", "n_windows": int(ts.size)}
+    res: dict[str, Any] = {"split": "2024-06-01", "n_windows": int(ts.size), "stamp_lag": stamp_lag_note(P)}
     t0 = time.time()
     ic = mean_ic(P["S"], R8)
     res["H1"] = ic_summary(ic, ts)

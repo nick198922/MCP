@@ -14,7 +14,8 @@ sha256 of the frozen sample against the registered one, exits every entry with `
 placebo, Holm and the labelled secondary checks.
 
 Inputs: 5m klines (OHLC, volume) of ``nyse_open_absorption/k5m`` (read only); taker-buy 5m klines
-(``rt.binance_vision.um_klines_taker_monthly``), ``metrics`` (``um_metrics_ratios_daily``: count_long_short_ratio) and
+(``rt.binance_vision.um_klines_taker_monthly``), ``metrics`` (``um_metrics_ratios_daily``: count_long_short_ratio, plus
+OI and OI value to time each daily file by its own stamp lag, ``_metrics_lag``) and
 ``bookDepth`` (``um_book_depth_daily``) of data.binance.vision, compacted per symbol-month under --cache-dir.
 No keys, no orders.
 """
@@ -38,6 +39,7 @@ from typing import Any
 import numpy as np
 import verify_nyse_open_absorption as noa
 import verify_session_stop_hunt as ssh
+from _metrics_lag import MetricsLags
 from common_helpers import needs_fetch, read_json, rss_mb, write_json
 from verify_session_stop_hunt import RHO, emit, fmt_ci
 
@@ -45,7 +47,6 @@ from tradedesk.analytics import savage_confluence as sc
 from tradedesk.analytics.bcx1_leader import icc_oneway
 from tradedesk.analytics.liquidation_flush import cluster_bootstrap_ci, cluster_bootstrap_p, holm, without_top_days
 from tradedesk.analytics.nyse_open_absorption import find_entry, manage, nyse_clock, split_days
-from tradedesk.analytics.oi_flush import archive_obs_times
 from tradedesk.analytics.per_asset import heterogeneity, permutation_q, permute_within
 from tradedesk.analytics.session_stop_hunt import design_effect
 from tradedesk.analytics.stop_management import cochran_q
@@ -58,6 +59,7 @@ LEVELS = ("poc", "edge")  # registered sample first; "edge" is the secondary sam
 SD_R = 1.2  # conservative: the card says ~1.1, the 07.12 report measured SD(R net) 1.08 on the edge variant
 MDE_GATE = 0.15  # the H1 slope threshold of the card
 CLSR = 5  # index of count_long_short_ratio in parse_metrics_ratios_zip rows
+OI, OI_CACHED = 1, 2  # sum_open_interest (value follows) in parse_metrics_ratios_zip rows / in the cached rows
 FACTORS = ("a1", "a2", "a3")
 
 
@@ -110,7 +112,8 @@ async def fetch(cache: Path, limit: int | None) -> None:
     def metrics_job(s: str, d: date) -> Any:
         async def go() -> Any:
             rows = (await bv.um_metrics_ratios_daily(s, d.isoformat())).data
-            return [[int(r[0]), None if r[CLSR] != r[CLSR] else r[CLSR]] for r in rows]
+            # create_ms, count_long_short_ratio, OI, OI value (the last two time the file: _metrics_lag)
+            return [[int(r[0]), *(None if r[j] != r[j] else r[j] for j in (CLSR, OI, OI + 1))] for r in rows]
 
         return go
 
@@ -160,18 +163,27 @@ def load_taker(cache: Path, s: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]
     return a[:, 0].astype(np.int64), a[:, 1], a[:, 2]
 
 
-def load_metrics(cache: Path, s: str) -> tuple[np.ndarray, np.ndarray]:
-    rows: list[list[Any]] = []
+def load_metrics(cache: Path, s: str, bar_t: np.ndarray, bar_c: np.ndarray, lags: MetricsLags) -> tuple[np.ndarray, np.ndarray]:
+    """(observation ms, count_long_short_ratio) sorted by observation, one value per time. Each daily file is timed by
+    its own stamp lag against the 5m closes ``bar_t`` / ``bar_c`` (``lags``: ``MetricsLags(sc.BAR_MS)``; a file with an
+    undecided lag is left out, and ``lags`` records it and the files cached without OI for the report)."""
+    known: list[np.ndarray] = []
+    vals: list[np.ndarray] = []
     for m in months(METRICS_FIRST, LAST):
         p = cache / "metrics" / s / f"{m}.json"
         if p.exists():
-            for v in read_json(p).values():
-                rows += v or []
-    rows.sort(key=lambda r: r[0])
-    known = archive_obs_times([r[0] for r in rows])
-    vals = np.asarray([np.nan if r[1] is None else r[1] for r in rows], dtype=float)
-    keep = np.r_[True, np.diff(known) > 0]
-    return known[keep], vals[keep]
+            for d, v in read_json(p).items():
+                obs = lags.times(f"{s} {d}", v, OI_CACHED, bar_t, bar_c) if v else None
+                if obs is not None:
+                    known.append(obs)
+                    vals.append(np.asarray([np.nan if r[1] is None else r[1] for r in v], dtype=float))
+    if not known:
+        return np.zeros(0, dtype=np.int64), np.zeros(0)
+    k, x = np.concatenate(known), np.concatenate(vals)
+    o = np.argsort(k, kind="stable")
+    k, x = k[o], x[o]
+    keep = np.r_[True, np.diff(k) > 0]
+    return k[keep], x[keep]
 
 
 def load_depth(cache: Path, s: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -200,11 +212,12 @@ def load_depth(cache: Path, s: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]
 def stage_sample(cache: Path, noa_cache: Path) -> None:
     rows: list[dict[str, Any]] = []
     tdays, _ = split_days(FIRST, LAST, noa.HOLIDAYS)
+    lags = MetricsLags(sc.BAR_MS)
     for s in SYMS:
         t0 = time.time()
         b, vol, _ = noa.load(noa_cache, s)
         tt, tq_q, tq_b = load_taker(cache, s)
-        mk, mv = load_metrics(cache, s)
+        mk, mv = load_metrics(cache, s, b.t, b.c, lags)
         dk, dv, dw = load_depth(cache, s)
         for d in tdays:
             ck = nyse_clock(d)
@@ -235,6 +248,8 @@ def stage_sample(cache: Path, noa_cache: Path) -> None:
     clean = [{k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in r.items()} for r in rows]
     write_json(cache / "sample.json", {"sha256_keys": sha, "first": FIRST.isoformat(), "last": LAST.isoformat(), "rows": clean})
     emit(f"[sample] {len(rows)} entries, sha256 of keys {sha[:16]}")
+    for line in lags.lines():  # F3 (count_long_short_ratio) rests on these times
+        emit(f"[sample] {line}")
 
 
 # ---------------------------------------------------------------- stage 0

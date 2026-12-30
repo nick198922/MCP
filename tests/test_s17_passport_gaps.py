@@ -74,6 +74,27 @@ def test_fill_after_horizon_window_is_the_whole_horizon() -> None:
     assert (r.base.k, r.base.n, r.holes, r.holes_unfilled, r.long) == (0, 1, 1, 1, 0)
 
 
+def test_window_boundaries_t_in_inclusive_t_in_plus_n_exclusive() -> None:
+    ends = {"AUSDT": T0 + 40 * D}
+    T = table([("AUSDT", T0, None)])
+    m = np.ones(1, dtype=bool)
+    at_in = {"AUSDT": grid(T0, 40 * 24, drop=(0,))}  # hole exactly at t_in: inside the window
+    r = g.gap_table(T, m, at_in, ends, 14, censor=True)
+    assert (r.holes, r.holes_unfilled, r.missing_bars) == (1, 1, 1)
+    at_end = {"AUSDT": grid(T0, 40 * 24, drop=(14 * 24,))}  # hole exactly at t_in + N: outside the window
+    r = g.gap_table(T, m, at_end, ends, 14, censor=True)
+    assert (r.holes, r.missing_bars) == (0, 0)
+    last = {"AUSDT": grid(T0, 40 * 24, drop=(14 * 24 - 1,))}  # last bar before t_in + N: inside
+    r = g.gap_table(T, m, last, ends, 14, censor=True)
+    assert (r.holes, r.missing_bars) == (1, 1)
+    # filled placement: the window ends at t_fill (exclusive)
+    Tf = table([("AUSDT", T0, T0 + 2 * D)])
+    on_fill = {"AUSDT": grid(T0, 40 * 24, drop=(2 * 24,))}
+    assert g.gap_table(Tf, m, on_fill, ends, 14, censor=True).holes == 0
+    before_fill = {"AUSDT": grid(T0, 40 * 24, drop=(2 * 24 - 1,))}
+    assert g.gap_table(Tf, m, before_fill, ends, 14, censor=True).holes == 1
+
+
 def test_no_gaps_share_equals_passport_fill_and_censoring() -> None:
     rng = np.random.default_rng(7)
     syms = ["AUSDT", "BUSDT", "CUSDT"]

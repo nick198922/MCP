@@ -331,9 +331,11 @@ def test_a_venue_switched_off_in_venues_is_not_expected(tmp_path):
 
 
 def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
-    """deploy/features.env as committed (book-walls card item 1b, 2026-12-01): the service runs exactly the Binance USD-M,
-    Bybit and Binance spot book-walls jobs, under their old names and in their old regime (symbols, window, restart,
-    coin minimums), and collector health no longer expects ``book_walls:coinbase``, whose stored rows only age."""
+    """deploy/features.env as committed (book-walls card item 1b, 2026-12-01; OKX and Bybit spot added 2026-12-30 for
+    the aggregated spot depth, savage card item 17): the service runs the Binance USD-M, Bybit and Binance spot
+    book-walls jobs under their old names and in their old regime (symbols, window, restart, coin minimums), plus OKX
+    and Bybit spot at the common minimum, and collector health no longer expects ``book_walls:coinbase``, whose stored
+    rows only age."""
     import dataclasses
 
     from tradedesk.collector.scheduler import build_default_scheduler
@@ -342,7 +344,7 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
     env: dict[str, str] = {}
     features.load(features.DEFAULT_PATH, env)  # the service's own loader; an empty environment overrides nothing
     assert env["TRADEDESK_COLLECT_BOOK_WALLS_ENABLED"] == "1"
-    assert env["TRADEDESK_COLLECT_BOOK_WALLS_VENUES"] == "binance,bybit,binance_spot"
+    assert env["TRADEDESK_COLLECT_BOOK_WALLS_VENUES"] == "binance,bybit,binance_spot,okx_spot,bybit_spot"
     walls_keys = [k for k in env if k.startswith("TRADEDESK_COLLECT_BOOK_WALLS_")]
     assert sorted(walls_keys) == ["TRADEDESK_COLLECT_BOOK_WALLS_ENABLED", "TRADEDESK_COLLECT_BOOK_WALLS_VENUES"]
     for k in [k for k in os.environ if k.startswith("TRADEDESK_COLLECT_BOOK_WALLS_")]:
@@ -353,7 +355,9 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
     walls = {f.name: getattr(s, f.name) for f in dataclasses.fields(s) if f.name.startswith("collect_book_walls_")}
     rt = SimpleNamespace(settings=dataclasses.replace(d, collector_enabled=True, **walls), store=object())
     jobs = [j for j in build_default_scheduler(rt).jobs if j.name.startswith("book_walls")]
-    assert [j.name for j in jobs] == ["book_walls:binance", "book_walls:bybit", "book_walls:binance_spot"]
+    assert [j.name for j in jobs] == [
+        "book_walls:binance", "book_walls:bybit", "book_walls:binance_spot", "book_walls:okx_spot", "book_walls:bybit_spot",
+    ]  # fmt: skip
     same = ("collect_book_walls_symbols", "collect_book_walls_window_seconds", "collect_book_walls_restart_seconds")
     assert [walls[k] for k in same] == [getattr(d, k) for k in same]  # only the venue list changed
     # the coin minimums as calibrated 25.11 (analytics/book_walls MIN_QTY / MIN_QTY_VENUE), pinned as literals
@@ -361,6 +365,8 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
         "book_walls:binance": {"BTCUSDT": 25.0, "ETHUSDT": 750.0},
         "book_walls:bybit": {"BTCUSDT": 25.0, "ETHUSDT": 750.0},
         "book_walls:binance_spot": {"BTCUSDT": 25.0, "ETHUSDT": 375.0},
+        "book_walls:okx_spot": {"BTC-USDT": 25.0, "ETH-USDT": 750.0},
+        "book_walls:bybit_spot": {"BTCUSDT": 25.0, "ETHUSDT": 750.0},
     }
     for j in jobs:
         assert j.period_seconds == d.collect_book_walls_restart_seconds
@@ -368,17 +374,19 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
     # Health reads the same file: Coinbase's old minute rows stop and age, yet no book_walls:coinbase series is named
     switches = script.load_switches()
     assert SPEC["book_walls"] in ch.enabled_specs(switches)
-    assert ch.spec_groups(SPEC["book_walls"], switches) == ("binanceusdm", "bybit", "binance")
+    assert ch.spec_groups(SPEC["book_walls"], switches) == ("binanceusdm", "bybit", "binance", "okx", "bybit_spot")
     db = _fresh_db(tmp_path)
     con = sqlite3.connect(db)
     q = "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, walls_bid, walls_ask, gaps, short_walls) VALUES (?,?,?,1.0,0.0,0,0,0,0)"
-    for venue in ("binanceusdm", "bybit", "binance", "coinbase"):
+    for venue in ("binanceusdm", "bybit", "binance", "coinbase", "okx", "bybit_spot"):
         last = NOW - 2 * D if venue == "coinbase" else NOW - 60
         con.executemany(q, [(venue, "BTCUSDT", ts) for ts in range(NOW - 3 * D, last + 1, 60)])
     con.commit()
     con.close()
     res = {r["label"]: r["status"] for r in script.collect(db, switches, NOW) if r["name"] == "book_walls"}
-    assert res == {"book_walls:binanceusdm": "ok", "book_walls:bybit": "ok", "book_walls:binance": "ok"}
+    assert res == dict.fromkeys(
+        ("book_walls:binanceusdm", "book_walls:bybit", "book_walls:binance", "book_walls:okx", "book_walls:bybit_spot"), "ok"
+    )
 
 
 def test_traders_gap_in_one_venue_is_visible_and_empty_db(tmp_path):

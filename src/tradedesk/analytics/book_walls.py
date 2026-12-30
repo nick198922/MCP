@@ -91,9 +91,9 @@ EVENT_KEYS = (
 
 
 def min_qty_for(symbol: str, venue: str | None = None) -> float | None:
-    """The coin minimum of a USDT- or USD-quoted symbol ('BTCUSDT', Coinbase 'BTC-USD' -> MIN_QTY['BTC']) on collector
-    ``venue`` (``MIN_QTY_VENUE`` first), None for a base without one."""
-    base = symbol.upper().removesuffix("USDT").removesuffix("-USD")
+    """The coin minimum of a USDT- or USD-quoted symbol ('BTCUSDT', Coinbase 'BTC-USD', OKX 'BTC-USDT' ->
+    MIN_QTY['BTC']) on collector ``venue`` (``MIN_QTY_VENUE`` first), None for a base without one."""
+    base = symbol.upper().removesuffix("USDT").removesuffix("-USD").removesuffix("-")
     if base not in MIN_QTY:
         return None
     return MIN_QTY_VENUE.get(venue or "", {}).get(base, MIN_QTY[base])

@@ -29,7 +29,9 @@ path other than ``--db`` = another process, not read), so it is the state at the
 (before schema 50) or without ``state_ms`` (before 51), or an unreachable service, gives ``n/a`` with the reason.
 
 The registered series (``REGISTERED``) and their journal streams (``REGISTERED_STREAMS``) are always reported, so one
-with no row at all shows 0 of the expected minutes / hours instead of dropping out of the output.
+with no row at all shows 0 of the expected minutes / hours instead of dropping out of the output. Any other series or
+stream (a venue added later: ``okx``, ``bybit_spot``, 30.12) is counted from its first row (``start``), not from
+``WALLS_FROM``, so it does not show weeks before it existed as a hole.
 
 (b) Hyperliquid liquidation-magnet recount (IDEA-20261025-hl-whale-liquidation-magnet, period [first HL poll marker,
 +42 days)): the counters the card has the coordinator check ~24 h after the merge (share of ``trader_polls`` markers
@@ -151,14 +153,19 @@ def minute_coverage(ts: Iterable[int], start: int, end: int, top: int = TOP_GAPS
 
 
 def stream_hours(
-    rows: Iterable[tuple[str, int, float, int, int]], start: int, end: int, streams: Iterable[str] = ()
+    rows: Iterable[tuple[str, int, float, int, int]],
+    start: int,
+    end: int,
+    streams: Iterable[str] = (),
+    starts: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per stream, the hourly journal (stream, hour_ts, connected_s, failures, reconnects) over the full hours in
     [start, end): hours expected / with a row, connected share (connected_s capped at 3600 per hour, over all expected
     hours), hours under ``FULL_HOUR_S``, failures, reconnects, and the connected share per UTC day. Every stream in
-    ``streams`` is reported even without a row (0 hours with a row, 0 connected)."""
+    ``streams`` is reported even without a row (0 hours with a row, 0 connected). ``starts``: a later start of a stream
+    (its first hour, for a stream added after ``start``); its hours before that are not expected."""
     h0 = -(-start // HOUR) * HOUR
-    expected = list(range(h0, end - HOUR + 1, HOUR))
+    all_hours = list(range(h0, end - HOUR + 1, HOUR))
     by: dict[str, dict[int, list[float]]] = defaultdict(dict)
     for stream in streams:
         by.setdefault(stream, {})
@@ -171,6 +178,8 @@ def stream_hours(
             cur[2] += int(rec or 0)
     out: dict[str, dict[str, Any]] = {}
     for stream, hours in sorted(by.items()):
+        s0 = (starts or {}).get(stream, h0)
+        expected = [h for h in all_hours if h >= s0]
         day_conn: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
         for h in expected:
             d = day_conn[_day(h)]
@@ -472,11 +481,19 @@ def walls_section(
 ) -> dict[str, Any]:
     start_all, start_eth = _ts(WALLS_FROM), _ts(ETH_SPOT_FROM)
     job_of = {table: job for job, table in VENUE_ID.items()}
-    found = {(str(v), str(s)) for v, s in con.execute("SELECT DISTINCT venue, symbol FROM book_depth_minute")}
+    first_ts = {
+        (str(v), str(s)): int(t) for v, s, t in con.execute("SELECT venue, symbol, MIN(ts) FROM book_depth_minute GROUP BY venue, symbol")
+    }
+    found = set(first_ts)
     out: dict[str, Any] = {"from": WALLS_FROM, "eth_spot_from": ETH_SPOT_FROM, "analysis_at": WALLS_ANALYSIS_AT, "keys": {}}
     dup_groups = dup_extra = 0
     for venue, symbol in sorted(found | REGISTERED):  # a registered series with no row shows 0 / expected
-        start = start_eth if (venue, symbol) == ("binance", "ETHUSDT") else start_all
+        if (venue, symbol) == ("binance", "ETHUSDT"):
+            start = start_eth
+        elif (venue, symbol) in REGISTERED:
+            start = start_all
+        else:  # a venue added later (okx, bybit_spot: 30.12) is counted from its first row, not from WALLS_FROM
+            start = min(max(start_all, first_ts[(venue, symbol)]), now)
         ts = [r[0] for r in con.execute(
             "SELECT ts FROM book_depth_minute WHERE venue = ? AND symbol = ? AND ts >= ? AND ts < ?", (venue, symbol, start, now)
         )]  # fmt: skip
@@ -515,7 +532,12 @@ def walls_section(
         "SELECT stream, hour_ts, connected_s, failures, reconnects FROM book_stream_hour WHERE hour_ts >= ? AND hour_ts < ?",
         (start_all, now),
     ).fetchall()
-    out["streams"] = stream_hours(rows, start_all, now, REGISTERED_STREAMS)
+    stream_first = {
+        str(s): int(h)
+        for s, h in con.execute("SELECT stream, MIN(hour_ts) FROM book_stream_hour GROUP BY stream")
+        if str(s) not in REGISTERED_STREAMS
+    }
+    out["streams"] = stream_hours(rows, start_all, now, REGISTERED_STREAMS, starts=stream_first)
     out["open_vs_depth"] = open_vs_depth(con, found | REGISTERED, now, open_window_min)
     out["book_walls_health"] = walls_health(health, health_as_of, now)
     return out

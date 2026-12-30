@@ -386,13 +386,13 @@ async def test_coinbase_job_run_fails_when_its_stream_is_down(state, tmp_path, m
         await rt.aclose()
 
 
-def test_all_four_venues_by_default_still_off():
+def test_all_venues_by_default_still_off():
     s = Settings()
-    assert s.collect_book_walls_enabled is False and s.collect_book_walls_venues == "binance,bybit,binance_spot,coinbase"
+    assert s.collect_book_walls_enabled is False and s.collect_book_walls_venues.startswith("binance,bybit,binance_spot,coinbase")
     base = dataclasses.replace(Settings(), collector_enabled=True)
     rt = SimpleNamespace(settings=dataclasses.replace(base, collect_book_walls_enabled=True), store=object())
     jobs = [j for j in build_default_scheduler(rt).jobs if j.name.startswith("book_walls")]
-    assert [j.name for j in jobs] == ["book_walls:binance", "book_walls:bybit", "book_walls:binance_spot", "book_walls:coinbase"]
-    assert [set(j.metrics.stream.as_dict()) for j in jobs[2:]] == [{"book"}, {"book"}]
+    assert [j.name for j in jobs][:4] == ["book_walls:binance", "book_walls:bybit", "book_walls:binance_spot", "book_walls:coinbase"]
+    assert [set(j.metrics.stream.as_dict()) for j in jobs[2:4]] == [{"book"}, {"book"}]  # OKX / Bybit spot: test_book_walls_spot2.py
     with pytest.raises(ValueError):
         BookWallsJob("kraken", ["BTCUSDT"])

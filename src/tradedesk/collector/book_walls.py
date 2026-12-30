@@ -16,6 +16,13 @@ BTC / ETH (perps and spot) for a run window, keeps a local L2 book per symbol an
   'ETH-USD' (the job's USDT symbols mapped, ``coinbase_product``). The venue sends the whole book as the snapshot;
   it is cut to ``FULL_BOOK_KEEP`` of the mid (``near_mid``) and kept as a bounded book, so later updates further out
   are dropped; a snapshot without a mid (a side empty or crossed) is refused and counted as a bad row. A skipped ``sequence_num`` fails the connection in the stream, which reconnects with a new snapshot.
+* ``book_walls:bybit_spot``: spot ``orderbook.1000`` + ``publicTrade``, handled as Bybit linear (venue id
+  ``bybit_spot`` in the tables: ccxt has one id for both Bybit markets, and the key is (venue, symbol, ts)).
+* ``book_walls:okx_spot``: OKX spot ``books`` (400 levels) + ``trades``, instruments 'BTC-USDT' / 'ETH-USDT'
+  (``okx_inst``); a ``seqId`` break fails the connection in the stream, as on Coinbase. Venue id ``okx``.
+
+The two later spot venues (2026-12-30, IDEA-20261219-savage-system item 17) are there for the aggregated spot depth
+(analytics/agg_spot_depth.py); their walls use the common coin minimum, not calibrated per venue.
 
 The job object (books, open walls, connection counters) lives as long as the process: a run ends every
 ``collect_book_walls_window_seconds`` and the next one reconnects, which the walls see as a feed break (``gaps``).
@@ -60,8 +67,11 @@ if TYPE_CHECKING:  # avoid import cycle
 log = logging.getLogger("tradedesk.collector")
 
 # Job venue -> ccxt id stored in the tables (as in the liquidations table): USD-M perps, Bybit linear, Binance spot,
-# Coinbase (Advanced Trade).
-VENUE_ID = {"binance": "binanceusdm", "bybit": "bybit", "binance_spot": "binance", "coinbase": "coinbase"}
+# Coinbase (Advanced Trade), OKX spot; Bybit spot is 'bybit_spot' (ccxt's 'bybit' is taken by the linear rows).
+VENUE_ID = {
+    "binance": "binanceusdm", "bybit": "bybit", "binance_spot": "binance", "coinbase": "coinbase",
+    "okx_spot": "okx", "bybit_spot": "bybit_spot",
+}  # fmt: skip
 VENUES = tuple(VENUE_ID)
 SNAPSHOT_LIMIT = 1000  # Binance REST depth levels per side (weight 20 on USD-M, 50 on spot)
 # Re-seed the Binance books every minute: 2 symbols x weight 20 = 40 of the 2400 a minute (USD-M); 2 x 50 = 100 of
@@ -98,13 +108,21 @@ class BookWallsJob:
 
     def __init__(self, venue: str, symbols: list[str], *, clock: Callable[[], float] | None = None) -> None:
         from ..providers.liquidations import StreamStats  # noqa: PLC0415
-        from ..providers.orderbook_stream import BYBIT_BOOK_DEPTH, StreamGroup, coinbase_product  # noqa: PLC0415
+        from ..providers.orderbook_stream import (  # noqa: PLC0415
+            BYBIT_BOOK_DEPTH,
+            OKX_BOOK_DEPTH,
+            StreamGroup,
+            coinbase_product,
+            okx_inst,
+        )
 
         if venue not in VENUE_ID:
             raise ValueError(f"book walls: unknown venue {venue!r}")
         self.venue = venue
         if venue == "coinbase":
             symbols = list(dict.fromkeys(coinbase_product(s) for s in symbols))
+        elif venue == "okx_spot":
+            symbols = list(dict.fromkeys(okx_inst(s) for s in symbols))
         self.symbols = [s for s in symbols if min_qty_for(s) is not None]
         skipped = [s for s in symbols if s not in self.symbols]
         if skipped:
@@ -112,8 +130,10 @@ class BookWallsJob:
         self.stats = StreamGroup()
         for feed in ("depth", "trades") if venue == "binance" else ("book",):
             self.stats.feeds[feed] = StreamStats(clock=clock)
-        bounded = venue != "bybit"  # Bybit keeps its own top 1000; the others are a snapshot plus diffs
-        self.books = {s: Book(bounded=bounded, depth=None if bounded else BYBIT_BOOK_DEPTH) for s in self.symbols}
+        # Bybit (linear, spot) and OKX keep their own top N (a level leaving it is deleted); the others are a snapshot
+        # plus diffs, bounded by the snapshot's range.
+        own = {"bybit": BYBIT_BOOK_DEPTH, "bybit_spot": BYBIT_BOOK_DEPTH, "okx_spot": OKX_BOOK_DEPTH}.get(venue)
+        self.books = {s: Book(bounded=own is None, depth=own) for s in self.symbols}
         self.seq = {s: DiffSequencer(spot=venue == "binance_spot") for s in self.symbols}
         self.trackers = {s: WallTracker(VENUE_ID[venue], s, min_qty_for(s, venue) or 0.0) for s in self.symbols}
         self.snapshot_ms: dict[str, int | None] = dict.fromkeys(self.symbols)
@@ -136,6 +156,8 @@ class BookWallsJob:
             "bybit": obs.bybit_book_stream,
             "binance_spot": obs.binance_spot_book_stream,
             "coinbase": obs.coinbase_book_stream,
+            "okx_spot": obs.okx_book_stream,
+            "bybit_spot": obs.bybit_spot_book_stream,
         }[self.venue]
         return fn(self.symbols, max_seconds=window, stats=self.stats)
 
@@ -276,7 +298,8 @@ class BookWallsJob:
                 return [], None
             prev = self.last_u[sym]
             self.last_u[sym] = row["u"]
-            # Bybit's ``u``; Coinbase rows carry none (its sequence is checked in the stream, which reconnects on a gap)
+            # Bybit's ``u``; Coinbase and OKX rows carry none (their sequence is checked in the stream, which reconnects
+            # on a gap)
             if prev is not None and row["u"] is not None and row["u"] != prev + 1:
                 self._resync(sym, f"bybit update id {prev} -> {row['u']}")
                 self.restart = True  # Bybit sends a snapshot only on (re)subscribe: end the run, the next one reconnects

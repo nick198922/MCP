@@ -1,5 +1,5 @@
 """Public order-book and trade streams for the book-walls collector (collector/book_walls.py): Binance USD-M and Bybit
-linear perps, Binance spot and Coinbase spot. No key; read-only.
+linear perps, Binance, Coinbase, Bybit and OKX spot. No key; read-only.
 
 Endpoints (checked live 2026-11-18 from the server, samples in tests/fixtures/book_walls_live_2026-11-18.json):
 
@@ -25,14 +25,26 @@ Spot (checked live 2026-11-18 from the server, samples in tests/fixtures/book_wa
   (``CoinbaseSequence``), so the next one sends a fresh snapshot. The snapshot is the whole book (4.2 MB for BTC-USD),
   hence a larger frame cap (``COINBASE_MAX_FRAME``).
 
+More spot (checked live 2026-12-30 from the server, samples in tests/fixtures/book_walls_spot2_live_2026-12-30.json;
+IDEA-20261219-savage-system item 17, our own aggregated spot depth):
+
+* Bybit spot: the same v5 ``orderbook.1000`` + ``publicTrade`` messages as linear on ``/v5/public/spot``
+  (``parse_bybit``). The 1000-level book reached -1.3 % / +2.0 % (BTCUSDT) and -1.6 % / +2.4 % (ETHUSDT) of the mid.
+* OKX spot: ``books`` (400 levels, a ``snapshot`` then ``update``s every 100 ms; each level is [px, sz, "0", orders])
+  and ``trades`` (``side`` is the taker side) on the public v5 endpoint. Each book message carries ``seqId`` and
+  ``prevSeqId``: an update whose ``prevSeqId`` is not the previous ``seqId`` of its instrument, or a book message
+  the parser would drop, fails the connection (``OkxBookSequence``), so the next one sends a fresh snapshot (``checksum`` came as 0 on 2026-12-30, so it is not
+  checked). The 400 levels reach only -0.27 % / +0.31 % (BTC-USDT), -0.42 % / +0.54 % (ETH-USDT): the +-0.5 / 1 / 2 %
+  depth bands of this venue are cut at that view (``book_depth_minute.bid_view`` / ``ask_view`` say so).
+
 Rows (all prices / sizes floats, sizes in coins, ``ts`` = venue time in ms):
 
 * ``{"kind": "depth", "symbol", "ts", "U", "u", "pu", "bids", "asks"}`` (Binance diff; ``pu`` None on spot);
-* ``{"kind": "snapshot" | "delta", "symbol", "ts", "u", "bids", "asks"}`` (Bybit; Coinbase with ``u`` None, symbol =
-  product id 'BTC-USD');
+* ``{"kind": "snapshot" | "delta", "symbol", "ts", "u", "bids", "asks"}`` (Bybit linear and spot; Coinbase and OKX
+  with ``u`` None, symbol = product id 'BTC-USD' / instrument id 'BTC-USDT');
 * ``{"kind": "trade", "symbol", "ts", "price", "qty", "side"}``, ``side`` = taker side 'buy' | 'sell' (Binance
-  ``m`` = buyer is the maker -> a taker sell; Bybit ``S`` is the taker side; Coinbase ``side`` is the maker side:
-  live 2026-11-18, 1766 'SELL' prints at or above the best ask against 552 at or below the best bid);
+  ``m`` = buyer is the maker -> a taker sell; Bybit ``S`` and OKX ``side`` are the taker side; Coinbase ``side`` is the
+  maker side: live 2026-11-18, 1766 'SELL' prints at or above the best ask against 552 at or below the best bid);
 * ``{"kind": "_open" | "_drop", "feed"}`` connection life cycle (providers.liquidations._ws_consume ``lifecycle``).
 
 Malformed messages are dropped and counted (collector.bad_rows).
@@ -70,6 +82,9 @@ BINANCE_SPOT_WS = "wss://stream.binance.com:9443/stream?streams="
 BINANCE_SPOT_DEPTH_SPEED = "1000ms"  # spot offers 1000 or 100 ms; 1 s is enough for walls that live seconds
 COINBASE_WS = "wss://advanced-trade-ws.coinbase.com"
 COINBASE_MAX_FRAME = 32 * 2**20  # the level2 snapshot is the whole book (4.2 MB for BTC-USD); websockets' cap is 1 MiB
+BYBIT_SPOT_WS = "wss://stream.bybit.com/v5/public/spot"
+OKX_WS = ws_mod.OKX_WS_URL
+OKX_BOOK_DEPTH = 400  # levels per side of the public 'books' channel
 
 
 @dataclass
@@ -286,12 +301,19 @@ async def binance_book_stream(symbols: list[str], *, max_seconds: float, stats: 
 
 
 async def bybit_book_stream(
-    symbols: list[str], *, max_seconds: float, stats: StreamGroup, depth: int = BYBIT_BOOK_DEPTH
+    symbols: list[str],
+    *,
+    max_seconds: float,
+    stats: StreamGroup,
+    depth: int = BYBIT_BOOK_DEPTH,
+    url: str = BYBIT_WS_URL,
+    label: str = "book bybit:book",
 ) -> AsyncIterator[dict[str, Any]]:
-    """``orderbook.<depth>`` and ``publicTrade`` of the symbols on one connection (feed name 'book')."""
+    """``orderbook.<depth>`` and ``publicTrade`` of the symbols on one connection (feed name 'book'); linear by
+    default, spot with ``url`` = ``BYBIT_SPOT_WS`` (``bybit_spot_book_stream``)."""
     sub = {"op": "subscribe", "args": [f"orderbook.{depth}.{s}" for s in symbols] + [f"publicTrade.{s}" for s in symbols]}
     feed = ws_mod._ws_consume(
-        BYBIT_WS_URL,
+        url,
         sub,
         parse_bybit,
         max_seconds=max_seconds,
@@ -299,7 +321,7 @@ async def bybit_book_stream(
         heartbeat=json.dumps({"op": "ping"}),
         error_of=ws_mod._bybit_error,
         lifecycle="book",
-        label="book bybit:book",
+        label=label,
     )
     async with contextlib.aclosing(feed) as rows:
         async for row in rows:
@@ -443,6 +465,139 @@ async def coinbase_book_stream(products: list[str], *, max_seconds: float, stats
         max_size=COINBASE_MAX_FRAME,
         lifecycle="book",
         label="book coinbase:book",
+    )
+    async with contextlib.aclosing(feed) as rows:
+        async for row in rows:
+            yield row
+
+
+async def bybit_spot_book_stream(symbols: list[str], *, max_seconds: float, stats: StreamGroup) -> AsyncIterator[dict[str, Any]]:
+    """Bybit spot ``orderbook.1000`` + ``publicTrade`` of the symbols ('BTCUSDT') on one connection (feed name 'book')."""
+    feed = bybit_book_stream(symbols, max_seconds=max_seconds, stats=stats, url=BYBIT_SPOT_WS, label="book bybit_spot:book")
+    async with contextlib.aclosing(feed) as rows:
+        async for row in rows:
+            yield row
+
+
+def okx_inst(symbol: str) -> str:
+    """The OKX spot instrument of a collector symbol: 'BTCUSDT' -> 'BTC-USDT' (an id with a dash is kept)."""
+    s = symbol.upper()
+    return s if "-" in s else s.removesuffix("USDT") + "-USDT"
+
+
+def _okx_levels(raw: Any) -> list[tuple[float, float]] | None:
+    """OKX book levels [px, sz, "0", orders] -> (price, size); None when malformed (``levels_of``)."""
+    if not isinstance(raw, list) or not all(isinstance(lv, list) and len(lv) >= 2 for lv in raw):
+        return None
+    return levels_of([lv[:2] for lv in raw])
+
+
+_OKX_KIND = {"snapshot": "snapshot", "update": "delta"}
+
+
+def _okx_book_entry(msg: dict[str, Any], d: Any) -> tuple[dict[str, Any], int, int] | None:
+    """One element of the ``data`` of an OKX ``books`` push -> (book row, seqId, prevSeqId); None when malformed.
+    ``parse_okx`` and ``OkxBookSequence`` share it, so every entry the parser drops also breaks the sequence (a lost
+    diff must not chain on: its level would stay in the book until the next snapshot)."""
+    try:
+        kind, symbol, ts = _OKX_KIND[msg["action"]], str(msg["arg"]["instId"]), int(d["ts"])
+        seq, prev = d["seqId"], d["prevSeqId"]
+        bids, asks = _okx_levels(d["bids"]), _okx_levels(d["asks"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if bids is None or asks is None or not all(isinstance(x, int) and not isinstance(x, bool) for x in (seq, prev)):
+        return None
+    return {"kind": kind, "symbol": symbol, "ts": ts, "u": None, "bids": bids, "asks": asks}, seq, prev
+
+
+def parse_okx(msg: Any) -> list[dict[str, Any]]:
+    """An OKX v5 ``books`` or ``trades`` push -> rows; [] for subscribe acks and other channels (errors, and ``books``
+    pushes this drops, are raised by ``OkxBookSequence``)."""
+    arg = msg.get("arg") if isinstance(msg, dict) else None
+    if not isinstance(arg, dict) or "event" in msg or arg.get("channel") not in ("books", "trades"):
+        return []
+    data = msg.get("data")
+    if not isinstance(data, list):
+        _bad()
+        return []
+    rows: list[dict[str, Any]] = []
+    if arg["channel"] == "books":
+        for d in data:
+            entry = _okx_book_entry(msg, d)
+            if entry is None:
+                _bad()
+                continue
+            rows.append(entry[0])
+        return rows
+    for t in data:
+        try:
+            row = {
+                "kind": "trade",
+                "symbol": str(t["instId"]),
+                "ts": int(t["ts"]),
+                "price": float(t["px"]),
+                "qty": float(t["sz"]),
+                "side": t["side"] if t["side"] in ("buy", "sell") else None,
+            }
+        except (KeyError, TypeError, ValueError):
+            row = None
+        if row is None or row["side"] is None or not (0 < row["price"] < math.inf and 0 < row["qty"] < math.inf):
+            _bad()
+            continue
+        rows.append(row)
+    return rows
+
+
+class OkxBookSequence:
+    """``error_of`` of the OKX connection: an ``error`` event, or a ``books`` update whose ``prevSeqId`` is not the
+    last ``seqId`` of its instrument, fails the connection; ``_ws_consume`` reconnects and the new subscription sends
+    a fresh snapshot. A snapshot (``prevSeqId`` -1) starts the instrument over. An unchanged book is pushed with
+    ``prevSeqId`` = ``seqId`` (docs), which chains as well. A ``books`` push that ``parse_okx`` would drop (bad
+    action, ids, ts or levels; ``_okx_book_entry``) fails the connection too: its diff is lost, so the book must
+    resync. Either failure forgets every instrument, as the reconnect resets all books."""
+
+    def __init__(self) -> None:
+        self.last: dict[str, int] = {}
+
+    def __call__(self, event: Any) -> str | None:
+        err = ws_mod._okx_error(event)
+        if err is not None or not isinstance(event, dict):
+            return err
+        arg, data = event.get("arg"), event.get("data")
+        if not isinstance(arg, dict) or "event" in event or arg.get("channel") != "books":
+            return None
+        inst = str(arg.get("instId"))
+        for d in data if isinstance(data, list) else [None]:
+            entry = _okx_book_entry(event, d)
+            if entry is None:
+                self.last.clear()
+                return f"okx books {inst} malformed message"
+            _, seq, prev = entry
+            if event["action"] == "snapshot":
+                self.last[inst] = seq
+                continue
+            last = self.last.get(inst)
+            if last is None or prev != last:
+                self.last.clear()
+                return f"okx books {inst} prevSeqId {prev} after seqId {last}"
+            self.last[inst] = seq
+        return None
+
+
+async def okx_book_stream(insts: list[str], *, max_seconds: float, stats: StreamGroup) -> AsyncIterator[dict[str, Any]]:
+    """OKX spot ``books`` (400 levels) + ``trades`` of the instruments ('BTC-USDT') on one connection (feed name
+    'book'); the text "ping" after a quiet spell keeps it open (OKX drops a connection silent for 30 s)."""
+    sub = {"op": "subscribe", "args": [{"channel": c, "instId": i} for c in ("books", "trades") for i in insts]}
+    feed = ws_mod._ws_consume(
+        OKX_WS,
+        sub,
+        parse_okx,
+        max_seconds=max_seconds,
+        stats=stats.feeds.setdefault("book", StreamStats()),
+        heartbeat="ping",
+        error_of=OkxBookSequence(),
+        lifecycle="book",
+        label="book okx_spot:book",
     )
     async with contextlib.aclosing(feed) as rows:
         async for row in rows:

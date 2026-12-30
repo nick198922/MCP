@@ -89,6 +89,32 @@ def test_walls_section_shows_registered_series_and_streams_without_rows() -> Non
     assert w["streams"]["binance_spot:book"]["hours_with_row"] == 0 and w["streams"]["binance_spot:book"]["hours_expected"] == 1
 
 
+def test_walls_section_counts_a_later_venue_from_its_first_row() -> None:
+    """Review 30.12, finding 3: okx / bybit_spot started on 30.12 and showed ~0 % present minutes from 24.11."""
+    con = sqlite3.connect(":memory:")
+    for sql in MIGRATIONS[41]:
+        con.execute(sql)
+    start = cc._ts(cc.WALLS_FROM)
+    later = start + 10 * DAY + 39 * 60  # a whole hour (start ends in :21)
+    now = later + 3 * 3600
+    con.executemany(
+        "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, gaps) VALUES (?, ?, ?, 0, 0, 0)",
+        [("okx", "BTC-USDT", later + 60 * i) for i in range(180) if i != 5]
+        + [("bybit", "BTCUSDT", start - 600 + 60 * i) for i in range(20)],  # rows from before WALLS_FROM: starts there
+    )
+    con.executemany(
+        "INSERT INTO book_stream_hour (stream, hour_ts, connected_s) VALUES (?, ?, 3600)",
+        [("okx_spot:book", later + h * 3600) for h in range(3)],
+    )
+    w = cc.walls_section(con, now)
+    okx = w["keys"]["okx:BTC-USDT"]
+    assert okx["start"] == cc._iso(later) and okx["expected"] == 180 and okx["present"] == 179 and okx["missing_internal"] == 1
+    assert w["keys"]["bybit:BTCUSDT"]["start"] == cc._iso(start) and w["keys"]["bybit:BTCUSDT"]["share"] < 0.1
+    s = w["streams"]["okx_spot:book"]
+    assert s["hours_expected"] == 3 and s["connected_share"] == 1.0 and s["short_hours"] == 0
+    assert w["streams"]["binance:depth"]["hours_expected"] > 240  # a registered stream still counts from WALLS_FROM
+
+
 _WALL_COLS = (
     "venue, symbol, side, price, open_ms, close_ms, size_open, size_max, size_end, threshold, dist_open, dist_min, "
     "dist_close, mid_close, traded, reason, gaps"

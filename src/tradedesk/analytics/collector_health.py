@@ -127,12 +127,15 @@ SPECS: tuple[Spec, ...] = (
     ),
     Spec(
         "book_walls", "TRADEDESK_COLLECT_BOOK_WALLS_ENABLED", "book_depth_minute", "ts", MINUTE, 2 * MINUTE,
-        group_col="venue", groups=("binanceusdm", "bybit", "binance", "coinbase"),
-        note="WebSocket book streams (VENUES=binance,bybit,binance_spot,coinbase; venue binance = spot); one depth row "
-        "per symbol and minute; a run restart or a resync can skip a minute; a venue switched off in _VENUES is not "
-        "expected",
+        group_col="venue", groups=("binanceusdm", "bybit", "binance", "coinbase", "okx", "bybit_spot"),
+        note="WebSocket book streams (VENUES=binance,bybit,binance_spot,coinbase,okx_spot,bybit_spot; venue binance = "
+        "spot, okx = OKX spot); one depth row per symbol and minute; a run restart or a resync can skip a minute; a venue "
+        "switched off in _VENUES is not expected",
         venues_flag="TRADEDESK_COLLECT_BOOK_WALLS_VENUES",
-        venue_groups=(("binance", "binanceusdm"), ("bybit", "bybit"), ("binance_spot", "binance"), ("coinbase", "coinbase")),
+        venue_groups=(
+            ("binance", "binanceusdm"), ("bybit", "bybit"), ("binance_spot", "binance"), ("coinbase", "coinbase"),
+            ("okx_spot", "okx"), ("bybit_spot", "bybit_spot"),
+        ),  # fmt: skip
     ),
     Spec(
         "cycle_regime_log", "TRADEDESK_COLLECT_CYCLE_REGIME_ENABLED", "cycle_regime_log", _DAY_TS.format("date"), DAY,

@@ -1450,7 +1450,8 @@ async def test_job_run_fails_when_the_book_stream_is_down(state, tmp_path, monke
 
 def test_job_is_off_by_default_and_switches_are_allow_listed(monkeypatch):
     s = Settings()
-    assert s.collect_book_walls_enabled is False and s.collect_book_walls_venues == "binance,bybit,binance_spot,coinbase"
+    assert s.collect_book_walls_enabled is False
+    assert s.collect_book_walls_venues == "binance,bybit,binance_spot,coinbase,okx_spot,bybit_spot"
     for name in ("ENABLED", "VENUES", "SYMBOLS", "WINDOW_SECONDS", "RESTART_SECONDS"):
         assert allowed(f"TRADEDESK_COLLECT_BOOK_WALLS_{name}")
     monkeypatch.setenv("TRADEDESK_COLLECT_BOOK_WALLS_ENABLED", "1")

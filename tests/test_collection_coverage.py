@@ -171,6 +171,226 @@ def test_print_shows_n_a_when_nothing_was_expected(capsys) -> None:
     assert "connected 0.00% short hours" in capsys.readouterr().out
 
 
+def _depth(venue: str, symbol: str, ts: int, bid: int, ask: int) -> dict:
+    return {"venue": venue, "symbol": symbol, "ts": ts, "mid": 90000.0, "spread": 1e-5, "walls_bid": bid, "walls_ask": ask, "gaps": 0}
+
+
+def _open(venue: str, symbol: str, ts: int, side: str, price: float, state_ms: int | None) -> dict:
+    return {
+        "venue": venue, "symbol": symbol, "ts": ts, "side": side, "price": price, "open_ms": ts * 1000 - 5000,
+        "size_open": 30.0, "size_max": 31.0, "size_now": 30.5, "threshold": 25.0, "dist_now": 0.002, "gaps": 0,
+        "state_ms": state_ms,
+    }  # fmt: skip
+
+
+async def _open_db(tmp_path, minutes: list[tuple[dict, list[dict]]]) -> Path:
+    """A store at the current schema (Store.init), one insert_book_minutes call per minute; returns its path."""
+    from tradedesk.store.db import Store  # noqa: PLC0415
+
+    path = tmp_path / "walls.sqlite"
+    s = Store(path)
+    await s.init()
+    try:
+        for depth, walls in minutes:
+            _, err = await s.insert_book_minutes([depth], walls)
+            assert err is None
+    finally:
+        await s.aclose()
+    return path
+
+
+async def test_open_vs_depth_counts_mismatches_state_bounds_and_nulls(tmp_path) -> None:
+    now = cc._ts(cc.WALLS_FROM) + 3 * 3600
+    m1, m2, m3, m4 = (now - 60 * k for k in (40, 30, 20, 10))
+    v, s = "binanceusdm", "BTCUSDT"
+    path = await _open_db(
+        tmp_path,
+        [
+            (_depth(v, s, m1, 1, 1), [_open(v, s, m1, "bid", 1.0, None), _open(v, s, m1, "ask", 2.0, None)]),  # NULL: before 51
+            (_depth(v, s, m2, 1, 1), [_open(v, s, m2, "bid", 1.0, m2 * 1000), _open(v, s, m2, "ask", 2.0, m2 * 1000 + 59_999)]),
+            (_depth(v, s, m3, 2, 0), [_open(v, s, m3, "bid", 1.0, m3 * 1000 + 60_000)]),  # 2 walls, 1 row; state at the bound
+            (_depth(v, s, m4, 0, 1), [_open(v, s, m4, "ask", 2.0, None)]),  # NULL after the first state_ms minute
+            (_depth(v, s, now - 2 * 3600, 3, 3), []),  # outside the 60-minute window: not compared
+        ],
+    )
+    con = cc.connect_ro(path)
+    o = cc.walls_section(con, now)["open_vs_depth"]
+    con.close()
+    assert o["status"] == "ok" and o["window_min"] == 60 and o["state_ms"]["status"] == "ok"
+    assert o["state_ms"]["first_minute_with_state_ms"] == cc._iso(m2)
+    k = o["keys"][f"{v}:{s}"]
+    assert k["minutes_compared"] == 4 and k["mismatches"] == 1
+    assert k["examples"] == [[cc._iso(m3), 2, 1]]
+    assert k["state_out_of_bounds"] == 1  # ts * 1000 + 60 000 is the next minute; + 59 999 and ts * 1000 are inside
+    assert k["state_null_after_51"] == 1  # m4 only; m1 is before the first minute with state_ms
+    assert o["keys"]["binanceusdm:ETHUSDT"] == {
+        "minutes_before_table": 0, "minutes_compared": 0, "mismatches": 0, "examples": [], "state_out_of_bounds": 0,
+        "state_null_after_51": 0,
+    }  # fmt: skip
+    assert o["compared_from"] == cc._iso(m1) and o["minutes_before_table"] == 0 and "table_note" not in o
+    assert (o["minutes_compared"], o["mismatches"], o["state_out_of_bounds"], o["state_null_after_51"]) == (4, 1, 1, 1)
+
+
+async def test_open_vs_depth_zero_mismatches_window_and_cadence(tmp_path) -> None:
+    now = (cc._ts(cc.WALLS_FROM) // 3600 + 3) * 3600  # a full hour, so now - 5 min is on a 5-minute mark
+    v, s = "bybit", "ETHUSDT"
+    m = now - 5 * 60
+    path = await _open_db(
+        tmp_path,
+        [
+            (_depth(v, s, m, 1, 1), [_open(v, s, m, "bid", 1.0, m * 1000 + 12_000), _open(v, s, m, "ask", 2.0, m * 1000 + 12_000)]),
+            (_depth(v, s, m + 60, 1, 1), []),  # not on a 5-minute mark: compared at the 60 s cadence only
+        ],
+    )
+    con = cc.connect_ro(path)
+    every_min = cc.open_vs_depth(con, [(v, s)], now)["keys"][f"{v}:{s}"]
+    every_5 = cc.open_vs_depth(con, [(v, s)], now, every_s=300)["keys"][f"{v}:{s}"]
+    short = cc.open_vs_depth(con, [(v, s)], now, window_min=3)["keys"][f"{v}:{s}"]
+    con.close()
+    assert (every_min["minutes_compared"], every_min["mismatches"]) == (2, 1)
+    assert (every_5["minutes_compared"], every_5["mismatches"], every_5["examples"]) == (1, 0, [])  # 2 walls, 2 rows
+    assert every_5["state_out_of_bounds"] == 0 and every_5["state_null_after_51"] == 0
+    assert short["minutes_compared"] == 0  # both minutes are before now - 3 min
+
+
+def test_open_vs_depth_n_a_without_the_table_or_the_column(capsys) -> None:
+    con = sqlite3.connect(":memory:")
+    for sql in MIGRATIONS[41]:
+        con.execute(sql)
+    now = cc._ts(cc.WALLS_FROM) + 3600
+    w = cc.walls_section(con, now)
+    o = w["open_vs_depth"]
+    assert o["status"] == "n/a" and "book_wall_open" in o["reason"] and "keys" not in o
+    assert w["book_walls_health"] == {"status": "n/a", "reason": "not read (--no-health)"}
+    cc._print({"walls": w, "now": cc._iso(now), "hl": {}})
+    out = capsys.readouterr().out
+    assert "open walls (book_wall_open) vs depth rows" in out and "n/a (no table book_wall_open" in out
+    assert "system_health book_walls:*: n/a (not read (--no-health))" in out
+    for sql in MIGRATIONS[50]:  # schema 50: the table without state_ms
+        con.execute(sql)
+    con.execute(  # the table's first row, a minute before the compared one (no depth row of its own)
+        "INSERT INTO book_wall_open (venue, symbol, ts, side, price, open_ms, size_open, size_max, size_now, threshold,"
+        " dist_now) VALUES ('bybit', 'BTCUSDT', ?, 'bid', 1, 0, 30, 30, 30, 25, 0.001)",
+        (now - 120,),
+    )
+    con.execute(
+        "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, walls_bid, walls_ask) VALUES ('bybit', 'BTCUSDT', ?, 1, 0, 1, 0)",
+        (now - 60,),
+    )
+    o = cc.open_vs_depth(con, [("bybit", "BTCUSDT")], now)
+    assert o["status"] == "ok" and o["state_ms"]["status"] == "n/a" and "state_ms" in o["state_ms"]["reason"]
+    k = o["keys"]["bybit:BTCUSDT"]
+    assert k["mismatches"] == 1 and k["state_out_of_bounds"] is None and o["state_null_after_51"] is None
+    cc._print_open(o, cc.walls_health(None))
+    assert "state_ms n/a (no column state_ms" in capsys.readouterr().out
+
+
+async def test_open_vs_depth_minutes_before_the_table_are_not_mismatches(tmp_path, capsys) -> None:
+    """Review blocker 1 (item 642): depth minutes before the first book_wall_open row (before the deploy of migration
+    50) have no snapshot rows by construction; they are minutes_before_table, not mismatches."""
+    now = cc._ts(cc.WALLS_FROM) + 3 * 3600
+    m1, m2, m3, m4 = (now - 60 * k for k in (40, 30, 20, 10))
+    v, s = "binanceusdm", "ETHUSDT"
+    path = await _open_db(
+        tmp_path,
+        [
+            (_depth(v, s, m1, 2, 1), []),  # before the table: 3 walls, no rows
+            (_depth(v, s, m2, 0, 1), []),
+            (_depth(v, s, m3, 1, 0), [_open(v, s, m3, "bid", 1.0, m3 * 1000)]),  # the table's first row
+            (_depth(v, s, m4, 0, 1), [_open(v, s, m4, "ask", 2.0, m4 * 1000)]),
+        ],
+    )
+    con = cc.connect_ro(path)
+    o = cc.open_vs_depth(con, [(v, s)], now)
+    short = cc.open_vs_depth(con, [(v, s)], now, window_min=15)  # window starts after the table's first row
+    con.close()
+    k = o["keys"][f"{v}:{s}"]
+    assert (k["minutes_before_table"], k["minutes_compared"], k["mismatches"], k["examples"]) == (2, 2, 0, [])
+    assert (o["minutes_before_table"], o["mismatches"]) == (2, 0)
+    assert o["table_first_minute"] == o["compared_from"] == cc._iso(m3) and "table_note" not in o
+    assert short["compared_from"] == cc._iso(now - 15 * 60) and short["minutes_before_table"] == 0
+    assert short["minutes_compared"] == 1 and short["mismatches"] == 0
+    cc._print_open(o, cc.walls_health(None))
+    out = capsys.readouterr().out
+    assert "2 depth minutes before the table, not compared" in out and "before table 2" in out
+    assert "can be legitimate" not in out  # the restart note shows only with a mismatch
+
+    (tmp_path / "e").mkdir()
+    empty = await _open_db(tmp_path / "e", [(_depth(v, s, m1, 2, 1), []), (_depth(v, s, m2, 1, 0), [])])
+    con = cc.connect_ro(empty)
+    e = cc.open_vs_depth(con, [(v, s)], now)
+    con.close()
+    assert (e["minutes_before_table"], e["minutes_compared"], e["mismatches"]) == (2, 0, 0)
+    assert e["table_first_minute"] is None and e["compared_from"] == cc._iso(now) and "still empty" in e["table_note"]
+    cc._print_open(e, cc.walls_health(None))
+    assert "table still empty" in capsys.readouterr().out
+
+
+def test_walls_health_shows_book_walls_errors(capsys) -> None:
+    t = cc._ts(cc.WALLS_FROM)
+    data = {
+        "collector": [
+            {"name": "funding", "last_error": "not shown"},
+            {
+                "name": "book_walls:x", "runs": 3, "failures": 1, "last_run_ts": t + 600.5, "last_error": "RuntimeError: snapshot write failed",
+                "last_failure": "RuntimeError: snapshot write failed", "last_failure_ts": t + 600.5,
+                "stream": {"book": {"last_message_ts": t + 590.0}},
+            },
+            {"name": "book_walls:bybit", "runs": 2, "failures": 0, "last_run_ts": None, "last_error": None, "stream": None},
+        ]
+    }  # fmt: skip
+    h = cc.walls_health((data, "http://127.0.0.1:8000/mcp, as_of x"))
+    assert h["status"] == "ok" and list(h["jobs"]) == ["book_walls:bybit", "book_walls:x"]
+    x = h["jobs"]["book_walls:x"]
+    assert x["last_error"] == "RuntimeError: snapshot write failed" and x["last_failure_at"] == cc._iso(t + 600)
+    assert x["last_run"] == cc._iso(t + 600) and x["last_message"] == {"book": cc._iso(t + 590)}
+    assert h["jobs"]["book_walls:bybit"]["last_message"] == {}
+    assert cc.walls_health((None, "the service at u did not answer (ConnectError)")) == {
+        "status": "n/a",
+        "reason": "the service at u did not answer (ConnectError)",
+    }
+    assert cc.walls_health(({"collector": None}, "src"))["status"] == "n/a"
+    o = {"window": ["a", "b"], "status": "n/a", "reason": "r"}
+    cc._print_open(o, h)
+    out = capsys.readouterr().out
+    assert "book_walls:x" in out and "last_error RuntimeError: snapshot write failed" in out and "funding" not in out
+
+
+async def test_main_writes_the_new_fields_additively(tmp_path, capsys) -> None:
+    import json  # noqa: PLC0415
+
+    now = cc._ts(cc.WALLS_FROM) + 3 * 3600
+    v, s = "binanceusdm", "BTCUSDT"
+    m = now - 600
+    path = await _open_db(tmp_path, [(_depth(v, s, m, 2, 0), [_open(v, s, m, "bid", 1.0, m * 1000)])])
+    out = tmp_path / "cov.json"
+    args = ["--db", str(path), "--now", cc._iso(now).replace(" ", "T") + ":00+00:00", "--out", str(out), "--no-health"]
+    assert cc.main([*args, "--open-window-min", "15"]) == 0
+    res = json.loads(out.read_text())
+    w = res["walls"]
+    assert w["keys"]["binanceusdm:BTCUSDT"]["present"] == 1  # the existing fields are still there
+    assert w["open_vs_depth"]["window_min"] == 15 and w["open_vs_depth"]["mismatches"] == 1
+    assert w["open_vs_depth"]["keys"][f"{v}:{s}"]["examples"] == [[cc._iso(m), 2, 1]]
+    assert w["book_walls_health"]["status"] == "n/a"
+    printed = capsys.readouterr().out
+    assert f"{cc._iso(m)} expected 2 got 1" in printed
+    assert "can be legitimate" in printed  # the deploy / restart note comes with a mismatch
+
+
+def test_read_health_never_raises(monkeypatch) -> None:
+    import verify_ws_ipv4  # noqa: PLC0415
+
+    def boom(url: str):
+        raise OSError("refused")
+
+    monkeypatch.setattr(verify_ws_ipv4, "read_health", boom)
+    data, why = cc._read_health(None, "/x.sqlite")
+    assert data is None and "OSError: refused" in why
+    monkeypatch.setattr(verify_ws_ipv4, "read_health", lambda url: ({"store": {"path": "/other.sqlite"}}, url))
+    data, why = cc._read_health("http://u", "/x.sqlite")
+    assert data is None and why.startswith("other store")
+
+
 def test_poll_coverage_markers_unmarked_runs_and_gaps() -> None:
     h = 3600
     runs = [T0, T0 + h, T0 + 2 * h, T0 + 2 * h + 600, T0 + 5 * h]  # a repeat 10 min later, then a 3 h step

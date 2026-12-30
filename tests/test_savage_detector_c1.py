@@ -384,3 +384,20 @@ def test_a_hung_c1_collect_times_out_and_the_post_and_factors_still_go_out(
     assert any(r["phase"] == "evening" for r in read_csv(t / "factors.csv"))
     (r,) = read_csv(t / det.C1_TABLE)
     assert r["t_utc"] == "" and r["day_events"] == "" and r["missing"] == "c1: TimeoutError: no C1 events in 0.05 s"
+
+
+def test_a_timeout_inside_c1_collect_keeps_its_own_reason_when_the_budget_is_not_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review C 29.12 finding 1: a socket/httpx TimeoutError inside c1_collect is not an expired C1 budget."""
+
+    async def read_timeout(*_: object) -> dict:
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(det, "c1_collect", read_timeout)
+    monkeypatch.setattr(det, "C1_BUDGET_S", 60)
+    t = tmp_path / "t"
+    argv = ["--date", "2027-01-08", "--no-net", "--now", "2027-01-08T22:00:00+00:00", "--db", str(tmp_path / "none.sqlite")]
+    assert det.main([*argv, "--coinglass-dir", str(tmp_path / "cg"), "--table-dir", str(t)]) == 0
+    (r,) = read_csv(t / det.C1_TABLE)
+    assert r["t_utc"] == "" and r["missing"] == "c1: TimeoutError: read timed out"

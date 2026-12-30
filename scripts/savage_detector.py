@@ -1098,10 +1098,13 @@ async def _run(
         c1 = None
         if "evening" in phases and day >= C1_FROM:
             why = None
+            budget = asyncio.timeout(C1_BUDGET_S)
             try:
-                c1 = await asyncio.wait_for(c1_collect(day, now, rt), C1_BUDGET_S)
-            except TimeoutError:  # a slow REST 1m walk or feed must not cost the post (review 12б, finding 5)
-                why = f"TimeoutError: no C1 events in {C1_BUDGET_S:g} s"
+                async with budget:
+                    c1 = await c1_collect(day, now, rt)
+            except TimeoutError as e:  # a slow REST 1m walk or feed must not cost the post (review 12б, finding 5)
+                # Only an expired budget gets the budget text; a socket/httpx timeout inside keeps its own reason.
+                why = f"TimeoutError: no C1 events in {C1_BUDGET_S:g} s" if budget.expired() else reason_of(e)
             except Exception as e:  # e.g. the item-12 runner cannot be imported: the post and the other tables still go out
                 why = reason_of(e)
             if why is not None:

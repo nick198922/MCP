@@ -1,0 +1,3 @@
+- Детектор Savage (`scripts/savage_detector.py`): бюджет C1 тепер через `asyncio.timeout()`; текст `TimeoutError: no C1 events in N s` пишеться лише тоді, коли бюджет справді вичерпано (`expired()`). Мережевий `TimeoutError` зсередини `c1_collect` (сокет, httpx) іде в рядок C1 з власною причиною через `reason_of`, як інші збої, тож щоденна звірка п. 7 не переганяє день з хибної причини.
+- Запасний словник C1, правило `keep` і `CancelledError` не змінено.
+- Новий тест у `tests/test_savage_detector_c1.py`: `TimeoutError("read timed out")` при бюджеті 60 с дає `c1: TimeoutError: read timed out`; чинний тест на завислий `c1_collect` зелений без змін (картка standing-improvements, п. 649; рев'ю C 29.12, знахідка 1).

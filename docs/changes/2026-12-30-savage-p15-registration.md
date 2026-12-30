@@ -1,2 +1,3 @@
-- Savage п. 15: реєстрація тесту агрегованого спота (CoinGlass `depth_spot_all`): три тести під одним Holm — (а) 4h, (а′) 1d, (б) дивергенція ціна/дельта.
-- Додано `analytics/spot_depth_divergence.py`, `scripts/verify_savage_p15_agg_spot.py` і тести; прогін — наступним кроком.
+- Savage п. 15: реєстрація й прогін тесту агрегованого спота (CoinGlass `depth_spot_all`): три тести під одним Holm — (а) 4h, (а′) 1d, (б) дивергенція ціна/дельта.
+- Результат: ◯ усі три (ворота потужності не пройдено, лише описово); звіт `docs/verification/2026-12-30-savage-p15-agg-spot.md`, рецензія критика B — `docs/reviews/2026-12-30-savage-p15-agg-spot.md`.
+- Додано `analytics/spot_depth_divergence.py`, `scripts/verify_savage_p15_agg_spot.py` і тести (18).

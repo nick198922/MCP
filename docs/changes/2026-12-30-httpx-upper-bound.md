@@ -1,0 +1,2 @@
+- Залежності: `httpx>=0.27,<0.29` у `pyproject.toml` (було без верхньої межі; `core/http.py` залежить від внутрішностей `httpcore`), `uv.lock` перегенеровано `uv lock --offline`.
+- Закрито пункт BACKLOG «Неблокуючі зауваження критика» про `httpx` / `httpcore` (картка standing-improvements, п. 646).

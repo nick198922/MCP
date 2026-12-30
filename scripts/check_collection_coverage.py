@@ -1,6 +1,7 @@
 """Mid-period collection coverage of two scheduled checks (standing card, item 532). COVERAGE ONLY.
 
-    uv run python scripts/check_collection_coverage.py [--db PATH] [--now ISO] [--out PATH]
+    uv run python scripts/check_collection_coverage.py [--db PATH] [--now ISO] [--out PATH] [--open-window-min N]
+                                                       [--no-health] [--url URL]
 
 (a) Order-book walls (IDEA-20261114-book-walls, item 2, analysis not before 2026-12-22 11:21 UTC): per venue x symbol,
 expected vs present minutes of ``book_depth_minute`` from the registered start (per UTC day), the longest internal gaps,
@@ -8,6 +9,20 @@ the tail since the last row, the book breaks the rows report (``gaps``), the hou
 ``book_stream_hour`` per stream, and whether any wall opened in the window under the venue's coin minimum (a regime
 change; only MIN(threshold) and the first such open time are read, no wall is counted), and the exact duplicate rows of
 ``book_wall_event`` (equal in every column but ``id``; groups and extra rows only, counted in SQL, nothing removed).
+
+(a2) Open-walls snapshot vs depth rows (standing card, item 642), per venue x symbol over [now - ``--open-window-min``,
+now): the ``book_depth_minute`` minutes whose ``walls_bid + walls_ask`` differs from the number of ``book_wall_open``
+rows of the same (venue, symbol, ts), only minutes with ``ts % OPEN_SNAPSHOT_EVERY_S = 0`` (the snapshot cadence of
+item 634), from the first ``book_wall_open`` row of the table on (earlier depth minutes, before the deploy of
+migration 50, are counted apart as ``minutes_before_table``; a mismatch at the minute of a deploy or of a collector
+restart can be legitimate, docs/changes/2026-12-29-book-walls-open-snapshot.md, and the output says so);
+``book_wall_open`` rows whose ``state_ms`` lies outside [ts * 1000, ts * 1000 + 60 000), and rows with
+``state_ms`` NULL written after migration 51 (the store keeps no migration time: "after" = a minute later than the first
+minute with a non-NULL ``state_ms`` anywhere in the table, so the deploy minute is not counted; with no such row yet,
+every NULL row in the window counts); and ``last_error`` / run times of the ``book_walls:*`` jobs in ``system_health``.
+That is not a table: it is read from the RUNNING service at ``--url`` (as ``scripts/verify_ws_ipv4.py`` does; a store
+path other than ``--db`` = another process, not read); ``--no-health`` skips it. A store without ``book_wall_open``
+(before schema 50) or without ``state_ms`` (before 51), or an unreachable service, gives ``n/a`` with the reason.
 
 The registered series (``REGISTERED``) and their journal streams (``REGISTERED_STREAMS``) are always reported, so one
 with no row at all shows 0 of the expected minutes / hours instead of dropping out of the output.
@@ -26,8 +41,10 @@ and says so. Without ``--now``, a run in progress counts: its markers are writte
 ``ok = 1`` share is understated until it finishes (run again a few minutes later, or pass ``--now`` before the run).
 
 Blind by design: no price, mid, return, number of walls, episode, P&L or other outcome is read into Python or printed
-(the only wall tally is the number of exact duplicate rows, grouped inside SQL); no candle is fetched; no network.
-The store is opened read-only (``mode=ro``).
+(the wall tallies are the number of exact duplicate rows, grouped inside SQL, and in (a2) the expected / stored wall
+counts of at most ``OPEN_EXAMPLES`` mismatching minutes of the last ``--open-window-min`` minutes per key: matching
+minutes are counted in SQL and never read); no candle is fetched; no venue is contacted (the only connection is the
+``system_health`` call to the local service, skipped with ``--no-health``). The store is opened read-only (``mode=ro``).
 """
 
 from __future__ import annotations
@@ -44,7 +61,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common_helpers import connect_ro, write_json  # noqa: E402
+from common_helpers import connect_ro, has_table, write_json  # noqa: E402
 
 from tradedesk.analytics.book_walls import min_qty_for  # noqa: E402
 from tradedesk.collector.book_walls import VENUE_ID  # noqa: E402
@@ -60,6 +77,13 @@ WALLS_ANALYSIS_AT = "2026-12-22T11:21:00+00:00"  # item 2 not before
 REGISTERED = {("binanceusdm", "BTCUSDT"), ("binanceusdm", "ETHUSDT"), ("binance", "BTCUSDT"), ("binance", "ETHUSDT")}
 REGISTERED_STREAMS = ("binance:depth", "binance:trades", "binance_spot:book")  # the journal streams of REGISTERED
 FULL_HOUR_S = 3300  # a journal hour with less connected time is reported as short (a restart or an outage)
+# (a2) open-walls snapshot vs depth rows (item 642)
+OPEN_WINDOW_MIN = 60  # default --open-window-min
+# Snapshot cadence: docs/changes/2026-12-29-book-walls-open-snapshot.md (item 634) writes it every minute; were it the
+# 5-minute fallback, 300 here compares only minutes with ts % 300 = 0.
+OPEN_SNAPSHOT_EVERY_S = 60
+OPEN_EXAMPLES = 5
+STATE_SPAN_MS = 60_000  # state_ms of a row of minute ts lies in [ts * 1000, ts * 1000 + 60 000)
 # (b) as in scripts/verify_hl_liq_magnet_step0.py and analytics/hl_liq_magnet.py
 RECOUNT_DAYS = 42
 CADENCE_S = HOUR  # the trader_positions job runs hourly
@@ -265,6 +289,37 @@ def last_run_rewrites(
     }
 
 
+def walls_health(health: tuple[dict[str, Any] | None, str] | None) -> dict[str, Any]:
+    """The ``book_walls:*`` jobs of a ``system_health`` answer (``health`` = (data or None, source or why not read), as
+    ``verify_ws_ipv4.read_health`` returns; None = not asked): runs, failures, last error / failure and their times, the
+    last run time and each feed's last frame time (UTC minutes). ``n/a`` with the reason when there is no answer or the
+    service runs no collector."""
+    if health is None:
+        return {"status": "n/a", "reason": "not read (--no-health)"}
+    data, why = health
+    if data is None:
+        return {"status": "n/a", "reason": why}
+    jobs_in = data.get("collector")
+    if not isinstance(jobs_in, list):
+        return {"status": "n/a", "reason": f"the service runs no collector (collector = null; {why})"}
+    jobs: dict[str, dict[str, Any]] = {}
+    for j in jobs_in:
+        name = str(j.get("name") or "") if isinstance(j, dict) else ""
+        if not name.startswith("book_walls:"):
+            continue
+        stream = j.get("stream") if isinstance(j.get("stream"), dict) else {}
+        jobs[name] = {
+            "runs": j.get("runs"),
+            "failures": j.get("failures"),
+            "last_run": _iso(j.get("last_run_ts")),
+            "last_error": j.get("last_error"),
+            "last_failure": j.get("last_failure"),
+            "last_failure_at": _iso(j.get("last_failure_ts")),
+            "last_message": {str(f): _iso(v.get("last_message_ts")) for f, v in sorted(stream.items()) if isinstance(v, dict)},
+        }
+    return {"status": "ok", "source": why, "jobs": dict(sorted(jobs.items()))}
+
+
 def last_run_skip(last_ts: int, upto: int, max_state_ts: int | None) -> str | None:
     """Why check (d) on the last run ``last_ts`` of [start, upto) cannot be trusted, or None. The stored state is the
     current one: a write at or after ``upto`` (a run after the counting end: ``--now`` in the past, or past the period
@@ -294,7 +349,89 @@ def wall_duplicates(con, venue: str, symbol: str, start: int, end: int) -> tuple
     return int(row[0]), int(row[1])
 
 
-def walls_section(con, now: int) -> dict[str, Any]:
+def open_vs_depth(
+    con, keys: Iterable[tuple[str, str]], now: int, window_min: int = OPEN_WINDOW_MIN, every_s: int = OPEN_SNAPSHOT_EVERY_S
+) -> dict[str, Any]:
+    """(a2) per (venue, symbol) over [now - window_min min, now): minutes of ``book_depth_minute`` (``ts % every_s =
+    0``) whose ``walls_bid + walls_ask`` (NULL = 0) differs from the number of ``book_wall_open`` rows of the same
+    (venue, symbol, ts), with the first ``OPEN_EXAMPLES`` as (UTC minute, expected, stored); snapshot rows whose
+    ``state_ms`` is outside [ts * 1000, ts * 1000 + 60 000) and rows with ``state_ms`` NULL after migration 51 (later
+    than the first minute with a non-NULL ``state_ms`` in the table; without one, every NULL row in the window). Matching
+    minutes are counted in SQL. Depth minutes before the first ``book_wall_open`` row of the table (the deploy of
+    migration 50; an empty table = the whole window) are ``minutes_before_table``, not compared. ``n/a`` with the reason
+    when the table (schema 50) or the column (51) is missing."""
+    start = now - window_min * MIN
+    out: dict[str, Any] = {"window": [_iso(start), _iso(now)], "window_min": window_min, "snapshot_every_s": every_s}
+    if not has_table(con, "book_wall_open"):
+        out.update(status="n/a", reason="no table book_wall_open in this store (before schema 50)")
+        return out
+    has_state = any(r[1] == "state_ms" for r in con.execute("PRAGMA table_info(book_wall_open)"))
+    null_after: int | None = None
+    if has_state:
+        first = con.execute("SELECT MIN(ts) FROM book_wall_open WHERE state_ms IS NOT NULL").fetchone()[0]
+        null_after = int(first) if first is not None else start - 1
+        out["state_ms"] = {
+            "status": "ok",
+            "first_minute_with_state_ms": _iso(first),
+            "null_counted_after": _iso(null_after) if first is not None else "window start (no row with state_ms yet)",
+        }
+    else:
+        out["state_ms"] = {"status": "n/a", "reason": "no column state_ms in book_wall_open (before schema 51)"}
+    # Depth minutes before the first snapshot row anywhere (the deploy of migration 50) have no rows by construction:
+    # they are counted apart, not as mismatches. An empty table puts the whole window before it.
+    table_first = con.execute("SELECT MIN(ts) FROM book_wall_open").fetchone()[0]
+    lower = min(max(start, int(table_first)), now) if table_first is not None else now
+    out["table_first_minute"] = _iso(table_first)
+    out["compared_from"] = _iso(lower)
+    if table_first is None:
+        out["table_note"] = "table still empty: every depth minute of the window is before it, none is compared"
+    out["status"] = "ok"
+    out["keys"] = {}
+    compared = mismatched = oob = nulls = before = 0
+    depth_n = "SELECT COUNT(*) FROM book_depth_minute WHERE venue = ? AND symbol = ? AND ts >= ? AND ts < ? AND ts % ? = 0"
+    for venue, symbol in sorted(set(keys)):
+        n_before = con.execute(depth_n, (venue, symbol, start, lower, every_s)).fetchone()[0]
+        n = con.execute(depth_n, (venue, symbol, lower, now, every_s)).fetchone()[0]
+        bad = con.execute(
+            "SELECT ts, exp, got FROM (SELECT d.ts AS ts, COALESCE(d.walls_bid, 0) + COALESCE(d.walls_ask, 0) AS exp,"
+            " (SELECT COUNT(*) FROM book_wall_open o WHERE o.venue = d.venue AND o.symbol = d.symbol AND o.ts = d.ts) AS got"
+            " FROM book_depth_minute d WHERE d.venue = ? AND d.symbol = ? AND d.ts >= ? AND d.ts < ? AND d.ts % ? = 0)"
+            " WHERE exp != got ORDER BY ts",
+            (venue, symbol, lower, now, every_s),
+        ).fetchall()
+        k: dict[str, Any] = {
+            "minutes_before_table": int(n_before),
+            "minutes_compared": int(n),
+            "mismatches": len(bad),
+            "examples": [[_iso(t), int(e), int(g)] for t, e, g in bad[:OPEN_EXAMPLES]],
+            "state_out_of_bounds": None,
+            "state_null_after_51": None,
+        }
+        if has_state:
+            row = con.execute(
+                "SELECT COALESCE(SUM(CASE WHEN state_ms IS NOT NULL AND (state_ms < ts * 1000 OR state_ms >= ts * 1000 + ?)"
+                " THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN state_ms IS NULL AND ts > ? THEN 1 ELSE 0 END), 0)"
+                " FROM book_wall_open WHERE venue = ? AND symbol = ? AND ts >= ? AND ts < ?",
+                (STATE_SPAN_MS, null_after, venue, symbol, start, now),
+            ).fetchone()
+            k.update(state_out_of_bounds=int(row[0]), state_null_after_51=int(row[1]))
+            oob, nulls = oob + k["state_out_of_bounds"], nulls + k["state_null_after_51"]
+        compared, mismatched = compared + k["minutes_compared"], mismatched + k["mismatches"]
+        before += k["minutes_before_table"]
+        out["keys"][f"{venue}:{symbol}"] = k
+    out.update(
+        minutes_before_table=before,
+        minutes_compared=compared,
+        mismatches=mismatched,
+        state_out_of_bounds=oob if has_state else None,
+        state_null_after_51=nulls if has_state else None,
+    )
+    return out
+
+
+def walls_section(
+    con, now: int, open_window_min: int = OPEN_WINDOW_MIN, health: tuple[dict[str, Any] | None, str] | None = None
+) -> dict[str, Any]:
     start_all, start_eth = _ts(WALLS_FROM), _ts(ETH_SPOT_FROM)
     job_of = {table: job for job, table in VENUE_ID.items()}
     found = {(str(v), str(s)) for v, s in con.execute("SELECT DISTINCT venue, symbol FROM book_depth_minute")}
@@ -341,6 +478,8 @@ def walls_section(con, now: int) -> dict[str, Any]:
         (start_all, now),
     ).fetchall()
     out["streams"] = stream_hours(rows, start_all, now, REGISTERED_STREAMS)
+    out["open_vs_depth"] = open_vs_depth(con, found | REGISTERED, now, open_window_min)
+    out["book_walls_health"] = walls_health(health)
     return out
 
 
@@ -381,6 +520,52 @@ def _pct(x: float | None, digits: int) -> str:
     return "n/a" if x is None else f"{x:.{digits}%}"
 
 
+def _print_open(o: dict[str, Any], health: dict[str, Any]) -> None:
+    """(a2): the open-walls snapshot vs the depth rows, then the book_walls:* jobs of system_health."""
+    head = f"  open walls (book_wall_open) vs depth rows, {o['window'][0]} .. {o['window'][1]} UTC"
+    if o["status"] != "ok":
+        print(f"{head}: n/a ({o['reason']})")
+    else:
+        st = o["state_ms"]
+        state = (
+            f"state_ms outside its minute {o['state_out_of_bounds']}, NULL after schema 51 {o['state_null_after_51']} "
+            f"(counted after {st['null_counted_after']})"
+            if st["status"] == "ok"
+            else f"state_ms n/a ({st['reason']})"
+        )
+        print(
+            f"{head}, minutes with ts % {o['snapshot_every_s']} = 0: {o['mismatches']} of {o['minutes_compared']} minutes "
+            f"with rows != walls_bid + walls_ask; {state}"
+        )
+        print(
+            f"    compared from {o['compared_from']} (first book_wall_open row {o['table_first_minute'] or '-'}); "
+            f"{o['minutes_before_table']} depth minutes before the table, not compared"
+            + (f"; {o['table_note']}" if o.get("table_note") else "")
+        )
+        if o["mismatches"]:
+            print(
+                "    note: a mismatch (got 0) at the minute of a deploy or a collector restart can be legitimate (item 634: "
+                "the minute keeps the row of the old process); compare it with last_run / last frame in system_health below"
+            )
+        for key, k in o["keys"].items():
+            ex = ", ".join(f"{t} expected {e} got {g}" for t, e, g in k["examples"]) or "-"
+            print(
+                f"    {key:22} minutes {k['minutes_compared']}, mismatches {k['mismatches']} (first: {ex}), "
+                f"before table {k['minutes_before_table']}; state_ms "
+                f"outside {k['state_out_of_bounds'] if k['state_out_of_bounds'] is not None else 'n/a'}, NULL after 51 "
+                f"{k['state_null_after_51'] if k['state_null_after_51'] is not None else 'n/a'}"
+            )
+    if health["status"] != "ok":
+        print(f"  system_health book_walls:*: n/a ({health['reason']})")
+        return
+    print(f"  system_health book_walls:* from {health['source']}: {len(health['jobs'])} jobs")
+    for name, j in health["jobs"].items():
+        print(
+            f"    {name:22} runs {j['runs']} failures {j['failures']} last run {j['last_run']}; last_error {j['last_error']}; "
+            f"last failure {j['last_failure']} at {j['last_failure_at']}; last frame {j['last_message'] or '-'}"
+        )
+
+
 def _print(res: dict[str, Any]) -> None:
     w = res["walls"]
     print(f"(a) book walls: window from {w['from']} (spot ETH from {w['eth_spot_from']}) to {res['now']} UTC")
@@ -407,6 +592,7 @@ def _print(res: dict[str, Any]) -> None:
             f"short hours (< {FULL_HOUR_S}s) {v['short_hours']} first {v['short_hours_first']} failures {v['failures']} "
             f"reconnects {v['reconnects']}"
         )
+    _print_open(w["open_vs_depth"], w["book_walls_health"])
     h = res["hl"]
     if h.get("polls_from") is None:
         print("(b) HL recount: no Hyperliquid poll markers")
@@ -431,16 +617,35 @@ def _print(res: dict[str, Any]) -> None:
         print(f"  last run rewrite check (positions >= ${REWRITE_USD / 1e6:.1f}M of ok accounts): {h['last_run_check']}")
 
 
+def _read_health(url: str | None, db: str) -> tuple[dict[str, Any] | None, str]:
+    """``system_health`` of the running service through ``verify_ws_ipv4`` (an answer for another store is not read);
+    any failure becomes (None, why), never an exception."""
+    try:
+        import verify_ws_ipv4 as v  # noqa: PLC0415 - scripts/verify_ws_ipv4.py: the same client and store check
+
+        return v.check_store(v.read_health(url or v.DEFAULT_URL), db)
+    except Exception as e:  # noqa: BLE001 - the coverage report must not fail on the health read
+        return None, f"system_health not read: {type(e).__name__}: {e}"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--db", default=DEFAULT_DB)
     p.add_argument("--now", default=None, help="ISO time to count to (default: now, UTC)")
     p.add_argument("--out", type=Path, default=None, help="also write the result as JSON here")
+    p.add_argument(
+        "--open-window-min", type=int, default=OPEN_WINDOW_MIN, help="minutes before --now for the open-walls vs depth check (default 60)"
+    )
+    p.add_argument("--no-health", action="store_true", help="do not read system_health of the running service")
+    p.add_argument("--url", default=None, help="MCP URL of the running service (default: that of scripts/verify_ws_ipv4.py)")
     a = p.parse_args(argv)
+    if a.open_window_min < 1:
+        p.error("--open-window-min must be >= 1")
     now = _ts(a.now) if a.now else int(datetime.now(UTC).timestamp()) // MIN * MIN
+    health = None if a.no_health else _read_health(a.url, a.db)
     con = connect_ro(a.db, timeout=30)
     try:
-        res = {"now": _iso(now), "walls": walls_section(con, now), "hl": hl_section(con, now)}
+        res = {"now": _iso(now), "walls": walls_section(con, now, a.open_window_min, health), "hl": hl_section(con, now)}
     finally:
         con.close()
     _print(res)

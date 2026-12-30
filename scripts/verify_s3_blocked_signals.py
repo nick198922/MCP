@@ -13,7 +13,9 @@ class table, no R. ``run`` computes the registered numbers; it refuses while ``G
 the card, pyproject.toml, uv.lock) has uncommitted changes or git fails (``--allow-dirty``: tests only), always writes
 ``--out`` (default ``<cache-dir>/run.txt``, never overwritten) and records the commit and the guard flag in its first
 line. A run that breaks off leaves a partial file that blocks a rerun: report it as is with the reason, never delete it
-silently (card rule). The sequential counterfactual uses H = the per-setup MEAN holding time (Little's law); the
+silently (card rule); rerun into ``run-2.txt``. If the break was a code error whose fix needs a new commit, the report
+names both commits and shows the fix diff; a fix that touches the class counting, the counterfactual, H or the
+thresholds goes back to critic B before the rerun. The sequential counterfactual uses H = the per-setup MEAN holding time (Little's law); the
 median and p25 / p75 are sensitivity rows.
 """
 

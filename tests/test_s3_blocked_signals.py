@@ -233,7 +233,10 @@ def _signal(score: int) -> str:
     )
 
 
-def _db(path: Path) -> None:
+def _db(path: Path, skewed: bool = False) -> None:
+    """Synthetic demo store. ``skewed`` adds ten closed S38 rows with right-skewed place-holding durations (9 x 1 h and
+    1 x 91 h: mean 10 h, median 1 h), all closed before the first stopped cycle, and a second cycle 5 h after the first
+    with one more S38 key stopped by the positions cap, so H = mean and H = median admit different numbers."""
     con = sqlite3.connect(path)
     con.execute(
         "CREATE TABLE exec_audit (id INTEGER PRIMARY KEY, ts INTEGER, kind TEXT, link_id TEXT, symbol TEXT, setup TEXT, payload TEXT)"
@@ -263,6 +266,15 @@ def _db(path: Path) -> None:
         ("S38", "G1", "PAXG", 2, ["25 open positions = max"], "skipped", t),
         ("S28", "K8", "K8", 1, ["25 open positions = max"], "skipped", t),  # S28 floor 1: eligible, ranks last
     ]
+    if skewed:
+        hour = 3_600_000
+        keys.append(("S38", "K9", "K9", 2, ["25 open positions = max"], "skipped", t + 5 * hour))  # second cycle
+        for i in range(10):  # closed non-S3 rows, started in the window: durations 91 h once, then 1 h nine times
+            start = ms("2026-11-01T00:00") + i * DAY
+            con.execute(
+                "INSERT INTO demo_trade VALUES (?, ?, 'long', '4h', 'S38', 'closed', ?, ?, ?, NULL, 0, 100, 0, NULL, NULL)",
+                (f"td-S38-l-4h-H{i}-1", f"H{i}/USDT:USDT", start, start, start + (91 if i == 0 else 1) * hour),
+            )
     for setup, lid, coin, score, viol, kind, ts in keys:
         link = f"td-{setup}-l-4h-{lid}-1"
         sym = f"{coin}/USDT:USDT"
@@ -320,6 +332,27 @@ def test_runner_count_and_run_on_synthetic_store(tmp_path: Path, capsys, monkeyp
     assert "N − (рядки + ноги, відкриті в t) для cap_only з positions_max: {24: 3, 25: 1}; N < M: 0" in out
     assert "N − відкриті < 0: 0 / 4; N < M: 0 / 4" in out
     assert "n_cf: рядків 1, resolved 0, open 0, no_plan 1" in out
+
+
+def test_runner_mean_and_median_h_give_different_n_cf(tmp_path: Path, capsys, monkeypatch) -> None:
+    # the main row must use H = mean (10 h): K1, admitted at t, still holds the freed place at t + 5 h, so K9 is not
+    # admitted (n_cf 1); with H = median (1 h) the place is free again by then and K9 is admitted (n_cf 2)
+    db = tmp_path / "s.sqlite"
+    _db(db, skewed=True)
+    vb.LINES.clear()
+    monkeypatch.setattr(vb, "git_state", lambda root=vb.ROOT: ("deadbeef", []))
+    vb.stage_run(argparse.Namespace(db=str(db), allow_dirty=True))
+    out = capsys.readouterr().out
+    assert "H S38: n 10, середнє 0.42; p25 / p50 / p75 0.04 / 0.04 / 0.04 дня" in out
+    assert "n_elig 8; n_stop 4; n_cf 1 (послідовний, H = середнє); n_cf без переносу (верхня оцінка) 2; n_cf широкий 1" in out
+    assert "циклів зі зупиненими: 2 (усі рядки рішень)" in out
+    main = next(x for x in out.splitlines() if x.startswith("q = n_cf / n_elig: "))
+    p50 = next(x for x in out.splitlines() if x.startswith("q при H = p50 (чутливість): "))
+    assert main.startswith("q = n_cf / n_elig: 1 / 8 = 0.125")
+    assert p50.startswith("q при H = p50 (чутливість): 2 / 8 = 0.250")
+    n_mean, n_p50 = (int(x.split(": ", 1)[1].split(" / ", 1)[0]) for x in (main, p50))
+    assert n_mean != n_p50
+    assert "ВЕРДИКТ за q: ◯ (n_elig < 10" in out and "H не оцінюється" not in out
 
 
 def test_band_marks_the_edge_of_h() -> None:

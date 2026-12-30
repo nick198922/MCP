@@ -326,6 +326,105 @@ async def test_open_vs_depth_minutes_before_the_table_are_not_mismatches(tmp_pat
     assert "table still empty" in capsys.readouterr().out
 
 
+def _insert_open(path: Path, rows: list[dict]) -> None:
+    """book_wall_open rows written straight to the store, with no depth row (insert_book_minutes cannot make one)."""
+    cols = list(rows[0])
+    con = sqlite3.connect(path)
+    try:
+        con.executemany(
+            f"INSERT INTO book_wall_open ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+            [tuple(r[c] for c in cols) for r in rows],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+async def test_open_vs_depth_counts_orphan_snapshot_minutes(tmp_path, capsys) -> None:
+    """Review of item 642, remark 2 (item 645): book_wall_open minutes without a book_depth_minute row."""
+    now = (cc._ts(cc.WALLS_FROM) // 3600 + 3) * 3600  # a full hour: 5-minute marks fall on now - 5k min
+    v, s = "binanceusdm", "BTCUSDT"
+    m1, m2 = now - 30 * 60, now - 20 * 60
+    path = await _open_db(
+        tmp_path,
+        [
+            (_depth(v, s, m1, 1, 0), [_open(v, s, m1, "bid", 1.0, m1 * 1000)]),  # the table's first row
+            (_depth(v, s, m2, 0, 1), [_open(v, s, m2, "ask", 2.0, m2 * 1000)]),
+        ],
+    )
+    con = cc.connect_ro(path)
+    clean = cc.open_vs_depth(con, [(v, s)], now)
+    con.close()
+    assert clean["orphan_open_minutes"] == 0 and clean["orphan_open_by_key"] == {}
+
+    _insert_open(
+        path,
+        [
+            _open(v, s, now - 10 * 60, "bid", 1.0, None),  # an orphan minute of two rows: counted once
+            _open(v, s, now - 10 * 60, "ask", 2.0, None),
+            _open(v, s, now - 9 * 60, "bid", 1.0, None),  # off the 5-minute mark
+            _open("bybit", "ETHUSDT", now - 5 * 60, "bid", 1.0, None),  # a key with no depth row at all
+            _open(v, s, now - 2 * 3600, "bid", 1.0, None),  # before the window: not counted
+            _open(v, s, now, "bid", 1.0, None),  # at now: outside [.., now)
+        ],
+    )
+    con = cc.connect_ro(path)
+    o = cc.open_vs_depth(con, [(v, s)], now)
+    every_5 = cc.open_vs_depth(con, [(v, s)], now, every_s=300)
+    short = cc.open_vs_depth(con, [(v, s)], now, window_min=7)
+    con.close()
+    assert o["orphan_open_minutes"] == 3 and o["orphan_open_by_key"] == {f"{v}:{s}": 2, "bybit:ETHUSDT": 1}
+    assert "bybit:ETHUSDT" not in o["keys"]  # not a depth key, still counted as an orphan
+    assert o["mismatches"] == 0  # the depth-side comparison is unchanged
+    assert every_5["orphan_open_minutes"] == 2 and every_5["orphan_open_by_key"] == {f"{v}:{s}": 1, "bybit:ETHUSDT": 1}
+    assert short["orphan_open_minutes"] == 1 and short["orphan_open_by_key"] == {"bybit:ETHUSDT": 1}
+    cc._print_open(o, cc.walls_health(None))
+    out = capsys.readouterr().out
+    assert "orphan snapshot minutes (book_wall_open rows without a book_depth_minute row, same span and cadence): 3" in out
+    cc._print_open(clean, cc.walls_health(None))
+    assert "same span and cadence): 0; by key: none" in capsys.readouterr().out
+
+
+def test_health_as_of_says_when_now_is_in_the_past(capsys) -> None:
+    t = cc._ts(cc.WALLS_FROM)
+    data = {"collector": [{"name": "book_walls:x", "runs": 1, "failures": 0, "last_run_ts": t, "stream": {}}]}
+    live = cc.walls_health((data, "src"), as_of=t, now=t)
+    assert live["health_as_of"] == cc._iso(t) and "health_note" not in live
+    past = cc.walls_health((data, "src"), as_of=t + 3600, now=t)
+    assert past["health_as_of"] == cc._iso(t + 3600) and cc._iso(t) in past["health_note"]
+    failed = cc.walls_health((None, "did not answer"), as_of=t + 3600, now=t)
+    assert failed["status"] == "n/a" and failed["health_as_of"] == cc._iso(t + 3600) and "health_note" in failed
+    assert "health_as_of" not in cc.walls_health((data, "src"))  # no read time given: no field (as before)
+    assert cc.health_time(None, t) == {}
+    o = {"window": ["a", "b"], "status": "n/a", "reason": "r"}
+    cc._print_open(o, past)
+    out = capsys.readouterr().out
+    assert f"from src, as of {cc._iso(t + 3600)} UTC: 1 jobs" in out and "not that of the counted window" in out
+    cc._print_open(o, live)
+    assert "not that of the counted window" not in capsys.readouterr().out
+    cc._print_open(o, failed)
+    out = capsys.readouterr().out
+    assert f"n/a (did not answer), as of {cc._iso(t + 3600)} UTC" in out and "note: read from the running service" in out
+
+
+async def test_main_health_as_of_equals_now_without_now(tmp_path, monkeypatch, capsys) -> None:
+    import json  # noqa: PLC0415
+
+    db = str(await _open_db(tmp_path, []))
+    answer = {"collector": [{"name": "book_walls:x", "runs": 1, "failures": 0, "stream": {}}]}
+    monkeypatch.setattr(cc, "_read_health", lambda url, path: (answer, "fake service"))
+    out = tmp_path / "cov.json"
+    assert cc.main(["--db", db, "--out", str(out)]) == 0
+    res = json.loads(out.read_text())
+    h = res["walls"]["book_walls_health"]
+    assert h["status"] == "ok" and h["health_as_of"] == res["now"] and "health_note" not in h
+    past = cc._iso(cc._ts(cc.WALLS_FROM) + 3600).replace(" ", "T") + ":00+00:00"
+    assert cc.main(["--db", db, "--out", str(out), "--now", past]) == 0
+    h = json.loads(out.read_text())["walls"]["book_walls_health"]
+    assert h["health_as_of"] != cc._iso(cc._ts(past)) and "not that of the counted window" in h["health_note"]
+    assert "note: read from the running service" in capsys.readouterr().out
+
+
 def test_walls_health_shows_book_walls_errors(capsys) -> None:
     t = cc._ts(cc.WALLS_FROM)
     data = {
@@ -371,7 +470,8 @@ async def test_main_writes_the_new_fields_additively(tmp_path, capsys) -> None:
     assert w["keys"]["binanceusdm:BTCUSDT"]["present"] == 1  # the existing fields are still there
     assert w["open_vs_depth"]["window_min"] == 15 and w["open_vs_depth"]["mismatches"] == 1
     assert w["open_vs_depth"]["keys"][f"{v}:{s}"]["examples"] == [[cc._iso(m), 2, 1]]
-    assert w["book_walls_health"]["status"] == "n/a"
+    assert w["book_walls_health"]["status"] == "n/a" and "health_as_of" not in w["book_walls_health"]  # --no-health
+    assert w["open_vs_depth"]["orphan_open_minutes"] == 0 and w["open_vs_depth"]["orphan_open_by_key"] == {}
     printed = capsys.readouterr().out
     assert f"{cc._iso(m)} expected 2 got 1" in printed
     assert "can be legitimate" in printed  # the deploy / restart note comes with a mismatch

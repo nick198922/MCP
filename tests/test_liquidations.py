@@ -756,6 +756,26 @@ async def test_okx_and_bybit_streams_survive_unexpected_shapes():
     assert [r["symbol"] for r in rows] == ["BTCUSDT"] and st.frames == 4 and st.failures == 0
 
 
+async def test_stream_skips_a_frame_nested_too_deep_for_json_loads():
+    # json.loads raises RecursionError (not a ValueError) on deep nesting: such a frame from a venue or a proxy used to
+    # escape _ws_consume as a "parser bug" and end the run. Now it is skipped like a non-JSON "pong".
+    with pytest.raises(RecursionError):
+        json.loads("[" * 100_000)
+    st = StreamStats()
+    rows = await _drain(
+        liq._ws_consume(
+            liq.BINANCE_WS_URL,
+            None,
+            parse_binance_force_order,
+            max_seconds=0.1,
+            stats=st,
+            connect=_FakeConnect([["[" * 100_000, json.dumps(_event())]]),
+        )
+    )
+    assert [(r["qty"], r["qty_src"]) for r in rows] == [(pytest.approx(0.014), "z")]
+    assert st.frames == 2 and st.rows == 1 and st.failures == 0
+
+
 async def test_every_stream_connects_over_ipv4(monkeypatch):
     # 2026-11-25: Bybit, OKX and Coinbase resolve to IPv6 first on the server and dropped together several times an
     # hour, Binance (IPv4 only) almost never; the IPv4 switch is the test of that. Each public stream asks for AF_INET.

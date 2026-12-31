@@ -630,8 +630,8 @@ async def _ws_consume(
                     st.count("frames", st.last_message_ts)
                     try:
                         event = json.loads(raw)
-                    except (TypeError, ValueError):
-                        continue  # OKX answers "ping" with a plain "pong"
+                    except (TypeError, ValueError, RecursionError):
+                        continue  # OKX answers "ping" with a plain "pong"; a frame nested too deep is skipped too
                     err = error_of(event) if error_of is not None else None
                     if err is not None:
                         raise StreamError(err)

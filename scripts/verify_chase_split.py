@@ -16,7 +16,8 @@ Verdict branches: ``cs.verdict`` / ``cs.overall``.
 
     uv run python scripts/verify_chase_split.py --stage null                # synthetic H0 through the passport simulator
     uv run python scripts/verify_chase_split.py --stage forward-count       # forward (b): n by setup / group, no R
-    uv run python scripts/verify_chase_split.py --stage forward             # forward (b): R and Δ only from 2027-01-15
+    uv run python scripts/verify_chase_split.py --stage forward             # forward (b): R and Δ only from 2027-01-15;
+                                                                            # writes forward-<UTC stamp>.txt, never overwrites
 
 Forward (b), the card's paragraph «Форвард (б)» (registered 02.12): closed ``demo_trade`` rows (store opened
 ``mode=ro``) of the setups below, S12 only with the v4 entry (traded version v4 / v9, ``s12_demo_audit.traded_version``),
@@ -719,6 +720,14 @@ def stage_forward(a: argparse.Namespace, _setups: tuple[str, ...]) -> None:
     emit(rss())
 
 
+def out_path(cache_dir: Path, stage: str, tag: str, now_s: float) -> Path:
+    """Output file of a stage. ``forward`` gets a UTC timestamp in the name (and ``main`` opens it exclusively), so a
+    rerun never replaces the registered reading (the first run on / after the reading date); the others overwrite."""
+    if stage == "forward":
+        return cache_dir / f"{tag}-{datetime.fromtimestamp(now_s, UTC):%Y%m%d-%H%M%S}.txt"
+    return cache_dir / f"{tag}.txt"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=("coverage", "full", "null", "forward-count", "forward"), required=True)
@@ -738,9 +747,16 @@ def main() -> int:
     setups = tuple(s for s in a.setups.split(",") if s)
     a.cache_dir.mkdir(parents=True, exist_ok=True)
     tag = f"{a.stage}{'_smoke' if a.limit or (a.stage == 'null' and a.null_n < 50_000) else ''}"
-    with (a.cache_dir / f"{tag}.txt").open("w") as f:
+    now_s = time.time()
+    path = out_path(a.cache_dir, a.stage, tag, now_s)
+    try:
+        f = path.open("x" if a.stage == "forward" else "w")
+    except FileExistsError:
+        print(f"refusing to overwrite an earlier forward output {path}; run again in a second", file=sys.stderr)
+        return 2
+    with f:
         OUT["f"] = f
-        emit(f"# verify_chase_split --stage {a.stage} ({datetime.now(UTC):%Y-%m-%d %H:%M} UTC); setups {setups}")
+        emit(f"# verify_chase_split --stage {a.stage} ({datetime.fromtimestamp(now_s, UTC):%Y-%m-%d %H:%M} UTC); setups {setups}")
         stages = {"coverage": stage_coverage, "full": stage_full, "null": stage_null}
         stages |= {"forward-count": stage_forward_count, "forward": stage_forward}
         stages[a.stage](a, setups)

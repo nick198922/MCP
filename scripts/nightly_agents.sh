@@ -498,6 +498,8 @@ ALLOWED=(
   "Bash(git -C /home/tradedesk/tradedesk-agents branch -r:*)" "Bash(git -C /home/tradedesk/tradedesk-agents branch -a:*)"
   # Read-only (26.11): diff with the pager off, a dry-run merge that lists conflicts, the clone's tree, the MCP log.
   "Bash(git -P diff:*)" "Bash(git merge-tree --write-tree:*)" "Bash(git -C /home/tradedesk/tradedesk-agents ls-tree:*)"
+  # Read-only (31.12): compare HEAD with origin/main in the clone.
+  "Bash(git -C /home/tradedesk/tradedesk-agents rev-parse:*)"
   "Bash(journalctl -u tradedesk-mcp:*)"
   # Read-only (27.11): the git version, log and status with the pager off, diff with quotepath off, and which commits
   # of a branch main already has.

@@ -444,12 +444,25 @@ class CoinbaseSequence:
     and the new subscription sends a fresh snapshot, the only way back for a book that lost an update. An ``l2_data``
     message that ``parse_coinbase`` would drop, wholly or in part (``events`` not a list, an event that
     ``_coinbase_l2_entry`` rejects), fails the connection too: its diff is lost, so the book must resync. A bad
-    ``market_trades`` message does not: the parser drops just that trade and the book does not depend on it."""
+    ``market_trades`` message does not: the parser drops just that trade and the book does not depend on it.
+
+    The book rows of an ``l2_data`` message that passes are kept, and ``parse`` (the connection's parser, called by
+    ``_ws_consume`` right after this check on the same object) returns them instead of parsing the message again (a
+    snapshot is the whole book). Any other message goes to ``parse_coinbase``."""
 
     def __init__(self) -> None:
         self.last: int | None = None
+        self._l2: tuple[Any, list[dict[str, Any]]] | None = None  # (message, its rows); the message by reference
+
+    def parse(self, msg: Any) -> list[dict[str, Any]]:
+        """``parse_coinbase(msg)``, reusing the rows this check built when ``msg`` is the message it just passed."""
+        cached, self._l2 = self._l2, None
+        if cached is not None and cached[0] is msg:
+            return cached[1]
+        return parse_coinbase(msg)
 
     def __call__(self, event: Any) -> str | None:
+        self._l2 = None
         if not isinstance(event, dict):
             return None
         if event.get("type") == "error":
@@ -462,10 +475,14 @@ class CoinbaseSequence:
         if event.get("channel") != "l2_data":
             return None
         events = event.get("events")
+        rows: list[dict[str, Any]] = []
         for ev in events if isinstance(events, list) else [None]:
-            if _coinbase_l2_entry(event, ev) is None:
+            row = _coinbase_l2_entry(event, ev)
+            if row is None:
                 product = ev.get("product_id") if isinstance(ev, dict) else None
                 return ws_mod._clip(f"coinbase l2_data {product} malformed message (sequence_num {n})")
+            rows.append(row)
+        self._l2 = (event, rows)
         return None
 
 
@@ -474,13 +491,14 @@ async def coinbase_book_stream(products: list[str], *, max_seconds: float, stats
     products ('BTC-USD') on one connection (feed name 'book')."""
     subs: list[dict[str, Any]] = [{"type": "subscribe", "product_ids": products, "channel": c} for c in ("level2", "market_trades")]
     subs.append({"type": "subscribe", "channel": "heartbeats"})
+    seq = CoinbaseSequence()  # the check and the parser share it: each l2_data message is parsed once
     feed = ws_mod._ws_consume(
         COINBASE_WS,
         subs,
-        parse_coinbase,
+        seq.parse,
         max_seconds=max_seconds,
         stats=stats.feeds.setdefault("book", StreamStats()),
-        error_of=CoinbaseSequence(),
+        error_of=seq,
         max_size=COINBASE_MAX_FRAME,
         lifecycle="book",
         label="book coinbase:book",

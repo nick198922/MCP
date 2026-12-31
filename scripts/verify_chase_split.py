@@ -15,6 +15,13 @@ close is printed as descriptive only (under a martingale its difference is the g
 Verdict branches: ``cs.verdict`` / ``cs.overall``.
 
     uv run python scripts/verify_chase_split.py --stage null                # synthetic H0 through the passport simulator
+    uv run python scripts/verify_chase_split.py --stage forward-count       # forward (b): n by setup / group, no R
+    uv run python scripts/verify_chase_split.py --stage forward             # forward (b): R and Δ only from 2027-01-15
+
+Forward (b), the card's paragraph «Форвард (б)» (registered 02.12): closed ``demo_trade`` rows (store opened
+``mode=ro``) of the setups below, S12 only with the v4 entry (traded version v4 / v9, ``s12_demo_audit.traded_version``),
+signal bar closed strictly after 2026-12-02 00:00 UTC; Δ = E[R | maker] − E[R | taker + mixed] of the journal R with
+setup strata and a bootstrap over signal days; gates and rule in ``cs.fwd_gate`` / ``cs.fwd_decision``.
 
 Trades: the demo-list samples of the close-entry setups' passports — S3, S14, S16, S38, S39, S40 from
 ``setup_passport/<setup>/cands`` (``verify_setup_passport.py``: top-N by turnover with the setup's floor, the demo
@@ -33,6 +40,7 @@ import json
 import logging
 import math
 import resource
+import sqlite3
 import sys
 import time
 from collections import Counter, defaultdict
@@ -45,15 +53,18 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import common_helpers as cmn  # noqa: E402
 import verify_s12_modules as v12  # noqa: E402
 import verify_setup_passport as vsp  # noqa: E402
 from verify_liquidation_flush import Fetcher, kline_rows  # noqa: E402
 
 from tradedesk.analytics import chase_split as cs  # noqa: E402
+from tradedesk.analytics import s12_demo_audit as s12a  # noqa: E402
 from tradedesk.analytics import setup_passport as sp  # noqa: E402
 from tradedesk.analytics.course_s14_ema import HOUR_MS, resample  # noqa: E402
 from tradedesk.analytics.liquidation_flush import holm  # noqa: E402
 from tradedesk.analytics.stop_management import chi2_sf, cochran_q  # noqa: E402
+from tradedesk.execution.demo_trader import DEFAULT_DB  # noqa: E402 - a read-only constant (the store path)
 
 CACHE = Path.home() / ".cache/tradedesk-agents"
 SETUPS = ("S3", "S12", "S14", "S16", "S38", "S39", "S40")  # every demo setup entering at the signal close
@@ -571,9 +582,147 @@ def stage_null(a: argparse.Namespace, _setups: tuple[str, ...]) -> None:
         )
 
 
+# ---------------------------------------------------------------- forward (b): the demo journal (registered 02.12)
+
+FWD_COLS = "link_id, setup, timeframe, signal_ts, status, closed_ts, opened_ts, entry_kind, version, rest_until"
+
+
+def fwd_rows(a: argparse.Namespace, *, blind: bool) -> list[dict[str, Any]]:
+    """``demo_trade`` rows of the close-entry setups from a read-only connection. ``blind``: ``r_multiple`` is replaced
+    by a 0.0 placeholder in SQL (NULL stays NULL), so the count stage never holds a journal R."""
+    r_col = "CASE WHEN r_multiple IS NULL THEN NULL ELSE 0.0 END" if blind else "r_multiple"
+    con = cmn.connect_ro(a.db)
+    try:
+        con.row_factory = sqlite3.Row
+        marks = ",".join("?" * len(cs.FWD_SETUPS))
+        q = f"SELECT {FWD_COLS}, {r_col} AS r_multiple FROM demo_trade WHERE setup IN ({marks})"  # noqa: S608 - fixed text
+        return [dict(r) for r in con.execute(q, cs.FWD_SETUPS)]
+    finally:
+        con.close()
+
+
+def fwd_split(rows: list[dict[str, Any]], now_ms: int) -> dict[str, list[dict[str, Any]]]:
+    by: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by[cs.fwd_classify(r, now_ms=now_ms)].append(r)
+    return by
+
+
+def fwd_count_table(fwd: list[dict[str, Any]]) -> tuple[int, int]:
+    emit("| сетап | maker | taker | mixed | taker + mixed | разом |")
+    emit("|---|---|---|---|---|---|")
+    tot: Counter[str] = Counter()
+    for s in cs.FWD_SETUPS:
+        c = Counter(str(r["entry_kind"]) for r in fwd if r["setup"] == s)
+        tot.update(c)
+        emit(f"| {s} | {c['maker']} | {c['taker']} | {c['mixed']} | {c['taker'] + c['mixed']} | {sum(c.values())} |")
+    ch = tot["taker"] + tot["mixed"]
+    emit(f"| **разом** | {tot['maker']} | {tot['taker']} | {tot['mixed']} | {ch} | {tot['maker'] + ch} |")
+    return tot["maker"], ch
+
+
+def fwd_header(a: argparse.Namespace, now_ms: int, rows: list[dict[str, Any]], by: dict[str, list[dict[str, Any]]]) -> tuple[int, int]:
+    emit(f"now {datetime.fromtimestamp(now_ms / 1000, UTC):%Y-%m-%d %H:%M} UTC; store {a.db} (read-only); rows of the setups {len(rows)}")
+    emit(
+        f"sample: setups {', '.join(cs.FWD_SETUPS)} (S12: traded version v4 / v9, s12_demo_audit.traded_version), status 'closed', "
+        f"r_multiple not NULL, closed by now, signal bar closed strictly after {ymd(cs.FWD_FROM_MS)} 00:00 UTC (signal_ts + timeframe)"
+    )
+    emit(
+        f"gates: n >= {cs.FWD_MIN_N} closed and >= {cs.FWD_MIN_GROUP} per group; reading on / after {ymd(cs.FWD_READ_MS)}, "
+        f"fallback {ymd(cs.FWD_FALLBACK_MS)} (below the gates then: descriptive only)"
+    )
+    emit()
+    emit("### Forward sample (n only)")
+    nm, nc = fwd_count_table(by.get("forward", []))
+    g = cs.fwd_gate(nm, nc, now_ms=now_ms)
+    emit()
+    emit(f"gate status at now: {g.status}; met {g.met}; missing: total {g.short_n}, maker {g.short_maker}, taker + mixed {g.short_chased}")
+    eta = cs.fwd_eta(nm, nc, now_ms=now_ms)
+    days = (now_ms - cs.FWD_FROM_MS) / DAY_MS
+    pace = f"pace since cutoff {days:.1f} days: maker {nm / days:.2f}/day, taker + mixed {nc / days:.2f}/day" if days > 0 else "no pace yet"
+    eta_s = "unknown (a group has no trade yet)" if eta is None else ymd(eta)
+    emit(f"descriptive ETA of the gates at the average pace: {eta_s} ({pace})")
+    if eta is not None:
+        read = max(eta, cs.FWD_READ_MS)
+        emit(
+            f"expected reading: {ymd(read) if read < cs.FWD_FALLBACK_MS else ymd(cs.FWD_FALLBACK_MS) + ' (fallback, descriptive if below the gates)'}"
+        )
+    emit()
+    seen = by.get("seen", [])
+    sm = sum(1 for r in seen if r["entry_kind"] == "maker")
+    emit(
+        f"seen before the registration (signal bar closed at / before the cutoff; descriptive only): maker {sm}, taker + mixed {len(seen) - sm}"
+    )
+    s12 = Counter(
+        f"{v} ({src})" for r in by.get("forward", []) if r["setup"] == "S12" for v, src in [s12a.traded_version(r, now_ms=now_ms)]
+    )
+    emit(f"S12 forward trades by traded version (source): {dict(sorted(s12.items()))}")
+    pending = Counter(
+        str(r["setup"]) for r in by.get("not closed", []) if r["status"] == "open" and (cs.fwd_signal_close(r) or 0) > cs.FWD_FROM_MS
+    )
+    emit(f"open now with signal after the cutoff (not counted): {sum(pending.values())} {dict(sorted(pending.items()))}")
+    excl = {k: len(v) for k, v in sorted(by.items()) if k not in ("forward", "seen")}
+    emit(f"left out by reason: {excl}")
+    emit(rss())
+    return nm, nc
+
+
+def stage_forward_count(a: argparse.Namespace, _setups: tuple[str, ...]) -> None:
+    """n by setup and group and the shortfall to the gates; the journal R is never read (placeholder in SQL)."""
+    now_ms = int(time.time() * 1000)
+    rows = fwd_rows(a, blind=True)
+    fwd_header(a, now_ms, rows, fwd_split(rows, now_ms))
+
+
+def _fwd_arrays(rs: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    r = np.array([float(x["r_multiple"]) for x in rs])
+    mk = np.array([bool(cs.fwd_group(x["entry_kind"])) for x in rs], dtype=bool)
+    st = np.array([str(x["setup"]) for x in rs])
+    dy = np.array([int(x["signal_ts"]) // DAY_MS for x in rs], dtype=np.int64)  # UTC day of the signal bar's open
+    return r, mk, st, dy
+
+
+def stage_forward(a: argparse.Namespace, _setups: tuple[str, ...]) -> None:
+    """The registered forward reading. Before the date gate (or below the n gates before the fallback) it prints n
+    only; afterwards Δ maker − (taker + mixed), its day-clustered CI and the decision; seen trades descriptive."""
+    now_ms = int(time.time() * 1000)
+    rows = fwd_rows(a, blind=True)
+    by = fwd_split(rows, now_ms)
+    nm, nc = fwd_header(a, now_ms, rows, by)
+    if not cs.fwd_gate(nm, nc, now_ms=now_ms).may_show_r:
+        emit()
+        emit("R and Δ are not printed: the registered date / n gate does not allow a reading yet.")
+        return
+    by = fwd_split(fwd_rows(a, blind=False), now_ms)  # the same classification, now with the journal R
+    fwd = by.get("forward", [])
+    r, mk, st, dy = _fwd_arrays(fwd)
+    out = cs.fwd_read(r, mk, st, dy, now_ms=now_ms)
+    g = out["gate"]
+    emit()
+    emit(f"### Forward reading ({g.status}); journal R from the actual fill (chase price and fees included), on risk_usd, not capital")
+    emit(f"Δ = E[R | maker] − E[R | taker + mixed], strata by setup: {fmt_d(out)}; clusters (signal days) {out['k']:.0f}")
+    emit(f"decision: {out['decision']}")
+    emit(f"descriptive raw means: maker {r[mk].mean():+.3f}R (n {mk.sum()}), taker + mixed {r[~mk].mean():+.3f}R (n {(~mk).sum()})")
+    emit()
+    emit("| сетап (описово) | n maker | E[R] maker | n taker+mixed | E[R] taker+mixed |")
+    emit("|---|---|---|---|---|")
+    for s in cs.FWD_SETUPS:
+        m1, m0 = (st == s) & mk, (st == s) & ~mk
+        f = lambda m: f"{r[m].mean():+.3f}" if m.any() else "—"  # noqa: E731
+        emit(f"| {s} | {m1.sum()} | {f(m1)} | {m0.sum()} | {f(m0)} |")
+    seen = by.get("seen", [])
+    if seen:
+        r2, mk2, st2, dy2 = _fwd_arrays(seen)
+        b = cs.diff_boot(r2, mk2, st2, dy2, n_boot=cs.FWD_N_BOOT, seed=cs.FWD_SEED)
+        emit()
+        emit(f"seen before the registration (descriptive only, no decision): {fmt_d(b)}")
+    emit(rss())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=("coverage", "full", "null"), required=True)
+    ap.add_argument("--stage", choices=("coverage", "full", "null", "forward-count", "forward"), required=True)
+    ap.add_argument("--db", type=Path, default=Path(DEFAULT_DB), help="forward stages: the store, opened read-only")
     ap.add_argument("--null-n", type=int, default=50_000, help="null stage: synthetic trades per stop")
     ap.add_argument("--null-ticks-hour", type=int, default=60, help="null stage: ticks per hour after the first hour")
     ap.add_argument("--setups", default=",".join(SETUPS))
@@ -592,7 +741,9 @@ def main() -> int:
     with (a.cache_dir / f"{tag}.txt").open("w") as f:
         OUT["f"] = f
         emit(f"# verify_chase_split --stage {a.stage} ({datetime.now(UTC):%Y-%m-%d %H:%M} UTC); setups {setups}")
-        {"coverage": stage_coverage, "full": stage_full, "null": stage_null}[a.stage](a, setups)
+        stages = {"coverage": stage_coverage, "full": stage_full, "null": stage_null}
+        stages |= {"forward-count": stage_forward_count, "forward": stage_forward}
+        stages[a.stage](a, setups)
     return 0
 
 

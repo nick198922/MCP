@@ -422,14 +422,20 @@ def test_fwd_eta() -> None:
     assert cs.fwd_eta(30, 20, now_ms=cs.FWD_FROM_MS) is None
 
 
-def test_script_forward_stages_hide_r_before_the_date(tmp_path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
-    import argparse
-    import sqlite3
+def _script():  # type: ignore[no-untyped-def]
     import sys
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
     import verify_chase_split as v
+
+    return v
+
+
+def _fwd_store(tmp_path):  # type: ignore[no-untyped-def]
+    """A synthetic ``demo_trade`` store: 140 maker (S3, +0.625R), 70 taker (S12 v9, -0.375R), 70 mixed (S3, -0.375R)
+    after the cutoff, one seen maker before it and one closed row with a NULL R."""
+    import sqlite3
 
     db = tmp_path / "store.sqlite"
     con = sqlite3.connect(db)
@@ -450,10 +456,18 @@ def test_script_forward_stages_hide_r_before_the_date(tmp_path, monkeypatch, cap
         for i in range(70)
     ]
     rows += [("seen", "S3", "4h", cs.FWD_FROM_MS - H4, "closed", cs.FWD_FROM_MS + D, None, "maker", "v3", None, 0.625)]
+    rows += [("noR", "S3", "4h", cs.FWD_FROM_MS + H4, "closed", cs.FWD_FROM_MS + D, None, "maker", "v3", None, None)]
     con.executemany("INSERT INTO demo_trade VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
     con.commit()
     con.close()
-    a = argparse.Namespace(db=db)
+    return db
+
+
+def test_script_forward_stages_hide_r_before_the_date(tmp_path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    import argparse
+
+    v = _script()
+    a = argparse.Namespace(db=_fwd_store(tmp_path))
 
     monkeypatch.setattr(v.time, "time", lambda: (cs.FWD_READ_MS - 1) / 1000)
     v.stage_forward_count(a, ())
@@ -468,3 +482,58 @@ def test_script_forward_stages_hide_r_before_the_date(tmp_path, monkeypatch, cap
     # S3 maker +0.625 vs S3 mixed -0.375 (Δ 1.0, weight 140 * 70 / 210); S12 has chased trades only (no weight)
     assert "Δ +1.000 [+1.000; +1.000]" in out and "decision: maker better" in out
     assert "seen before the registration (descriptive only" in out
+
+
+def test_script_blind_rows_carry_no_journal_r(tmp_path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    import argparse
+
+    v = _script()
+    a = argparse.Namespace(db=_fwd_store(tmp_path))
+    blind = {r["r_multiple"] for r in v.fwd_rows(a, blind=True)}
+    assert blind == {0.0, None}
+    assert {r["r_multiple"] for r in v.fwd_rows(a, blind=False)} == {0.625, -0.375, None}
+
+    # every row the forward stages hold before the date: placeholder or NULL, never the journal R
+    seen: list[object] = []
+    real = v.fwd_rows
+
+    def spy(a: argparse.Namespace, *, blind: bool) -> list[dict[str, object]]:
+        rows = real(a, blind=blind)
+        seen.extend(r["r_multiple"] for r in rows)
+        return rows
+
+    monkeypatch.setattr(v, "fwd_rows", spy)
+    monkeypatch.setattr(v.time, "time", lambda: (cs.FWD_READ_MS - 1) / 1000)
+    v.stage_forward_count(a, ())
+    v.stage_forward(a, ())
+    capsys.readouterr()
+    assert seen and set(seen) <= {0.0, None}
+
+
+def test_script_forward_rerun_keeps_the_first_reading(tmp_path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    import sys
+
+    v = _script()
+    db, out = _fwd_store(tmp_path), tmp_path / "out"
+    out.mkdir()
+    legacy = out / "forward.txt"
+    legacy.write_text("legacy\n")
+    monkeypatch.setattr(v, "OUT", {})  # main keeps the closed file in OUT; do not leak it into other tests
+    monkeypatch.setattr(sys, "argv", ["verify_chase_split.py", "--stage", "forward", "--db", str(db), "--cache-dir", str(out)])
+
+    monkeypatch.setattr(v.time, "time", lambda: AFTER_READ / 1000)
+    assert v.main() == 0
+    first = out / f"forward-{v.datetime.fromtimestamp(AFTER_READ / 1000, v.UTC):%Y%m%d-%H%M%S}.txt"
+    text = first.read_text()
+    assert "decision: maker better" in text
+
+    # the same second again: refused with a nonzero exit, the reading untouched
+    assert v.main() == 2
+    assert "refusing to overwrite" in capsys.readouterr().err
+    assert first.read_text() == text
+
+    # a later run writes its own file
+    monkeypatch.setattr(v.time, "time", lambda: (AFTER_READ + 60_000) / 1000)
+    assert v.main() == 0
+    assert sorted(p.name for p in out.iterdir()) == ["forward-20270116-000000.txt", "forward-20270116-000100.txt", "forward.txt"]
+    assert first.read_text() == text and legacy.read_text() == "legacy\n"

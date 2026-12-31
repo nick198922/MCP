@@ -159,6 +159,11 @@ class Settings:
     # history (~180 listed perps, ~4.3k rows a day). Off by default.
     collect_hl_oi_cap_enabled: bool = False
     collect_hl_oi_cap_seconds: int = 600
+    # Hyperliquid HIP-4 daily binaries (collector/hip4.py; IDEA-20261029-hip4-btc-daily-binary-vs-deribit, step 1): every
+    # `_seconds` both books of each recurring priceBinary 1d series, the underlying's mark and the Deribit digital (BTC,
+    # ETH), plus the underlying's 05:50 UTC 1m candle once a day. ~4 rows a run, no retention (forward-only). Off by default.
+    collect_hip4_enabled: bool = False
+    collect_hip4_seconds: int = 1800
     # Binance margin borrow / repay of the trailing 24 h (collector/margin_borrow.py): one snapshot per UTC hour of every
     # margin asset (1 request to the website's undocumented endpoint, which keeps no history). Ticks every `_seconds`,
     # fetches only while the current hour has no snapshot. ~510 rows an hour, ~0.6 MB a day; retention 0 = never pruned.
@@ -304,6 +309,8 @@ class Settings:
             retention_tradfi_spread_days=int(_float("TRADEDESK_RETENTION_TRADFI_SPREAD_DAYS", 365)),
             collect_hl_oi_cap_enabled=os.environ.get("TRADEDESK_COLLECT_HL_OI_CAP_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_hl_oi_cap_seconds=int(_float("TRADEDESK_COLLECT_HL_OI_CAP_SECONDS", 600)),
+            collect_hip4_enabled=os.environ.get("TRADEDESK_COLLECT_HIP4_ENABLED", "").lower() in ("1", "true", "yes"),
+            collect_hip4_seconds=int(_float("TRADEDESK_COLLECT_HIP4_SECONDS", 1800)),
             collect_margin_borrow_enabled=os.environ.get("TRADEDESK_COLLECT_MARGIN_BORROW_ENABLED", "").lower() in ("1", "true", "yes"),
             collect_margin_borrow_seconds=int(_float("TRADEDESK_COLLECT_MARGIN_BORROW_SECONDS", 600)),
             retention_margin_borrow_days=int(_float("TRADEDESK_RETENTION_MARGIN_BORROW_DAYS", 0)),

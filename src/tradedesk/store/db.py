@@ -530,6 +530,72 @@ class Store:
         cur = await self.conn.execute(sql + " ORDER BY ts, coin", args)
         return [dict(r) for r in await cur.fetchall()]
 
+    HIP4_COLUMNS = (
+        "underlying expiry_ms target yes_time_ms yes_bid yes_ask yes_bid_band_usd yes_ask_band_usd yes_levels no_time_ms "
+        "no_bid no_ask no_bid_band_usd no_ask_band_usd no_levels mark deribit_expiry deribit_ts deribit_forward deribit_iv "
+        "deribit_covered deribit_prob deribit_prob_flat missing"
+    ).split()
+
+    async def insert_hip4_snapshot(self, ts: int, rows: list[dict[str, Any]]) -> int:
+        """One run of the HIP-4 collector, a row per series. Idempotent per (ts, outcome): a repeat writes nothing
+        (returns the rows actually inserted). ``*_levels`` and ``missing`` are stored as JSON text. A row whose outcome
+        is not an int inside the SQLite INTEGER range is dropped, so it cannot fail the whole batch."""
+        cols = self.HIP4_COLUMNS
+        payload = []
+        for r in rows:
+            o = r.get("outcome")
+            if not isinstance(o, int) or isinstance(o, bool) or not 0 <= o < 2**63:
+                continue
+            if not r.get("underlying") or r.get("expiry_ms") is None or r.get("target") is None:
+                continue
+            vals = [json.dumps(r.get(c)) if c in ("yes_levels", "no_levels") and r.get(c) is not None else r.get(c) for c in cols]
+            vals[-1] = json.dumps(r.get("missing") or {}, sort_keys=True)
+            payload.append((ts, r["outcome"], *vals))
+        if not payload:
+            return 0
+        marks = ",".join("?" * (len(cols) + 2))
+        async with self._write():
+            before = self.conn.total_changes
+            await self.conn.executemany(f"INSERT OR IGNORE INTO hip4_snapshot (ts, outcome, {', '.join(cols)}) VALUES ({marks})", payload)
+        return self.conn.total_changes - before
+
+    async def hip4_rows(self, since_ts: int = 0, underlying: str | None = None) -> list[dict[str, Any]]:
+        """Stored HIP-4 snapshot rows with ts >= ``since_ts`` (optionally one ``underlying``), oldest first; JSON
+        columns decoded."""
+        sql, args = "SELECT * FROM hip4_snapshot WHERE ts >= ?", [since_ts]
+        if underlying is not None:
+            sql += " AND underlying = ?"
+            args.append(underlying)
+        cur = await self.conn.execute(sql + " ORDER BY ts, outcome", args)
+        return [_parse_json_cols(dict(r), ("yes_levels", "no_levels", "missing")) for r in await cur.fetchall()]
+
+    HIP4_CANDLE_COLUMNS = "open high low close volume trades".split()
+
+    async def insert_hip4_candle(self, underlying: str, fetched_ts: int, candle: dict[str, Any]) -> int:
+        """The underlying's 05:50 UTC 1m candle (analytics/hip4.pick_candle); the first one stored for a minute is kept."""
+        cols = self.HIP4_CANDLE_COLUMNS
+        marks = ",".join("?" * (len(cols) + 3))
+        async with self._write():
+            before = self.conn.total_changes
+            await self.conn.execute(
+                f"INSERT OR IGNORE INTO hip4_candle (underlying, open_ms, {', '.join(cols)}, fetched_ts) VALUES ({marks})",
+                (underlying, candle["open_ms"], *(candle.get(c) for c in cols), fetched_ts),
+            )
+        return self.conn.total_changes - before
+
+    async def hip4_candle_has(self, underlying: str, open_ms: int) -> bool:
+        cur = await self.conn.execute("SELECT 1 FROM hip4_candle WHERE underlying = ? AND open_ms = ?", (underlying, open_ms))
+        return await cur.fetchone() is not None
+
+    async def hip4_candles(self, underlying: str | None = None) -> list[dict[str, Any]]:
+        """Stored 05:50 UTC candles (optionally one ``underlying``), oldest first."""
+        sql, args = "SELECT * FROM hip4_candle", []
+        if underlying is not None:
+            sql += " WHERE underlying = ?"
+            args.append(underlying)
+        cur = await self.conn.execute(sql + " ORDER BY open_ms, underlying", args)
+        return [dict(r) for r in await cur.fetchall()]
+
     MARGIN_BORROW_COLUMNS = "borrow repay borrow_usd repay_usd".split()
 
     async def insert_margin_borrow(self, ts: int, fetched_ts: int, rows: list[dict[str, Any]]) -> int:

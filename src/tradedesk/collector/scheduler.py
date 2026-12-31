@@ -953,6 +953,10 @@ def build_default_scheduler(rt: "Runtime") -> Scheduler | None:
         from .hl_oi_cap import collect_hl_oi_cap  # noqa: PLC0415
 
         jobs.append(PeriodicJob(name="hl_oi_cap", period_seconds=s.collect_hl_oi_cap_seconds, fn=collect_hl_oi_cap))
+    if s.collect_hip4_enabled:
+        from .hip4 import collect_hip4  # noqa: PLC0415
+
+        jobs.append(PeriodicJob(name="hip4", period_seconds=s.collect_hip4_seconds, fn=collect_hip4))
     if s.collect_margin_borrow_enabled:
         from .margin_borrow import collect_margin_borrow  # noqa: PLC0415
 

@@ -330,12 +330,12 @@ def test_a_venue_switched_off_in_venues_is_not_expected(tmp_path):
     assert every["book_walls:coinbase"] == "low"  # the false alarm before the fix (2 of 3 days missing)
 
 
-def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
-    """deploy/features.env as committed (book-walls card item 1b, 2026-12-01; OKX and Bybit spot added 2026-12-30 for
-    the aggregated spot depth, savage card item 17): the service runs the Binance USD-M, Bybit and Binance spot
-    book-walls jobs under their old names and in their old regime (symbols, window, restart, coin minimums), plus OKX
-    and Bybit spot at the common minimum, and collector health no longer expects ``book_walls:coinbase``, whose stored
-    rows only age."""
+def test_features_env_book_walls_venues(tmp_path, monkeypatch):
+    """deploy/features.env as committed (Coinbase dropped 2026-12-01, book-walls card item 1b; OKX and Bybit spot added
+    2026-12-30 for the aggregated spot depth, savage card item 17; Coinbase back 2026-12-31, savage item 18): the service
+    runs the Binance USD-M, Bybit, Binance spot and Coinbase book-walls jobs under their old names and in their old
+    regime (symbols, window, restart, coin minimums), plus OKX and Bybit spot at the common minimum, and collector
+    health expects ``book_walls:coinbase`` again (``low`` until its 7-day window refills: expected)."""
     import dataclasses
 
     from tradedesk.collector.scheduler import build_default_scheduler
@@ -344,7 +344,7 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
     env: dict[str, str] = {}
     features.load(features.DEFAULT_PATH, env)  # the service's own loader; an empty environment overrides nothing
     assert env["TRADEDESK_COLLECT_BOOK_WALLS_ENABLED"] == "1"
-    assert env["TRADEDESK_COLLECT_BOOK_WALLS_VENUES"] == "binance,bybit,binance_spot,okx_spot,bybit_spot"
+    assert env["TRADEDESK_COLLECT_BOOK_WALLS_VENUES"] == "binance,bybit,binance_spot,coinbase,okx_spot,bybit_spot"
     walls_keys = [k for k in env if k.startswith("TRADEDESK_COLLECT_BOOK_WALLS_")]
     assert sorted(walls_keys) == ["TRADEDESK_COLLECT_BOOK_WALLS_ENABLED", "TRADEDESK_COLLECT_BOOK_WALLS_VENUES"]
     for k in [k for k in os.environ if k.startswith("TRADEDESK_COLLECT_BOOK_WALLS_")]:
@@ -356,7 +356,8 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
     rt = SimpleNamespace(settings=dataclasses.replace(d, collector_enabled=True, **walls), store=object())
     jobs = [j for j in build_default_scheduler(rt).jobs if j.name.startswith("book_walls")]
     assert [j.name for j in jobs] == [
-        "book_walls:binance", "book_walls:bybit", "book_walls:binance_spot", "book_walls:okx_spot", "book_walls:bybit_spot",
+        "book_walls:binance", "book_walls:bybit", "book_walls:binance_spot", "book_walls:coinbase", "book_walls:okx_spot",
+        "book_walls:bybit_spot",
     ]  # fmt: skip
     same = ("collect_book_walls_symbols", "collect_book_walls_window_seconds", "collect_book_walls_restart_seconds")
     assert [walls[k] for k in same] == [getattr(d, k) for k in same]  # only the venue list changed
@@ -365,16 +366,18 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
         "book_walls:binance": {"BTCUSDT": 25.0, "ETHUSDT": 750.0},
         "book_walls:bybit": {"BTCUSDT": 25.0, "ETHUSDT": 750.0},
         "book_walls:binance_spot": {"BTCUSDT": 25.0, "ETHUSDT": 375.0},
+        "book_walls:coinbase": {"BTC-USD": 25.0, "ETH-USD": 750.0},
         "book_walls:okx_spot": {"BTC-USDT": 25.0, "ETH-USDT": 750.0},
         "book_walls:bybit_spot": {"BTCUSDT": 25.0, "ETHUSDT": 750.0},
     }
     for j in jobs:
         assert j.period_seconds == d.collect_book_walls_restart_seconds
         assert {sym: t.min_qty for sym, t in j.fn.trackers.items()} == pinned[j.name]
-    # Health reads the same file: Coinbase's old minute rows stop and age, yet no book_walls:coinbase series is named
+    # Health reads the same file and expects Coinbase again; its rows that stopped 2 days ago (as after the 01.12-31.12
+    # pause) read 'low', the expected state for about a week after the restart
     switches = script.load_switches()
     assert SPEC["book_walls"] in ch.enabled_specs(switches)
-    assert ch.spec_groups(SPEC["book_walls"], switches) == ("binanceusdm", "bybit", "binance", "okx", "bybit_spot")
+    assert ch.spec_groups(SPEC["book_walls"], switches) == ("binanceusdm", "bybit", "binance", "coinbase", "okx", "bybit_spot")
     db = _fresh_db(tmp_path)
     con = sqlite3.connect(db)
     q = "INSERT INTO book_depth_minute (venue, symbol, ts, mid, spread, walls_bid, walls_ask, gaps, short_walls) VALUES (?,?,?,1.0,0.0,0,0,0,0)"
@@ -386,7 +389,7 @@ def test_features_env_drops_only_coinbase_book_walls(tmp_path, monkeypatch):
     res = {r["label"]: r["status"] for r in script.collect(db, switches, NOW) if r["name"] == "book_walls"}
     assert res == dict.fromkeys(
         ("book_walls:binanceusdm", "book_walls:bybit", "book_walls:binance", "book_walls:okx", "book_walls:bybit_spot"), "ok"
-    )
+    ) | {"book_walls:coinbase": "low"}
 
 
 def test_traders_gap_in_one_venue_is_visible_and_empty_db(tmp_path):

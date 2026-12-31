@@ -14,7 +14,9 @@ first minutes after the close did:
 - ``remaining_r``: the registered metric (revision 2026-12-02, after the critic's review, before any R): the part of
   the trade's R earned after the window, R - mark-to-market at the window's end. The raw R from the close is not
   comparable across a split defined by the same path's first minutes (under a martingale its difference equals the
-  groups' different window marks, about -0.1...-0.2R here), R_rem is (zero difference under H0).
+  groups' different window marks, about -0.1...-0.2R here), R_rem is (zero difference under H0);
+- ``fwd_*``: the registered forward (b) on the demo journal: sample, n and date gates, Δ maker − chased and the
+  decision rule (R and Δ only once the date gate allows them).
 
 Pure functions, no I/O; time enters only through the bars passed in. Prices in quote units; R in the unit ``ru`` the
 caller passes, which for the registered metric is the passport's risk unit (``passport_ru``: |close - stop| plus the
@@ -26,13 +28,17 @@ notional (0.00055 = 0.055 %).
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from statistics import NormalDist
 from typing import Any
 
 import numpy as np
 
 from tradedesk.analytics.course_s14_ema import Bars
+from tradedesk.analytics.s12_demo_audit import PASSPORT_OF, traded_version
+from tradedesk.analytics.setup_signals import TF_MS
 from tradedesk.analytics.stop_management import TAKER, Fees, StopRule, simulate_stop_rule
 
 MINUTE_MS = 60_000
@@ -415,3 +421,169 @@ def overall(vs: list[str]) -> str:
     if vs and all(v.startswith("✗") for v in vs):
         return "✗"
     return "≈" if "≈" in vs else "◯"
+
+
+# ---------------------------------------------------------------- forward (b) on the demo journal (registered 02.12)
+# The card's paragraph «Форвард (б)» of the registration «вхід, добраний ринком, проти заповненої лімітки»: closed
+# ``demo_trade`` rows of the close-entry setups (S12 with the v4 entry only, i.e. traded version v4 or v9), the signal
+# bar closed after 2026-12-02 00:00 UTC; Δ = E[R | 'maker'] − E[R | 'taker' + 'mixed'] of the journal R (from the
+# actual fill, the chase price and fees included), strata by setup (weights n1 n0 / (n1 + n0)), a 95 % percentile
+# bootstrap over clusters = UTC day of ``signal_ts`` (the signal bar's open, as ``signal_days.signal_day``). Reading on
+# or after 2027-01-15 once n >= 200 closed and >= 60 in each group, else on 2027-02-15 with the n there is (then
+# descriptive only). Trades whose signal closed at or before the cutoff were seen before the registration:
+# descriptive only. Nothing here reads a clock; ``now_ms`` is a parameter.
+
+
+def _utc_ms(y: int, mo: int, d: int) -> int:
+    return int(datetime(y, mo, d, tzinfo=UTC).timestamp()) * 1000
+
+
+FWD_SETUPS: tuple[str, ...] = ("S3", "S12", "S14", "S16", "S38", "S39", "S40")
+FWD_FROM_MS = _utc_ms(2026, 12, 2)  # the signal bar must close strictly after this instant
+FWD_READ_MS = _utc_ms(2027, 1, 15)  # first reading date (if the n gates hold)
+FWD_FALLBACK_MS = _utc_ms(2027, 2, 15)  # fallback date: read with the n there is, descriptive below the gates
+FWD_MIN_N = 200  # closed trades in the two groups together
+FWD_MIN_GROUP = 60  # closed trades in each group
+FWD_N_BOOT = 10_000
+FWD_SEED = 20261201  # the history stage's seed (scripts/verify_chase_split.py SEED)
+FWD_CHASED = ("taker", "mixed")
+DAY_MS = 24 * HOUR_MS
+
+
+def fwd_group(entry_kind: Any) -> bool | None:
+    """True for a maker entry, False for a chased one ('taker' or 'mixed'), None otherwise (unknown / missing)."""
+    if entry_kind == "maker":
+        return True
+    if entry_kind in FWD_CHASED:
+        return False
+    return None
+
+
+def fwd_signal_close(row: Mapping[str, Any]) -> int | None:
+    """Close time (ms) of the signal bar: ``signal_ts`` (its open) plus the timeframe; None if either is unknown."""
+    ts, tf = row.get("signal_ts"), TF_MS.get(str(row.get("timeframe")))
+    if tf is None or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    return int(ts) + tf
+
+
+def fwd_s12_v4_entry(row: Mapping[str, Any], *, now_ms: int) -> bool:
+    """An S12 row ran the v4 entry (close of the touch bar): its traded version (``s12_demo_audit.traded_version``:
+    the ``version`` column, else ``rest_until`` -> v7, else the epoch of the open time) maps to the v4 passport (v4, v9)."""
+    return PASSPORT_OF.get(traded_version(row, now_ms=now_ms)[0]) == "v4"
+
+
+FWD_REASONS = ("forward", "seen", "setup", "not closed", "no R", "closed after now", "S12 not v4 entry", "no timeframe", "no group")
+
+
+def fwd_classify(row: Mapping[str, Any], *, now_ms: int, from_ms: int = FWD_FROM_MS) -> str:
+    """Where a ``demo_trade`` row goes (first matching reason of ``FWD_REASONS`` order after the two samples):
+    'setup' (not a close-entry setup), 'not closed', 'no R' (``r_multiple`` missing or not finite), 'closed after now'
+    (``closed_ts`` missing or after ``now_ms``: the reading at ``now_ms`` never depends on later rows), 'S12 not v4
+    entry', 'no timeframe' (no signal close), 'no group' (``entry_kind`` not maker / taker / mixed); else 'forward' if
+    the signal bar closed strictly after ``from_ms``, 'seen' (descriptive only) if at or before it."""
+    if row.get("setup") not in FWD_SETUPS:
+        return "setup"
+    if row.get("status") != "closed":
+        return "not closed"
+    r = row.get("r_multiple")
+    if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r):
+        return "no R"
+    ct = row.get("closed_ts")
+    if isinstance(ct, bool) or not isinstance(ct, (int, float)) or ct > now_ms:
+        return "closed after now"
+    if row.get("setup") == "S12" and not fwd_s12_v4_entry(row, now_ms=now_ms):
+        return "S12 not v4 entry"
+    close = fwd_signal_close(row)
+    if close is None:
+        return "no timeframe"
+    if fwd_group(row.get("entry_kind")) is None:
+        return "no group"
+    return "forward" if close > from_ms else "seen"
+
+
+@dataclass(frozen=True)
+class FwdGate:
+    n_maker: int
+    n_chased: int
+    short_n: int  # closed trades still missing to FWD_MIN_N
+    short_maker: int  # maker trades missing to FWD_MIN_GROUP
+    short_chased: int  # chased trades missing to FWD_MIN_GROUP
+    met: bool  # all three n gates hold
+    status: str  # 'before' (< read date) | 'wait' (gates not met, < fallback) | 'read' | 'descriptive'
+
+    @property
+    def n(self) -> int:
+        return self.n_maker + self.n_chased
+
+    @property
+    def may_show_r(self) -> bool:
+        """R and Δ may be printed only on a reading ('read') or on / after the fallback date ('descriptive')."""
+        return self.status in ("read", "descriptive")
+
+
+def fwd_gate(
+    n_maker: int,
+    n_chased: int,
+    *,
+    now_ms: int,
+    read_ms: int = FWD_READ_MS,
+    fallback_ms: int = FWD_FALLBACK_MS,
+    min_n: int = FWD_MIN_N,
+    min_group: int = FWD_MIN_GROUP,
+) -> FwdGate:
+    """The registered n and date gates at ``now_ms``: before ``read_ms`` -> 'before' (no R whatever n is); from it, the
+    gates met -> 'read'; not met before ``fallback_ms`` -> 'wait' (no R); not met on / after it -> 'descriptive'."""
+    short_n = max(0, min_n - n_maker - n_chased)
+    short_m, short_c = max(0, min_group - n_maker), max(0, min_group - n_chased)
+    met = short_n == 0 and short_m == 0 and short_c == 0
+    if now_ms < read_ms:
+        status = "before"
+    elif met:
+        status = "read"
+    elif now_ms < fallback_ms:
+        status = "wait"
+    else:
+        status = "descriptive"
+    return FwdGate(n_maker, n_chased, short_n, short_m, short_c, met, status)
+
+
+def fwd_decision(lo: float, hi: float, status: str, useful: float = USEFUL_R) -> str:
+    """The registered rule on the 95 % CI [lo, hi] of Δ (maker − chased), only for status 'read': 'maker better' if
+    lo > 0; 'taker not worse' if hi < ``useful`` (0.05R); both statements when both hold (a CI inside (0, 0.05R)); else,
+    for any other status or a non-finite CI, 'descriptive'."""
+    if status != "read" or not (math.isfinite(lo) and math.isfinite(hi)):
+        return "descriptive"
+    out = [lab for ok, lab in ((lo > 0, "maker better"), (hi < useful, "taker not worse")) if ok]
+    return "; ".join(out) if out else "descriptive"
+
+
+def fwd_read(
+    r: Any, maker: Any, setups: Any, days: Any, *, now_ms: int, n_boot: int = FWD_N_BOOT, seed: int = FWD_SEED, **gate_kw: Any
+) -> dict[str, Any]:
+    """The forward reading of the registered sample (rows already classified 'forward' at ``now_ms``): journal R,
+    maker flags, setups (strata) and signal days (clusters). Always returns the gate; Δ (``stratified_diff`` weights),
+    its cluster-bootstrap CI and the decision are present only when ``gate.may_show_r``."""
+    mk = np.asarray(maker, dtype=bool)
+    gate = fwd_gate(int(mk.sum()), int((~mk).sum()), now_ms=now_ms, **gate_kw)
+    if not gate.may_show_r:
+        return {"gate": gate}
+    b = diff_boot(r, mk, setups, days, n_boot=n_boot, seed=seed)
+    return {"gate": gate, **b, "decision": fwd_decision(b["lo"], b["hi"], gate.status)}
+
+
+def fwd_eta(n_maker: int, n_chased: int, *, now_ms: int, from_ms: int = FWD_FROM_MS) -> int | None:
+    """Descriptive: the day (ms) the n gates would hold if each group kept its average pace since ``from_ms``
+    (closed forward trades per day); ``now_ms`` when they already hold, None when a needed group has no trade yet."""
+    days = (now_ms - from_ms) / DAY_MS
+    if days <= 0:
+        return None
+    need = [(FWD_MIN_GROUP - n_maker, n_maker), (FWD_MIN_GROUP - n_chased, n_chased), (FWD_MIN_N - n_maker - n_chased, n_maker + n_chased)]
+    wait = 0.0
+    for short, have in need:
+        if short <= 0:
+            continue
+        if have <= 0:
+            return None
+        wait = max(wait, short / (have / days))
+    return now_ms + math.ceil(wait * DAY_MS)

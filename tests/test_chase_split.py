@@ -246,3 +246,225 @@ def test_no_lookahead_after_window() -> None:
     wa, wb = cs.window(ma, T0, 10), cs.window(mb, T0, 10)
     assert cs.touched("long", 100.0, wa) == cs.touched("long", 100.0, wb) is False
     assert cs.demo_entry("long", 100.0, 96.0, wa) == cs.demo_entry("long", 100.0, 96.0, wb) == ("chased", 100.5, 9)
+
+
+# ---------------------------------------------------------------- forward (b) on the demo journal
+
+D = cs.DAY_MS
+H4 = 4 * cs.HOUR_MS
+AFTER_READ = cs.FWD_READ_MS + D
+AFTER_FALLBACK = cs.FWD_FALLBACK_MS + D
+
+
+def trow(**kw: object) -> dict[str, object]:
+    """A closed forward demo row (S3 4h maker, signal bar closing 4h after the cutoff), overridden by ``kw``."""
+    base: dict[str, object] = {
+        "setup": "S3",
+        "timeframe": "4h",
+        "signal_ts": cs.FWD_FROM_MS,
+        "status": "closed",
+        "r_multiple": 0.5,
+        "closed_ts": cs.FWD_FROM_MS + 2 * D,
+        "entry_kind": "maker",
+        "version": "v3",
+        "opened_ts": cs.FWD_FROM_MS + H4,
+    }
+    return {**base, **kw}
+
+
+def test_fwd_group() -> None:
+    assert cs.fwd_group("maker") is True
+    assert cs.fwd_group("taker") is False and cs.fwd_group("mixed") is False
+    assert cs.fwd_group(None) is None and cs.fwd_group("other") is None
+
+
+def test_fwd_classify_reasons_and_strict_cutoff() -> None:
+    now = AFTER_READ
+    assert cs.fwd_classify(trow(), now_ms=now) == "forward"
+    assert cs.fwd_classify(trow(setup="S28"), now_ms=now) == "setup"
+    assert cs.fwd_classify(trow(status="open"), now_ms=now) == "not closed"
+    assert cs.fwd_classify(trow(r_multiple=None), now_ms=now) == "no R"
+    assert cs.fwd_classify(trow(r_multiple=math.nan), now_ms=now) == "no R"
+    assert cs.fwd_classify(trow(closed_ts=now + 1), now_ms=now) == "closed after now"
+    assert cs.fwd_classify(trow(closed_ts=None), now_ms=now) == "closed after now"
+    assert cs.fwd_classify(trow(timeframe="15m"), now_ms=now) == "no timeframe"
+    assert cs.fwd_classify(trow(entry_kind=None), now_ms=now) == "no group"
+    # the signal bar's close (open + timeframe) must be strictly after the cutoff
+    assert cs.fwd_classify(trow(signal_ts=cs.FWD_FROM_MS - H4), now_ms=now) == "seen"
+    assert cs.fwd_classify(trow(signal_ts=cs.FWD_FROM_MS - H4 + 1), now_ms=now) == "forward"
+    assert cs.fwd_classify(trow(timeframe="1d", signal_ts=cs.FWD_FROM_MS - D), now_ms=now) == "seen"
+    assert cs.fwd_classify(trow(timeframe="1d", signal_ts=cs.FWD_FROM_MS - H4), now_ms=now) == "forward"
+    assert cs.fwd_signal_close(trow(timeframe="1d")) == cs.FWD_FROM_MS + D
+
+
+def test_fwd_classify_s12_entry_version() -> None:
+    now = AFTER_READ
+    s12 = {"setup": "S12", "version": "v9"}
+    assert cs.fwd_classify(trow(**s12), now_ms=now) == "forward"
+    assert cs.fwd_classify(trow(**{**s12, "version": "v4"}), now_ms=now) == "forward"
+    assert cs.fwd_classify(trow(**{**s12, "version": "v7"}), now_ms=now) == "S12 not v4 entry"
+    # untagged: a resting limit means v7; else the epoch of the open time (after 31.10 -> v9)
+    assert cs.fwd_classify(trow(setup="S12", version=None, rest_until=1), now_ms=now) == "S12 not v4 entry"
+    assert cs.fwd_classify(trow(setup="S12", version=None), now_ms=now) == "forward"
+    assert cs.fwd_classify(trow(setup="S12", version=None, opened_ts=None), now_ms=now) == "S12 not v4 entry"
+    assert cs.fwd_classify(trow(version="v7"), now_ms=now) == "forward"  # versions matter for S12 only
+
+
+def test_fwd_gate_dates_and_n() -> None:
+    g = cs.fwd_gate(140, 60, now_ms=cs.FWD_READ_MS - 1)
+    assert g.met and g.status == "before" and not g.may_show_r and g.n == 200
+    assert cs.fwd_gate(140, 60, now_ms=cs.FWD_READ_MS).status == "read"
+    assert cs.fwd_gate(140, 60, now_ms=AFTER_FALLBACK).status == "read"
+    g = cs.fwd_gate(150, 59, now_ms=AFTER_READ)
+    assert not g.met and g.status == "wait" and not g.may_show_r
+    assert (g.short_n, g.short_maker, g.short_chased) == (0, 0, 1)
+    g = cs.fwd_gate(100, 70, now_ms=AFTER_READ)
+    assert (g.short_n, g.short_maker, g.short_chased, g.status) == (30, 0, 0, "wait")
+    assert cs.fwd_gate(100, 70, now_ms=cs.FWD_FALLBACK_MS - 1).status == "wait"
+    g = cs.fwd_gate(100, 70, now_ms=cs.FWD_FALLBACK_MS)
+    assert g.status == "descriptive" and g.may_show_r
+    g = cs.fwd_gate(0, 0, now_ms=0)
+    assert (g.short_n, g.short_maker, g.short_chased) == (200, 60, 60)
+
+
+def test_fwd_decision_branches() -> None:
+    assert cs.fwd_decision(0.01, 0.30, "read") == "maker better"
+    assert cs.fwd_decision(-0.20, 0.04, "read") == "taker not worse"
+    assert cs.fwd_decision(0.01, 0.04, "read") == "maker better; taker not worse"
+    assert cs.fwd_decision(-0.20, 0.05, "read") == "descriptive"  # upper bound must be strictly below 0.05R
+    assert cs.fwd_decision(0.0, 0.30, "read") == "descriptive"  # lower bound must be strictly above 0
+    assert cs.fwd_decision(0.10, 0.30, "descriptive") == "descriptive"  # below the gates on the fallback date
+    assert cs.fwd_decision(0.10, 0.30, "wait") == "descriptive"
+    assert cs.fwd_decision(math.nan, 0.01, "read") == "descriptive"
+
+
+def test_fwd_read_hides_r_before_the_date() -> None:
+    r, mk = np.ones(300), np.r_[np.ones(150, bool), np.zeros(150, bool)]
+    st, dy = np.array(["S3"] * 300), np.arange(300) % 30
+    out = cs.fwd_read(r, mk, st, dy, now_ms=cs.FWD_READ_MS - 1, n_boot=50)
+    assert set(out) == {"gate"} and out["gate"].status == "before"
+    out = cs.fwd_read(r[:100], mk[:100], st[:100], dy[:100], now_ms=AFTER_READ, n_boot=50)
+    assert set(out) == {"gate"} and out["gate"].status == "wait"
+    out = cs.fwd_read(r[:100], mk[:100], st[:100], dy[:100], now_ms=AFTER_FALLBACK, n_boot=50)
+    assert out["gate"].status == "descriptive" and out["decision"] == "descriptive" and "d" in out
+
+
+def test_fwd_read_strata_remove_the_setup_mix() -> None:
+    # S3: maker 80 x +1.0, chased 20 x +0.8; S12: maker 20 x -1.0, chased 80 x -1.2. Within each setup Δ = +0.2;
+    # the raw pooled difference is 0.6 - (-0.8) = +1.4 because the setups' group mixes differ.
+    r = np.r_[np.full(80, 1.0), np.full(20, 0.8), np.full(20, -1.0), np.full(80, -1.2)]
+    mk = np.r_[np.ones(80, bool), np.zeros(20, bool), np.ones(20, bool), np.zeros(80, bool)]
+    st = np.array(["S3"] * 100 + ["S12"] * 100)
+    dy = np.arange(200) % 40
+    assert r[mk].mean() - r[~mk].mean() == pytest.approx(1.4)
+    out = cs.fwd_read(r, mk, st, dy, now_ms=AFTER_READ, n_boot=200)
+    assert out["gate"].status == "read"
+    assert out["d"] == pytest.approx(0.2) and out["lo"] == pytest.approx(0.2) and out["hi"] == pytest.approx(0.2)
+    assert out["decision"] == "maker better"
+
+
+def test_fwd_strata_weights() -> None:
+    # S3: n1 = n0 = 50, Δ 0.3 (weight 25); S14: n1 10, n0 90, Δ 0 (weight 9); S40: one group only (no weight)
+    r = np.r_[np.full(50, 0.3), np.zeros(50), np.zeros(100), np.full(7, 5.0)]
+    mk = np.r_[np.ones(50, bool), np.zeros(50, bool), np.ones(10, bool), np.zeros(90, bool), np.ones(7, bool)]
+    st = np.array(["S3"] * 100 + ["S14"] * 100 + ["S40"] * 7)
+    assert cs.stratified_diff(r, mk, st) == pytest.approx(25 * 0.3 / 34)
+
+
+def test_fwd_clusters_by_signal_day_widen_the_ci() -> None:
+    # 60 signal days, 5 trades each sharing the day's R and group: by day the effective n is 60, not 300
+    rng = np.random.default_rng(7)
+    day_r = rng.normal(0.0, 1.0, 60)
+    r = np.repeat(day_r, 5)
+    mk = np.repeat(np.arange(60) % 2 == 0, 5)
+    st = np.array(["S12"] * 300)
+    by_day = cs.fwd_read(r, mk, st, np.repeat(np.arange(60), 5), now_ms=AFTER_READ, n_boot=2000)
+    by_trade = cs.fwd_read(r, mk, st, np.arange(300), now_ms=AFTER_READ, n_boot=2000)
+    assert by_day["d"] == pytest.approx(by_trade["d"])
+    ratio = (by_day["hi"] - by_day["lo"]) / (by_trade["hi"] - by_trade["lo"])
+    assert 1.8 < ratio < 2.8  # about sqrt(5) = 2.24
+
+
+def test_fwd_reading_ignores_rows_closed_after_now() -> None:
+    now = AFTER_READ
+    rows = [
+        trow(
+            setup=s, entry_kind=k, r_multiple=float(i % 7) / 3 - 1, signal_ts=cs.FWD_FROM_MS + i * H4, closed_ts=cs.FWD_FROM_MS + i * H4 + D
+        )
+        for i, (s, k) in enumerate((s, k) for s in ("S3", "S38", "S39") for k in ("maker", "taker", "mixed", "maker") for _ in range(20))
+    ]
+
+    def read(rs: list[dict[str, object]]) -> dict[str, object]:
+        f = [x for x in rs if cs.fwd_classify(x, now_ms=now) == "forward"]
+        return cs.fwd_read(
+            [x["r_multiple"] for x in f],
+            [cs.fwd_group(x["entry_kind"]) for x in f],
+            [x["setup"] for x in f],
+            [int(x["signal_ts"]) // D for x in f],
+            now_ms=now,
+            n_boot=300,
+        )
+
+    before = read(rows)
+    later = [trow(entry_kind=k, r_multiple=v, closed_ts=now + 1 + i) for i, (k, v) in enumerate((("maker", 9.0), ("taker", -9.0)) * 50)]
+    after = read(rows + later)
+    assert before["gate"] == after["gate"] and before["gate"].status == "read"
+    for k in ("d", "lo", "hi", "decision"):
+        assert before[k] == after[k]
+
+
+def test_fwd_eta() -> None:
+    now = cs.FWD_FROM_MS + 10 * D
+    # pace 3 maker / day, 2 chased / day: maker gate in 10 days, chased in 20, the 200 total (150 short at 5 / day) in 30
+    assert cs.fwd_eta(30, 20, now_ms=now) == now + 30 * D
+    assert cs.fwd_eta(150, 60, now_ms=now) == now
+    assert cs.fwd_eta(30, 0, now_ms=now) is None
+    assert cs.fwd_eta(30, 20, now_ms=cs.FWD_FROM_MS) is None
+
+
+def test_script_forward_stages_hide_r_before_the_date(tmp_path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    import argparse
+    import sqlite3
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import verify_chase_split as v
+
+    db = tmp_path / "store.sqlite"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE demo_trade (link_id TEXT, setup TEXT, timeframe TEXT, signal_ts INTEGER, status TEXT, closed_ts INTEGER,"
+        " opened_ts INTEGER, entry_kind TEXT, version TEXT, rest_until INTEGER, r_multiple REAL)"
+    )
+    rows = [
+        (f"m{i}", "S3", "4h", cs.FWD_FROM_MS + i * H4, "closed", cs.FWD_FROM_MS + D + i * H4, None, "maker", "v3", None, 0.625)
+        for i in range(140)
+    ]
+    rows += [
+        (f"t{i}", "S12", "4h", cs.FWD_FROM_MS + i * H4, "closed", cs.FWD_FROM_MS + D + i * H4, None, "taker", "v9", None, -0.375)
+        for i in range(70)
+    ]
+    rows += [
+        (f"c{i}", "S3", "4h", cs.FWD_FROM_MS + i * H4, "closed", cs.FWD_FROM_MS + D + i * H4, None, "mixed", "v3", None, -0.375)
+        for i in range(70)
+    ]
+    rows += [("seen", "S3", "4h", cs.FWD_FROM_MS - H4, "closed", cs.FWD_FROM_MS + D, None, "maker", "v3", None, 0.625)]
+    con.executemany("INSERT INTO demo_trade VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+    a = argparse.Namespace(db=db)
+
+    monkeypatch.setattr(v.time, "time", lambda: (cs.FWD_READ_MS - 1) / 1000)
+    v.stage_forward_count(a, ())
+    v.stage_forward(a, ())
+    out = capsys.readouterr().out
+    assert "| **разом** | 140 | 70 | 70 | 140 | 280 |" in out and "gate status at now: before" in out
+    assert "not printed" in out and "Δ =" not in out and "0.625" not in out and "decision" not in out
+
+    monkeypatch.setattr(v.time, "time", lambda: AFTER_READ / 1000)
+    v.stage_forward(a, ())
+    out = capsys.readouterr().out
+    # S3 maker +0.625 vs S3 mixed -0.375 (Δ 1.0, weight 140 * 70 / 210); S12 has chased trades only (no weight)
+    assert "Δ +1.000 [+1.000; +1.000]" in out and "decision: maker better" in out
+    assert "seen before the registration (descriptive only" in out

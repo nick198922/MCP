@@ -161,6 +161,12 @@ SPECS: tuple[Spec, ...] = (
         note="one snapshot per UTC hour (ts = its start), job ticks every 10 min",
     ),
     Spec(
+        "hip4", "TRADEDESK_COLLECT_HIP4_ENABLED", "hip4_snapshot", "ts", HOUR, HOUR,
+        group_col="underlying", groups=("BTC", "ETH", "SOL", "HYPE"),
+        note="job every 1800 s from the service start (collector/hip4.py), ts = run time; a UTC hour counts with >= 1 row "
+        "per series; the series are those listed on 2026-12-31: one Hyperliquid drops shows here as a gap",
+    ),
+    Spec(
         "margin_borrow", "TRADEDESK_COLLECT_MARGIN_BORROW_ENABLED", "margin_borrow_snapshot", "ts", HOUR, HOUR + 20 * MINUTE,
         note="one snapshot per UTC hour of Binance's calculationTime (~5 min behind the clock), job ticks every 10 min",
     ),

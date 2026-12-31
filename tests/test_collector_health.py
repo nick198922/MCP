@@ -210,7 +210,7 @@ def test_every_collector_job_has_a_spec_or_an_exemption(monkeypatch):
 
     src = ROOT / "src" / "tradedesk"
     switches = sorted(set(re.findall(r'"(TRADEDESK_[A-Z0-9_]+_ENABLED)"', (src / "config.py").read_text(encoding="utf-8"))))
-    registered = set(re.findall(r'PeriodicJob\(\s*name=f?"([a-z_]+)', (src / "collector" / "scheduler.py").read_text(encoding="utf-8")))
+    registered = set(re.findall(r'PeriodicJob\(\s*name=f?"([a-z0-9_]+)', (src / "collector" / "scheduler.py").read_text(encoding="utf-8")))
     on = dict.fromkeys(switches, "1") | {
         "TRADEDESK_COLLECT_OHLCV_HIST_MARKETS": "binanceusdm:BTC/USDT:USDT:1h",  # the job needs a market to register
         "TRADEDESK_COLLECT_LIQUIDATIONS_VENUES": "binance,bybit,okx",

@@ -80,6 +80,7 @@ STORE_DECODERS = {
     "cycle_regime_log_rows": "components (collector only: compares `state`)",
     "exec_audit_list": "payload (execution only)",
     "record_trader_positions": "positions_json (returns a row count, collector only)",
+    "hip4_rows": "yes_levels, no_levels, missing (research / tests only: no tool reads it; RecursionError -> None)",
 }
 
 CLEAN_TAGS = "shown through clean_tags: a list of strings or skipped (items 352-354)"

@@ -356,5 +356,13 @@ class Hyperliquid:
             payload["nSigFigs"] = int(n_sig_figs)
         return await self._info(payload, ttl=1)
 
+    async def outcome_meta(self) -> Fetched:
+        """HIP-4 outcome markets listing (``outcomeMeta``), raw: parse with ``analytics.hip4.recurring_series``."""
+        return await self._info({"type": "outcomeMeta"}, ttl=60)
+
+    async def outcome_book(self, coin: str) -> Fetched:
+        """``l2Book`` of a HIP-4 outcome coin ``#<encoding>`` as given (no perp-name lookup), raw."""
+        return await self._info({"type": "l2Book", "coin": coin}, ttl=1)
+
     async def recent_trades(self, coin: str) -> Fetched:
         return await self._info({"type": "recentTrades", "coin": await self.resolve_coin(coin)}, ttl=2)

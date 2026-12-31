@@ -39,6 +39,10 @@ def test_missing_in_counts_and_longest_run() -> None:
     assert g.missing_in(grid(T0, 10), H, T0, T0 + 12 * H) == (2, 2)  # trailing hole
     assert g.missing_in(grid(T0 + 5 * H, 5), H, T0, T0 + 10 * H) == (5, 5)  # leading hole
     assert g.missing_in(t, H, T0 + 5 * H, T0 + 5 * H) == (0, 0)
+    # window edges: the bar at t_in is inside, the bar at hi is outside (half-open [t_in, hi))
+    assert g.missing_in(grid(T0, 48, drop=(0,)), H, T0, T0 + 24 * H) == (1, 1)
+    assert g.missing_in(grid(T0, 48, drop=(24,)), H, T0, T0 + 24 * H) == (0, 0)
+    assert g.missing_in(grid(T0, 48, drop=(24,)), H, T0, T0 + 25 * H) == (1, 1)
 
 
 def test_gap_inside_horizon_counted_and_dropped_from_clean_share() -> None:

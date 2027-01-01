@@ -244,6 +244,8 @@ def new_events(state: dict[str, Any]) -> tuple[bool, list[str]]:
         reasons.append("market data missing")
     elif mkt.get("zone_touch_ms") is not None:
         reasons.append(f"zone touched {ts(mkt['zone_touch_ms'])}")
+    if mkt.get("truncated"):
+        reasons.append("market data truncated")
     return bool(reasons), reasons
 
 
@@ -409,9 +411,12 @@ def db_state(path: Path, start_ms: int, end_ms: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- network (providers only)
 
 
-async def fetch_bars(ex: Any, start_ms: int, end_ms: int) -> list[Bar]:
-    """1m BTCUSDT spot bars with open time in [start_ms, end_ms), paginated (``PAGE`` per request)."""
-    bars: list[Bar] = []
+async def fetch_bars(ex: Any, start_ms: int, end_ms: int, into: list[Bar] | None = None) -> list[Bar]:
+    """1m BTCUSDT spot bars with open time in [start_ms, end_ms), paginated (``PAGE`` per request).
+
+    ``into`` is filled page by page, so a caller that catches a mid-pagination error still holds the bars fetched so far.
+    """
+    bars: list[Bar] = [] if into is None else into
     cur = start_ms
     while cur < end_ms:
         params = {"symbol": SYMBOL, "interval": "1m", "startTime": cur, "endTime": end_ms - 1, "limit": PAGE}
@@ -424,17 +429,18 @@ async def fetch_bars(ex: Any, start_ms: int, end_ms: int) -> list[Bar]:
 
 
 async def fetch_market(start_ms: int, end_ms: int) -> tuple[list[Bar], str | None]:
-    """Bars and None, or [] and the error text: never raises, so the NEW_EVENTS line is always printed."""
+    """Bars and None, or the bars fetched before a failure and the error text: never raises, so NEW_EVENTS is always printed."""
     rt = None
+    got: list[Bar] = []
     try:
         from tradedesk.server import build_server  # lazy: the pure helpers import without building the runtime
 
         _, rt = build_server()
-        return await fetch_bars(rt.exchanges, start_ms, end_ms), None
+        return await fetch_bars(rt.exchanges, start_ms, end_ms, got), None
     except ProviderError as e:
-        return [], f"{e.provider}: {e.reason} {e.detail}".strip()
+        return got, f"{e.provider}: {e.reason} {e.detail}".strip()
     except Exception as e:  # noqa: BLE001 - odd payload, bad config: reported as missing market data
-        return [], f"{type(e).__name__}: {e}"
+        return got, f"{type(e).__name__}: {e}"
     finally:
         if rt is not None:
             try:
@@ -524,6 +530,8 @@ def report(state: dict[str, Any]) -> list[str]:
     m = state["market"]
     if m.get("error"):
         L.append(f"market ERROR {m['error']}")
+    if m.get("truncated"):
+        L.append(f"market TRUNCATED {m['truncated']} (bars after it are missing, see gaps)")
     prev = m.get("prev_bar")
     if prev:
         diff = f" (diff vs --prev-close {m['prev_close_diff']:+.2f})" if m.get("prev_close_diff") is not None else ""
@@ -613,6 +621,9 @@ def main(argv: list[str] | None = None) -> int:
     }
     bars, err = asyncio.run(fetch_market(start_ms - MINUTE_MS, end_ms))
     state["market"] = {**market_state(bars, start_ms, end_ms, levels, zone, a.prev_close), "error": err}
+    if err and state["market"]["body"]:  # partial data: keep the bars, mark where they stop; NEW_EVENTS is not "missing"
+        state["market"]["error"] = None
+        state["market"]["truncated"] = f"last fetched bar {ts(bars[-1][0])}, then {err}"
     state["db"] = db_state(DB, start_ms, end_ms)
     state["new_events"] = new_events(state)
     for line in report(state):

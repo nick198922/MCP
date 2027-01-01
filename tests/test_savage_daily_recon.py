@@ -380,6 +380,132 @@ async def test_fetch_market_build_server_failure_returns_an_error(monkeypatch):
     assert await r.fetch_market(T0, T0 + M) == ([], "RuntimeError: bad config")
 
 
+class FailOnPageEx(FakeEx):
+    """Serves pages normally, raises ProviderError on the call number ``fail_on`` (1-based)."""
+
+    def __init__(self, rows: list, page: int, fail_on: int):
+        super().__init__(rows, page)
+        self.fail_on = fail_on
+
+    async def public_get(self, ex_id, endpoint, params, ttl=0):
+        if len(self.calls) + 1 == self.fail_on:
+            self.calls.append((ex_id, endpoint, dict(params)))
+            raise ProviderError("ccxt:binance", "network", "timeout")
+        return await super().public_get(ex_id, endpoint, params, ttl)
+
+
+def _patch_runtime(monkeypatch, ex) -> list:
+    import tradedesk.server as srv
+
+    closed: list = []
+
+    async def aclose():
+        closed.append(True)
+
+    monkeypatch.setattr(srv, "build_server", lambda: (None, SimpleNamespace(exchanges=ex, aclose=aclose)))
+    return closed
+
+
+async def test_fetch_market_keeps_bars_fetched_before_a_page_2_failure(monkeypatch):
+    rows = [raw(i, 100, 101, 99, 100, 2, 1) for i in range(6)]
+    closed = _patch_runtime(monkeypatch, FailOnPageEx(rows, page=3, fail_on=2))
+    bars, err = await r.fetch_market(T0, T0 + 6 * M)
+    assert [b[0] for b in bars] == [T0 + i * M for i in range(3)]
+    assert err == "ccxt:binance: network timeout" and closed == [True]
+
+
+async def test_fetch_market_failure_on_page_1_returns_no_bars(monkeypatch):
+    rows = [raw(i, 100, 101, 99, 100, 2, 1) for i in range(6)]
+    _patch_runtime(monkeypatch, FailOnPageEx(rows, page=3, fail_on=1))
+    assert await r.fetch_market(T0, T0 + 6 * M) == ([], "ccxt:binance: network timeout")
+
+
+def test_new_events_yes_when_market_data_is_truncated_without_an_error():
+    s = _quiet_state()
+    s["market"].update(truncated="last fetched bar 01.01 12:02, then x")
+    assert r.new_events(s) == (True, ["market data truncated"])
+    s["market"].update(zone_touch_ms=T0)  # a touch in the fetched part does not hide the truncation
+    assert r.new_events(s) == (True, ["zone touched 01.01 12:00", "market data truncated"])
+
+
+def _quiet_sources(monkeypatch, tmp_path: Path, start_ms: int) -> None:
+    """Every non-market source reads fine and reports nothing new (as in the quiet 'no' test)."""
+    (tmp_path / "f.csv").write_text("date,run_utc\n2026-12-31,2027-01-01T13:00:35\n")
+    (tmp_path / "p.jsonl").write_text(
+        json.dumps({"post": "8897", "date": "2026-12-31T15:37:25+00:00", "seen": "2026-12-31T15:40:14+00:00", "text": ""}) + "\n"
+    )
+    (tmp_path / "t.jsonl").write_text(json.dumps({"id": "a", "uploaded": "2026-12-08T14:35:00Z"}) + "\n")
+    for name, f in (("FACTORS", "f.csv"), ("MINUTES", "f.csv"), ("PUBLIC_LIVE", "p.jsonl"), ("TRADES", "t.jsonl")):
+        monkeypatch.setattr(r, name, tmp_path / f)
+    monkeypatch.setattr(r, "STREAM_IDS", tmp_path / "ids.txt")
+    monkeypatch.setattr(r, "CALLS", tmp_path / "calls.csv")
+    monkeypatch.setattr(r, "LIBRARY", tmp_path)
+    db = tmp_path / "td.sqlite"
+    _db(db, start_ms)
+    monkeypatch.setattr(r, "DB", db)
+
+
+def test_main_truncation_alone_makes_new_events_yes(monkeypatch, tmp_path, capsys):
+    fx, bars = _fixture_bars()
+    _quiet_sources(monkeypatch, tmp_path, fx["start_ms"])
+    part = bars[:10]
+
+    async def fake_market(start_ms, end_ms):
+        return part, "ccxt:binance: network timeout"
+
+    monkeypatch.setattr(r, "fetch_market", fake_market)
+    assert r.main(["--start", "2027-01-01T17:55", "--end", "2027-01-01T18:19"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[-1] == "NEW_EVENTS: yes (market data truncated)"
+
+
+def test_main_prev_bar_only_is_still_market_error(monkeypatch, tmp_path, capsys):
+    fx, bars = _fixture_bars()
+    _point_paths(monkeypatch, tmp_path)
+
+    async def fake_market(start_ms, end_ms):
+        return bars[:1], "ccxt:binance: network timeout"  # only the shared previous bar
+
+    monkeypatch.setattr(r, "fetch_market", fake_market)
+    assert r.main(["--start", "2027-01-01T17:55", "--end", "2027-01-01T18:19"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert "market ERROR ccxt:binance: network timeout" in lines
+    assert lines[-1].endswith("market data missing)")
+
+
+def test_main_marks_truncation_and_keeps_new_events_yes(monkeypatch, tmp_path, capsys):
+    fx, bars = _fixture_bars()
+    _point_paths(monkeypatch, tmp_path)
+    part = bars[:10]
+
+    async def fake_market(start_ms, end_ms):
+        return part, "ccxt:binance: network timeout"
+
+    monkeypatch.setattr(r, "fetch_market", fake_market)
+    out = tmp_path / "recon.json"
+    assert r.main(["--start", "2027-01-01T17:55", "--end", "2027-01-01T18:19", "--json-out", str(out)]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    trunc = [x for x in lines if x.startswith("market TRUNCATED")]
+    assert len(trunc) == 1 and f"last fetched bar {r.ts(part[-1][0])}" in trunc[0] and "network timeout" in trunc[0]
+    assert not any(x.startswith("market ERROR") for x in lines)
+    assert any(x.startswith("gaps ") and x != "gaps none" for x in lines)
+    assert lines[-1].startswith("NEW_EVENTS: yes") and "market data missing" not in lines[-1]
+    assert len(json.loads(out.read_text())["market"]["bars"]) == 9  # the shared bar is not part of the body
+
+
+def test_main_page_1_failure_is_still_market_missing(monkeypatch, tmp_path, capsys):
+    _point_paths(monkeypatch, tmp_path)
+
+    async def fake_market(start_ms, end_ms):
+        return [], "ccxt:binance: network timeout"
+
+    monkeypatch.setattr(r, "fetch_market", fake_market)
+    assert r.main(["--start", "2027-01-01T17:55", "--end", "2027-01-01T18:19"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert "market ERROR ccxt:binance: network timeout" in lines
+    assert lines[-1].startswith("NEW_EVENTS: yes") and lines[-1].endswith("market data missing)")
+
+
 def _point_paths(monkeypatch, tmp_path: Path) -> None:
     for name in ("FACTORS", "MINUTES", "PUBLIC_LIVE", "TRADES", "STREAM_IDS", "CALLS"):
         monkeypatch.setattr(r, name, tmp_path / f"{name.lower()}.txt")  # missing files

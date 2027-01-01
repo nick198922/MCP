@@ -17,8 +17,9 @@ Deribit option book through `rt.deribit`; no keys, nothing here trades. Per run:
 
 A failed part (one book, the contexts, Deribit) is NULL in its row with the reason in ``missing``; a malformed answer
 (wrong shapes, non-finite or out-of-range numbers) counts as a failed part, not as a crash. The row is written anyway
-and the other series are not touched. Only a run that finds no series at all (``outcomeMeta`` failed or lists none)
-fails, so the scheduler shows it. Off by default: TRADEDESK_COLLECT_HIP4_ENABLED=1.
+and the other series are not touched. Only a run whose ``outcomeMeta`` failed or was unusable (not a dict with an
+``outcomes`` list) fails, so the scheduler shows it; an answer listing no current series (between the 06:00 UTC expiry
+and the next listing) writes nothing and logs it at info. Off by default: TRADEDESK_COLLECT_HIP4_ENABLED=1.
 """
 
 from __future__ import annotations
@@ -185,8 +186,9 @@ async def _candles(rt: "Runtime", underlyings: list[str], now_ms: int) -> int:
 
 
 async def collect_hip4(rt: "Runtime") -> int:
-    """Collector job. Returns the snapshot rows written. Raises (the scheduler records it) only when no series was
-    found; every other failure is a ``missing`` entry of the affected rows."""
+    """Collector job. Returns the snapshot rows written. Raises (the scheduler records it) only when ``outcomeMeta``
+    failed or its answer is unusable; an answer without a current series (the window after the 06:00 UTC expiry)
+    returns 0 with a log line. Every other failure is a ``missing`` entry of the affected rows."""
     if rt.store is None:
         log.warning("hip4: no SQLite store (set TRADEDESK_DB_PATH), nothing recorded")
         return 0
@@ -195,10 +197,14 @@ async def collect_hip4(rt: "Runtime") -> int:
     ts = int(now.timestamp())
     f, why = await _fetch(rt.hyperliquid.outcome_meta(), "hyperliquid outcomeMeta")
     meta = f.data if f is not None else None
+    if not isinstance(meta, dict) or not isinstance(meta.get("outcomes"), list):
+        raise RuntimeError(f"hip4: no current priceBinary 1d series ({why or 'outcomeMeta answer without an outcomes list'})")
     series = daily_binaries(meta, ts * 1000)
     _log_skipped(meta, {s["outcome"] for s in series}, ts * 1000)
     if not series:
-        raise RuntimeError(f"hip4: no current priceBinary 1d series ({why or 'outcomeMeta lists none'})")
+        # Expected daily: between the 06:00 UTC expiry and the listing of the next series only expired ones are listed.
+        log.info("hip4: outcomeMeta lists no current priceBinary 1d series at %d, nothing to record", ts)
+        return 0
     f, ctx_why = await _fetch(rt.hyperliquid.asset_contexts(), "hyperliquid metaAndAssetCtxs")
     ctx = f.data if f is not None and isinstance(f.data, list) else []
     marks = {r["coin"]: _finite(r.get("mark_px")) for r in ctx if isinstance(r, dict) and isinstance(r.get("coin"), str)}

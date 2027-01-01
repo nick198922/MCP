@@ -308,24 +308,67 @@ async def test_candle_is_read_only_90_s_after_its_minute_closed(tmp_path, after_
         await rt.aclose()
 
 
-@pytest.mark.parametrize("why", ["outcomeMeta down", "expired"])
-async def test_no_series_fails_the_run_and_writes_nothing(tmp_path, why):
-    rt, _, _ = _rt(tmp_path, opts={"down": {"outcomeMeta"}} if why == "outcomeMeta down" else None)
-    if why == "expired":
-        rt.now = lambda: datetime(2026, 11, 27, 6, tzinfo=UTC)
+async def _one_scheduled_run(rt: Runtime) -> PeriodicJob:
+    job = PeriodicJob(name="hip4", period_seconds=3600, fn=collect_hip4)
+    sched = Scheduler(rt, [job])
+    await sched.start()
     try:
-        with pytest.raises(RuntimeError, match="hip4: no current priceBinary 1d series"):
+        await wait_until(lambda: job.metrics.runs >= 1)
+    finally:
+        await sched.stop()
+    return job
+
+
+@pytest.mark.parametrize(
+    ("opts", "reason"),
+    [
+        ({"down": {"outcomeMeta"}}, "hyperliquid backend_error"),
+        ({"meta": ["not", "a", "dict"]}, "without an outcomes list"),
+        ({"meta": {"outcomes": "x"}}, "without an outcomes list"),
+    ],
+)
+async def test_failed_or_unusable_outcome_meta_fails_the_run_and_writes_nothing(tmp_path, opts, reason):
+    rt, _, _ = _rt(tmp_path, opts=opts)
+    try:
+        with pytest.raises(RuntimeError, match="hip4: no current priceBinary 1d series") as e:
             await collect_hip4(rt)
+        assert reason in str(e.value)
         assert await rt.store.hip4_rows() == []
         # in the scheduler that is a recorded failure (system_health shows it), not a crash of the loop
-        job = PeriodicJob(name="hip4", period_seconds=3600, fn=collect_hip4)
-        sched = Scheduler(rt, [job])
-        await sched.start()
-        try:
-            await wait_until(lambda: job.metrics.runs >= 1)
-        finally:
-            await sched.stop()
+        job = await _one_scheduled_run(rt)
         assert job.metrics.failures == 1 and "no current priceBinary 1d series" in job.metrics.last_error
+    finally:
+        await rt.aclose()
+
+
+async def test_answer_with_only_expired_series_returns_zero_and_logs_it(tmp_path, caplog):
+    # the daily window between the 06:00 UTC expiry and the next listing: before item 665 a RuntimeError, i.e. a false
+    # failure in system_health every day
+    rt, calls, _ = _rt(tmp_path)
+    rt.now = lambda: datetime(2026, 11, 27, 6, tzinfo=UTC)
+    try:
+        with caplog.at_level(logging.INFO, logger="tradedesk.collector"):
+            assert await collect_hip4(rt) == 0
+        assert "hip4: outcomeMeta lists no current priceBinary 1d series" in caplog.text
+        assert await rt.store.hip4_rows() == [] and await rt.store.hip4_candles() == []
+        assert [t for t, _ in calls] == ["outcomeMeta"]  # nothing else is asked
+        job = await _one_scheduled_run(rt)
+        assert job.metrics.failures == 0 and job.metrics.last_error is None
+    finally:
+        await rt.aclose()
+
+
+async def test_series_on_a_non_plain_ticker_is_skipped_and_logged_at_info(tmp_path, caplog):
+    # HL lists lower-case tickers such as kPEPE; _TICKER leaves them out, and the skip must be visible (review 31.12 p. 6)
+    desc = BTC_DESC.replace("underlying:BTC", "underlying:kPEPE")
+    rt, calls, _ = _rt(tmp_path, opts={"meta": _meta([{"outcome": 47999, "description": desc}])})
+    try:
+        with caplog.at_level(logging.INFO, logger="tradedesk.collector"):
+            assert await collect_hip4(rt) == 4
+        assert [(r["outcome"], r["underlying"]) for r in await rt.store.hip4_rows()] == SERIES
+        assert ("l2Book", "#479990") not in calls
+        skipped = [r for r in caplog.records if "skipped priceBinary 1d outcomes" in r.getMessage()]
+        assert len(skipped) == 1 and skipped[0].levelno == logging.INFO and "47999" in skipped[0].getMessage()
     finally:
         await rt.aclose()
 

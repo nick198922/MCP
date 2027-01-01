@@ -1,0 +1,7 @@
+# 2027-01-01: hip4 — вікно без поточної серії більше не збій (пункт 665)
+
+- **Що:** `collect_hip4` (`src/tradedesk/collector/hip4.py`) розрізняє два випадки. `outcomeMeta` не відповів або відповідь непридатна (не dict або без списку `outcomes`) — як і раніше `RuntimeError`, scheduler фіксує збій, `system_health` його показує. `outcomeMeta` відповів, але поточної серії `priceBinary` 1d нема (щодобове вікно між експірацією 06:00 UTC і лістингом наступної) — джоб повертає 0, пише `log.info` «outcomeMeta lists no current priceBinary 1d series» і більше нічого не запитує. Рев'ю [2026-12-31-hip4-collect](../reviews/2026-12-31-hip4-collect.md), п. 5.
+- **Тікер поза `_TICKER` (п. 6 рев'ю):** `_log_skipped` уже писав такі серії (напр. `kPEPE`) у `log.info` разом із кривими expiry і target, тому код не змінено; додано тест, що пропуск записано саме на рівні INFO з id серії.
+- **Тести** (`tests/test_hip4_collect.py`): збій `outcomeMeta` (HTTP 500), відповідь-список і `outcomes` не список → `RuntimeError` і збій у scheduler; лише прострочені серії → 0, рядок у лозі, жодних інших запитів, у scheduler `failures == 0`; серія на `kPEPE` пропущена й записана в лог на INFO, решта 4 серії записані. Старий тест «expired → RuntimeError» замінено новим, бо саме цю поведінку й виправлено.
+- **Перевірка:** `uv run pytest -q tests/ -k hip4` — 59 passed, 1 skipped; `make lint` чистий.
+- **Що стане кращим:** `system_health` не показує щодобових хибних збоїв hip4, а справжні (біржа не відповіла або віддала сміття) лишаються збоями.

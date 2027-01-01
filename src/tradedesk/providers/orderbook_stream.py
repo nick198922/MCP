@@ -21,8 +21,8 @@ Spot (checked live 2026-11-18 from the server, samples in tests/fixtures/book_wa
 * Coinbase: the Exchange feed's ``level2`` channel needs a key ("level2, level3, and full channels now require
   authentication"), so the public Advanced Trade feed is used: ``level2`` (a full-book ``snapshot`` per product, then
   ``update``s; asks are ``side: "offer"``), ``market_trades`` and ``heartbeats``, one subscribe message per channel.
-  Every message of a connection carries ``sequence_num`` counting from 0; a skipped number ends the connection
-  (``CoinbaseSequence``), so the next one sends a fresh snapshot. The snapshot is the whole book (4.2 MB for BTC-USD),
+  Every message of a connection carries ``sequence_num`` counting from 0; a skipped number, or an ``l2_data`` message
+  the parser would drop, ends the connection (``CoinbaseSequence``), so the next one sends a fresh snapshot. The snapshot is the whole book (4.2 MB for BTC-USD),
   hence a larger frame cap (``COINBASE_MAX_FRAME``).
 
 More spot (checked live 2026-12-30 from the server, samples in tests/fixtures/book_walls_spot2_live_2026-12-30.json;
@@ -379,6 +379,25 @@ _COINBASE_KIND = {"snapshot": "snapshot", "update": "delta"}
 _COINBASE_TAKER = {"BUY": "sell", "SELL": "buy"}  # ``side`` is the maker's: a resting buy was hit by a taker sell
 
 
+def _coinbase_l2_entry(msg: dict[str, Any], ev: Any) -> dict[str, Any] | None:
+    """One event of a Coinbase ``l2_data`` message -> book row; None when malformed (unknown ``type``, no
+    ``product_id`` / ``updates``, a bad side, level or time). ``parse_coinbase`` and ``CoinbaseSequence`` share it, so
+    every event the parser drops also fails the connection (a lost diff must not stay out of the book until the next
+    snapshot)."""
+    try:
+        kind, symbol, ups = _COINBASE_KIND[ev["type"]], str(ev["product_id"]), ev["updates"]
+        raw: dict[str, list[tuple[Any, Any]]] = {"bid": [], "offer": []}
+        for u in ups:
+            raw[u["side"]].append((u["price_level"], u["new_quantity"]))
+        ts = iso_ms(ups[0]["event_time"] if ups else msg["timestamp"])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    bids, asks = levels_of(raw["bid"]), levels_of(raw["offer"])
+    if bids is None or asks is None:
+        return None
+    return {"kind": kind, "symbol": symbol, "ts": ts, "u": None, "bids": bids, "asks": asks}
+
+
 def parse_coinbase(msg: Any) -> list[dict[str, Any]]:
     """An Advanced Trade ``l2_data`` or ``market_trades`` message -> rows; [] for subscriptions, heartbeats, the
     ``snapshot`` of recent trades (older than the book) and other channels."""
@@ -392,20 +411,11 @@ def parse_coinbase(msg: Any) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for ev in events:
         if channel == "l2_data":
-            try:
-                kind, symbol, ups = _COINBASE_KIND[ev["type"]], str(ev["product_id"]), ev["updates"]
-                raw: dict[str, list[tuple[Any, Any]]] = {"bid": [], "offer": []}
-                for u in ups:
-                    raw[u["side"]].append((u["price_level"], u["new_quantity"]))
-                ts = iso_ms(ups[0]["event_time"] if ups else msg["timestamp"])
-            except (KeyError, TypeError, ValueError, IndexError):
+            row = _coinbase_l2_entry(msg, ev)
+            if row is None:
                 _bad()
                 continue
-            bids, asks = levels_of(raw["bid"]), levels_of(raw["offer"])
-            if bids is None or asks is None:
-                _bad()
-                continue
-            rows.append({"kind": kind, "symbol": symbol, "ts": ts, "u": None, "bids": bids, "asks": asks})
+            rows.append(row)
             continue
         if not isinstance(ev, dict) or ev.get("type") != "update":
             continue
@@ -431,23 +441,49 @@ def parse_coinbase(msg: Any) -> list[dict[str, Any]]:
 class CoinbaseSequence:
     """``error_of`` of the Coinbase connection: an ``error`` message, or a ``sequence_num`` that is not the previous
     one + 1 (it numbers every message of a connection from 0), fails the connection. ``_ws_consume`` then reconnects
-    and the new subscription sends a fresh snapshot, the only way back for a book that lost an update."""
+    and the new subscription sends a fresh snapshot, the only way back for a book that lost an update. An ``l2_data``
+    message that ``parse_coinbase`` would drop, wholly or in part (``events`` not a list, an event that
+    ``_coinbase_l2_entry`` rejects), fails the connection too: its diff is lost, so the book must resync. A bad
+    ``market_trades`` message does not: the parser drops just that trade and the book does not depend on it.
+
+    The book rows of an ``l2_data`` message that passes are kept, and ``parse`` (the connection's parser, called by
+    ``_ws_consume`` right after this check on the same object) returns them instead of parsing the message again (a
+    snapshot is the whole book). Any other message goes to ``parse_coinbase``."""
 
     def __init__(self) -> None:
         self.last: int | None = None
+        self._l2: tuple[Any, list[dict[str, Any]]] | None = None  # (message, its rows); the message by reference
+
+    def parse(self, msg: Any) -> list[dict[str, Any]]:
+        """``parse_coinbase(msg)``, reusing the rows this check built when ``msg`` is the message it just passed."""
+        cached, self._l2 = self._l2, None
+        if cached is not None and cached[0] is msg:
+            return cached[1]
+        return parse_coinbase(msg)
 
     def __call__(self, event: Any) -> str | None:
+        self._l2 = None
         if not isinstance(event, dict):
             return None
         if event.get("type") == "error":
             return ws_mod._clip(f"coinbase error: {event.get('message')}: {event.get('reason')}")
         n = event.get("sequence_num")
-        if not isinstance(n, int) or isinstance(n, bool):
+        if isinstance(n, int) and not isinstance(n, bool):
+            prev, self.last = self.last, n
+            if not (n == 0 or prev is None or n == prev + 1):  # 0: a new connection
+                return f"coinbase sequence_num {prev} -> {n}"
+        if event.get("channel") != "l2_data":
             return None
-        prev, self.last = self.last, n
-        if n == 0 or prev is None or n == prev + 1:  # 0: a new connection
-            return None
-        return f"coinbase sequence_num {prev} -> {n}"
+        events = event.get("events")
+        rows: list[dict[str, Any]] = []
+        for ev in events if isinstance(events, list) else [None]:
+            row = _coinbase_l2_entry(event, ev)
+            if row is None:
+                product = ev.get("product_id") if isinstance(ev, dict) else None
+                return ws_mod._clip(f"coinbase l2_data {product} malformed message (sequence_num {n})")
+            rows.append(row)
+        self._l2 = (event, rows)
+        return None
 
 
 async def coinbase_book_stream(products: list[str], *, max_seconds: float, stats: StreamGroup) -> AsyncIterator[dict[str, Any]]:
@@ -455,13 +491,14 @@ async def coinbase_book_stream(products: list[str], *, max_seconds: float, stats
     products ('BTC-USD') on one connection (feed name 'book')."""
     subs: list[dict[str, Any]] = [{"type": "subscribe", "product_ids": products, "channel": c} for c in ("level2", "market_trades")]
     subs.append({"type": "subscribe", "channel": "heartbeats"})
+    seq = CoinbaseSequence()  # the check and the parser share it: each l2_data message is parsed once
     feed = ws_mod._ws_consume(
         COINBASE_WS,
         subs,
-        parse_coinbase,
+        seq.parse,
         max_seconds=max_seconds,
         stats=stats.feeds.setdefault("book", StreamStats()),
-        error_of=CoinbaseSequence(),
+        error_of=seq,
         max_size=COINBASE_MAX_FRAME,
         lifecycle="book",
         label="book coinbase:book",

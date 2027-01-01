@@ -134,6 +134,59 @@ def test_coinbase_sequence_check():
     assert err.startswith("coinbase error: Failed to subscribe: level2, level3, and full channels now require authentication")
 
 
+def _broken_l2():
+    """``l2_data`` messages that ``parse_coinbase`` rejects, one per way to break them."""
+    out = {}
+    for name, edit in {
+        "bad_type": lambda m: m["events"][0].__setitem__("type", "partial"),
+        "no_type": lambda m: m["events"][0].pop("type"),
+        "no_product": lambda m: m["events"][0].pop("product_id"),
+        "no_updates": lambda m: m["events"][0].pop("updates"),
+        "updates_not_list": lambda m: m["events"][0].__setitem__("updates", 5),
+        "bad_side": lambda m: m["events"][0]["updates"][0].__setitem__("side", "ask"),
+        "no_side": lambda m: m["events"][0]["updates"][0].pop("side"),
+        "bad_qty": lambda m: m["events"][0]["updates"][0].__setitem__("new_quantity", "-1"),
+        "qty_x": lambda m: m["events"][0]["updates"][0].__setitem__("new_quantity", "x"),
+        "no_price": lambda m: m["events"][0]["updates"][0].pop("price_level"),
+        "bad_time": lambda m: m["events"][0]["updates"][0].__setitem__("event_time", "soon"),
+        "event_not_dict": lambda m: m["events"].__setitem__(0, "x"),
+        "events_not_list": lambda m: m.__setitem__("events", {"x": 1}),
+        "no_events": lambda m: m.pop("events"),
+    }.items():
+        m = _copy(CB["l2_data:update"])
+        edit(m)
+        out[name] = m
+    return out
+
+
+@pytest.mark.parametrize("name", list(_broken_l2()))
+def test_coinbase_sequence_breaks_on_an_l2_message_the_parser_rejects(name):
+    """IDEA-20261219-savage-system item 18: a dropped ``l2_data`` update used to pass the sequence check, so the book
+    lived without that diff (a phantom level, a false wall) until the next snapshot; OKX already resyncs on it."""
+    msg = _broken_l2()[name]
+    with count_bad_rows() as n:
+        assert obs.parse_coinbase(msg) == [] and n.n >= 1  # the parser rejects it ...
+    seq = obs.CoinbaseSequence()
+    assert seq(_seq(CB["l2_data:snapshot"], 0)) is None and seq(_seq(CB["l2_data:update"], 1)) is None
+    err = seq(_seq(msg, 2))  # the next number: only the content is wrong
+    assert err is not None and err.startswith("coinbase l2_data") and "malformed" in err  # ... so the stream resyncs
+
+
+def test_coinbase_sequence_lets_through_what_the_parser_accepts_or_ignores():
+    seq = obs.CoinbaseSequence()
+    empty = {"channel": "l2_data", "timestamp": "2026-11-18T19:13:06.227597Z", "sequence_num": 0, "events": []}
+    no_updates = _copy(CB["l2_data:update"])
+    no_updates["events"][0]["updates"] = []  # nothing changed: the message time stands in for the event time
+    bad_trade = _copy(CB["market_trades:update"])
+    bad_trade["events"][0]["trades"][0]["side"] = "HOLD"
+    with count_bad_rows() as n:
+        assert obs.parse_coinbase(empty) == [] and len(obs.parse_coinbase(no_updates)) == 1 and n.n == 0
+    assert seq(empty) is None and seq(_seq(no_updates, 1)) is None
+    quiet = [CB[k] for k in ("subscriptions", "heartbeats", "market_trades:snapshot", "market_trades:update")]
+    # a bad trade is dropped alone (counted by the parser): the book does not depend on it
+    assert [seq(_seq(m, i)) for i, m in enumerate([*quiet, bad_trade], start=2)] == [None] * 5
+
+
 # ---------- stream plumbing (fake sockets, no network) ----------
 
 
@@ -193,6 +246,108 @@ async def test_coinbase_sequence_gap_drops_the_connection_and_resubscribes():
     assert fake.sent == subs * 2  # every subscribe message, in order, on each connection
 
 
+async def test_coinbase_malformed_update_drops_the_connection_and_resyncs():
+    snap, upd = CB["l2_data:snapshot"], CB["l2_data:update"]
+    bad = _seq(upd, 2)
+    bad["events"][0]["updates"][0]["side"] = "ask"  # the parser drops it; the diff is lost
+    fake = _RecConnect([[_seq(snap, 0), _seq(upd, 1), bad, _seq(upd, 3)], [_seq(snap, 0), _seq(upd, 1)]])
+    st = StreamStats()
+    rows = await _drain(
+        liq._ws_consume(
+            "wss://cb",
+            [{"type": "subscribe", "channel": "level2"}],
+            obs.parse_coinbase,
+            max_seconds=0.3,
+            stats=st,
+            error_of=obs.CoinbaseSequence(),
+            connect=fake,
+            backoff_base=0.01,
+            lifecycle="book",
+            label="book coinbase:book",
+        )  # fmt: skip
+    )
+    # sequence_num 3 chains to the dropped 2 but is never applied: the book restarts from the new snapshot
+    assert [r["kind"] for r in rows] == ["_open", "snapshot", "delta", "_drop", "_open", "snapshot", "delta"]
+    assert "coinbase l2_data ETH-USD malformed" in rows[3]["error"] and st.failures == 1 and st.reconnects == 1
+
+
+def _count_l2_entry(monkeypatch):
+    calls = []
+    real = obs._coinbase_l2_entry
+
+    def counted(msg, ev):
+        calls.append(ev)
+        return real(msg, ev)
+
+    monkeypatch.setattr(obs, "_coinbase_l2_entry", counted)
+    return calls
+
+
+async def _cb_rows(script, parser, seq):
+    st = StreamStats()
+    feed = liq._ws_consume(
+        "wss://cb",
+        [{"type": "subscribe", "channel": "level2"}],
+        parser,
+        max_seconds=0.3,
+        stats=st,
+        error_of=seq,
+        connect=_RecConnect(script),
+        backoff_base=0.01,
+        lifecycle="book",
+        label="book coinbase:book",
+    )
+    return await _drain(feed), st
+
+
+async def test_coinbase_l2_message_is_parsed_once(monkeypatch):
+    """Item 659: the check and the parser used to run ``_coinbase_l2_entry`` on every event of a message each."""
+    snap, upd, trades = CB["l2_data:snapshot"], CB["l2_data:update"], CB["market_trades:update"]
+    script = [[_seq(snap, 0), _seq(upd, 1), _seq(trades, 2), _seq(CB["heartbeats"], 3), _seq(upd, 4)]]
+    n_events = sum(len(m["events"]) for m in (snap, upd, upd))
+    calls = _count_l2_entry(monkeypatch)
+    old, _ = await _cb_rows(script, obs.parse_coinbase, obs.CoinbaseSequence())  # the former wiring, for reference
+    assert len(calls) == 2 * n_events == 6  # the check and the parser each ran it on every event
+    calls.clear()
+    seq = obs.CoinbaseSequence()
+    rows, st = await _cb_rows(script, seq.parse, seq)
+    assert len(calls) == n_events == 3  # once per l2_data event, not twice
+    assert rows == old and [r["kind"] for r in rows] == ["_open", "snapshot", "delta", "trade", "trade", "delta"]
+    assert st.failures == 0 and seq._l2 is None  # the cached rows are handed over and dropped
+
+
+async def test_coinbase_parse_once_still_fails_the_connection_on_a_malformed_message(monkeypatch):
+    snap, upd = CB["l2_data:snapshot"], CB["l2_data:update"]
+    bad = _seq(upd, 2)
+    bad["events"][0]["updates"][0]["side"] = "ask"
+    script = [[_seq(snap, 0), _seq(upd, 1), bad, _seq(upd, 3)], [_seq(snap, 0), _seq(upd, 1)]]
+    old, old_st = await _cb_rows(script, obs.parse_coinbase, obs.CoinbaseSequence())
+    calls = _count_l2_entry(monkeypatch)
+    seq = obs.CoinbaseSequence()
+    rows, st = await _cb_rows(script, seq.parse, seq)
+    assert rows == old and [r["kind"] for r in rows] == ["_open", "snapshot", "delta", "_drop", "_open", "snapshot", "delta"]
+    assert rows[3]["error"] == old[3]["error"] and "coinbase l2_data ETH-USD malformed message (sequence_num 2)" in rows[3]["error"]
+    assert (st.failures, st.reconnects) == (old_st.failures, old_st.reconnects) == (1, 1)
+    assert len(calls) == 5  # 2 good + the bad one (checked, never parsed again) + 2 after the reconnect
+
+
+def test_coinbase_sequence_parse_falls_back_for_a_message_it_did_not_pass():
+    seq = obs.CoinbaseSequence()
+    msg = _seq(CB["l2_data:update"], 0)
+    other = _copy(msg)  # a different message: another product and price, so the cached rows of ``msg`` do not fit it
+    other["events"][0]["product_id"] = "BTC-USD"
+    other["events"][0]["updates"][0]["price_level"] = "91234.5"
+    assert obs.parse_coinbase(other) != obs.parse_coinbase(msg)
+    assert seq(msg) is None and seq._l2 is not None
+    got = seq.parse(other)  # not the message the check passed: parsed afresh, the cache is dropped
+    assert got == obs.parse_coinbase(other) and got != obs.parse_coinbase(msg) and seq._l2 is None
+    assert seq.parse(msg) == obs.parse_coinbase(msg)  # the cache is single-use
+    assert seq(_seq(CB["l2_data:update"], 1)) is None and seq._l2 is not None
+    assert seq(_seq(CB["market_trades:update"], 2)) is None and seq._l2 is None  # any later check drops the cache
+    assert seq(_seq(CB["l2_data:update"], 4)) is not None and seq._l2 is None  # a failed check caches nothing
+    assert seq.parse(CB["market_trades:update"]) == obs.parse_coinbase(CB["market_trades:update"])
+
+
 async def test_spot_streams_subscribe_and_name_their_feeds(monkeypatch):
     seen = []
 
@@ -210,11 +365,12 @@ async def test_spot_streams_subscribe_and_name_their_feeds(monkeypatch):
     assert sub is None and parser is obs.parse_binance_spot and kw["label"] == "book binance_spot:book" and kw["lifecycle"] == "book"
     await _drain(obs.coinbase_book_stream(["BTC-USD", "ETH-USD"], max_seconds=1, stats=g))
     url, sub, parser, kw = seen.pop()
-    assert url == "wss://advanced-trade-ws.coinbase.com" and parser is obs.parse_coinbase and kw["label"] == "book coinbase:book"
+    assert url == "wss://advanced-trade-ws.coinbase.com" and kw["label"] == "book coinbase:book"
     assert [(s.get("channel"), s.get("product_ids")) for s in sub] == [
         ("level2", ["BTC-USD", "ETH-USD"]), ("market_trades", ["BTC-USD", "ETH-USD"]), ("heartbeats", None),
     ]  # fmt: skip
     assert isinstance(kw["error_of"], obs.CoinbaseSequence) and kw["max_size"] == obs.COINBASE_MAX_FRAME > 4_200_000
+    assert parser == kw["error_of"].parse  # the parser reuses the rows the check built (item 659)
     assert "heartbeat" not in kw  # Coinbase gets the heartbeats channel, not an application ping
     assert set(g.feeds) == {"book"}
 

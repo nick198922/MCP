@@ -1,0 +1,2 @@
+- Код форварду «вхід, добраний ринком»: чисті функції `fwd_*` в `analytics/chase_split.py`, етапи `forward-count` і `forward` у `scripts/verify_chase_split.py` (до 2027-01-15 R і Δ не друкуються).
+- Тести в `tests/test_chase_split.py` (27 пройшли).

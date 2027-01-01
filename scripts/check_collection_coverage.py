@@ -23,8 +23,10 @@ every NULL row in the window counts); the reverse direction, ``orphan_open_minut
 the compared span at the same cadence with no ``book_depth_minute`` row: item 634 writes both in one transaction, so it
 must be 0); and ``last_error`` / run times of the ``book_walls:*`` jobs in ``system_health``.
 That is not a table: it is read from the RUNNING service at ``--url`` (as ``scripts/verify_ws_ipv4.py`` does; a store
-path other than ``--db`` = another process, not read), so it is the state at the read (``health_as_of``; equal to
-``now`` without ``--now``, and with ``--now`` in the past a note says the jobs are not those of the counted window);
+path other than ``--db`` = another process, not read), so it is the state at the read (``health_as_of``: the minute
+the run started, floored, taken from the clock before the call, not the instant of the read, which can be seconds and,
+across a minute boundary, one minute later; equal to ``now`` without ``--now``, and with ``--now`` in the past a note
+says the jobs are not those of the counted window);
 ``--no-health`` skips it. A store without ``book_wall_open``
 (before schema 50) or without ``state_ms`` (before 51), or an unreachable service, gives ``n/a`` with the reason.
 
@@ -305,7 +307,8 @@ def last_run_rewrites(
 def health_time(as_of: int | None, now: int | None) -> dict[str, Any]:
     """When the ``system_health`` answer was read (``as_of``, unix seconds; None = not asked). The service reports its
     state at the read, not at ``now``: with ``now`` a minute or more before the read (``--now`` in the past), the jobs
-    shown are the current ones, not those of the counted window, and ``health_note`` says so."""
+    shown are the current ones, not those of the counted window, and ``health_note`` says so. A ``now`` in the future is
+    not considered (no note): a check of the future is meaningless and its window is empty."""
     if as_of is None:
         return {}
     out: dict[str, Any] = {"health_as_of": _iso(as_of)}

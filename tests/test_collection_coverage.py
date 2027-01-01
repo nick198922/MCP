@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -440,14 +441,22 @@ async def test_main_health_as_of_equals_now_without_now(tmp_path, monkeypatch, c
     answer = {"collector": [{"name": "book_walls:x", "runs": 1, "failures": 0, "stream": {}}]}
     monkeypatch.setattr(cc, "_read_health", lambda url, path: (answer, "fake service"))
     out = tmp_path / "cov.json"
+
+    def utc(minute: str) -> int:  # "YYYY-MM-DD HH:MM" (UTC) -> unix seconds
+        return cc._ts(minute.replace(" ", "T") + ":00+00:00")
+
+    start = int(time.time()) // cc.MIN * cc.MIN
     assert cc.main(["--db", db, "--out", str(out)]) == 0
     res = json.loads(out.read_text())
     h = res["walls"]["book_walls_health"]
     assert h["status"] == "ok" and h["health_as_of"] == res["now"] and "health_note" not in h
     past = cc._iso(cc._ts(cc.WALLS_FROM) + 3600).replace(" ", "T") + ":00+00:00"
     assert cc.main(["--db", db, "--out", str(out), "--now", past]) == 0
+    end = int(time.time()) // cc.MIN * cc.MIN
     h = json.loads(out.read_text())["walls"]["book_walls_health"]
-    assert h["health_as_of"] != cc._iso(cc._ts(past)) and "not that of the counted window" in h["health_note"]
+    # The run-start minute of the second run: not before the first run's now, not after the test's last clock minute.
+    assert start <= utc(res["now"]) <= utc(h["health_as_of"]) <= end
+    assert "not that of the counted window" in h["health_note"]
     assert "note: read from the running service" in capsys.readouterr().out
 
 

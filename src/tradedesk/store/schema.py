@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 
 # Each migration is a list of SQL statements executed in a single transaction.
 # `PRAGMA user_version` is bumped by Store.init() inside the same explicit transaction,
@@ -1279,5 +1279,61 @@ MIGRATIONS: dict[int, list[str]] = {
         # book_depth_minute row (in [ts * 1000, ts * 1000 + 60 000)). A consumer without look-ahead may read the row
         # from state_ms on instead of ts + 60 s. NULL on rows written before this migration (keep the ts + 60 s rule).
         "ALTER TABLE book_wall_open ADD COLUMN state_ms INTEGER",
+    ],
+    52: [
+        # Hyperliquid HIP-4 recurring daily binaries (collector/hip4.py, analytics/hip4.py; card
+        # IDEA-20261029-hip4-btc-daily-binary-vs-deribit, step 1, item 660 of the standing card). One row per run (every
+        # 1800 s) and listed priceBinary 1d series. Prices of the books are fractions of the 1-unit payout (0.62 = 62 %);
+        # both books are read, the No book is not assumed to mirror the Yes one. The Deribit digital is RISK-NEUTRAL and
+        # computed as polymarket_options_gap does (pm_gap.model_probability(kind="above"): Breeden-Litzenberger with the
+        # smile slope); plain N(d2) at the strike IV is kept beside it for comparison only.
+        # Hyperliquid keeps no book history and answers nothing for a settled outcome, so this table is the only record.
+        # A part that could not be read is NULL with its reason in `missing`; the row is written anyway. Never pruned.
+        """
+        CREATE TABLE IF NOT EXISTS hip4_snapshot (
+            ts INTEGER NOT NULL,                   -- unix seconds of the run
+            outcome INTEGER NOT NULL,              -- HIP-4 outcome id (Yes coin #<10*outcome>, No coin #<10*outcome+1>)
+            underlying TEXT NOT NULL,              -- perp ticker from the description (BTC, ETH, SOL, HYPE)
+            expiry_ms INTEGER NOT NULL,            -- unix ms of the expiry (06:00 UTC); YES iff the mark then >= target
+            target REAL NOT NULL,                  -- targetPrice, USD
+            yes_time_ms INTEGER,                   -- l2Book `time` of the Yes book, unix ms
+            yes_bid REAL,                          -- best bid / ask of the Yes book
+            yes_ask REAL,
+            yes_bid_band_usd REAL,                 -- sum px*sz of the levels within 5 pp of the mid (NULL: one-sided)
+            yes_ask_band_usd REAL,
+            yes_levels TEXT,                       -- JSON {"bids": [[px, sz] x3], "asks": [...]}, best first
+            no_time_ms INTEGER,                    -- the same for the No book
+            no_bid REAL,
+            no_ask REAL,
+            no_bid_band_usd REAL,
+            no_ask_band_usd REAL,
+            no_levels TEXT,
+            mark REAL,                             -- Hyperliquid perp mark of the underlying (metaAndAssetCtxs), USD
+            deribit_expiry TEXT,                   -- ISO time of the Deribit expiry whose smile was used (first at or after)
+            deribit_ts INTEGER,                    -- unix seconds the Deribit option book was fetched (evidence.fetched_at)
+            deribit_forward REAL,                  -- its forward, USD
+            deribit_iv REAL,                       -- smile IV at the target, decimal
+            deribit_covered INTEGER,               -- 1 = target inside the quoted strikes
+            deribit_prob REAL,                     -- P(S > target) at the HIP-4 expiry, BL with the smile slope (as pm_gap)
+            deribit_prob_flat REAL,                -- plain N(d2) at deribit_iv, same forward and time (ignores the skew)
+            missing TEXT NOT NULL DEFAULT '{}',    -- JSON {part: reason} of what could not be read this run
+            PRIMARY KEY (ts, outcome)
+        ) WITHOUT ROWID
+        """,
+        # The underlying's Hyperliquid perp 1m candle opening at 05:50 UTC (10 min before the expiry), one per day.
+        """
+        CREATE TABLE IF NOT EXISTS hip4_candle (
+            underlying TEXT NOT NULL,
+            open_ms INTEGER NOT NULL,              -- unix ms, 05:50:00 UTC of the day
+            open REAL NOT NULL,                    -- USD
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL,                           -- base coins
+            trades INTEGER,
+            fetched_ts INTEGER NOT NULL,           -- unix seconds when it was read
+            PRIMARY KEY (underlying, open_ms)
+        ) WITHOUT ROWID
+        """,
     ],
 }

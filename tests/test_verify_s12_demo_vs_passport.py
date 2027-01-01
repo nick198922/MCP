@@ -87,6 +87,17 @@ def _run(out: Path, db: Path, tag: str, cutoff: int) -> list[str]:
     return [x for x in lines[1:] if not x.startswith("seed ")]
 
 
+def test_n100_line_only_for_the_v4_passport_from_100_trades():
+    assert mod.n100_line({"n": 99, "mean": 0.0}, "v4") is None
+    assert mod.n100_line({"n": 235, "mean": 0.0}, "v7") is None
+    line = mod.n100_line({"n": 100, "mean": 0.0}, "v4")
+    assert (
+        line is not None and "i.i.d. [-0.259; +0.259], ковзна [-0.524; +0.652]" in line and line.endswith("✓ всередині i.i.d.-смуги n 100")
+    )
+    assert mod.n100_line({"n": 235, "mean": 0.3}, "v4").endswith("≈ поза i.i.d., всередині ковзної n 100")
+    assert mod.n100_line({"n": 235, "mean": -0.6}, "v4").endswith("✗ поза ковзною смугою n 100")
+
+
 def _section(lines: list[str]) -> list[str]:
     i = next(k for k, x in enumerate(lines) if x.startswith("## Невиконані сигнали S12"))
     return lines[i : next(k for k, x in enumerate(lines) if x.startswith("## По угодах"))]

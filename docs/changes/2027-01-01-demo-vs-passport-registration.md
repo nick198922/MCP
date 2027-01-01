@@ -1,0 +1,3 @@
+- Звірки демо з паспортом для S16 v3, S39 v5, S14 v3, S12 v9 (картка demo-setups-depth, п. 6): усі ✓ у зареєстрованих смугах, переваги немає, виконання змін не потребує; звіт `docs/verification/2027-01-01-s16-s39-s14-s12-demo-vs-passport.md`.
+- `analytics/concurrent_bets.cluster_of`: мітка кластера для кожної позиції; S16 у `verify_s38_demo_vs_passport.py` друкує кластерний CI з n_c поруч із N.
+- `verify_s12_demo_vs_passport.py`: вердикт за смугою n 100 (`n100_line`).

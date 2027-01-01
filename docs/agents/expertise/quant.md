@@ -35,6 +35,8 @@ Kept by the quant: add verified facts, fix wrong ones; the code wins. `rt` = `_,
   - Blind n-count before a reading date: replace `r_multiple` in SQL by a placeholder (`scripts/verify_chase_split.py` `fwd_rows(blind=True)`); chase-split forward (b) reads on/after 2027-01-15 (`--stage forward`, gates met on 31.12: 289 closed, 165/124).
 - CoinGlass: `/home/tradedesk/private/data/coinglass/` (borrow `interest_rate` is % PER DAY, ETF flows ms at 00:00 UTC). Channel-watch provenance = git author `tradedesk channel watch`; `docs/calls/calls.csv` starts with `#` lines.
   - Depth `depth_spot_all_<COIN>_r{0.5,1,2}_{4h,12h,1d}.json.gz` (`rows[].aggregated_bids_usd/asks_usd`, `time` ms): 4h only 2026-06-11 16:00…2026-12-08 08:00 (1 079 bars), 12h from 2025-12-14, 1d r1 from 2024-04-25 (r0.5 2024-09-06, r2 2024-06-26). BTC 1d row ≠ 4h 00:00 row (median 1 %, 0 exact of 179; ETH 75 % exact), contrary to `data-sources.md`. Loader/aligner: `Series` in `scripts/verify_savage_p15_agg_spot.py`.
+  - Live minute polls `/home/tradedesk/private/data/coinglass/live/<UTC day>.jsonl` (from 2026-12-11 18:50 UTC, 99.8 % of minutes, plan ends 08.01): read with `agg_spot_depth_calibration.read_coinglass` + `analytics/agg_spot_depth.coinglass_points`; minute imbalance / as-of / trailing percentile `analytics/savage_p16_agg_delta.Polls`.
+- Savage C1 events on any window: `savage_setup_filter.day_signals` + `dedup_events` (one call: `savage_p16_agg_delta.c1_anchors`); ≈ 7 per NYSE day (90 in 13 days 11–30.12). Detector dumps: `factors.csv` `phase=session` rows, `dump_side`/`dump_ms` (spot, first breaking bar 09:30–10:00 ET), several rows per date (live + backfill): `verify_savage_p16_agg_delta.detector_dumps`.
 
 ## 2. Pagination, caching, pacing
 

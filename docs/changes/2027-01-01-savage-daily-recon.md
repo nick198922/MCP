@@ -1,0 +1,4 @@
+- Новий `scripts/savage_daily_recon.py`: один скрипт для щоденної звірки Savage п. 7 замість одноразових `recon_MMDD_*.py` / `*_detail.py` (пункт 669 стандартних покращень).
+- CLI: `--start`, `--end` (за замовчуванням кінець останнього закритого 1m бару), `--levels` (список або `@файл`), `--prev-close`, `--zone`, `--json-out`; останній рядок виводу — `NEW_EVENTS: yes|no (причини)`.
+- Лише читання: детектор (`factors.csv`, `minutes.csv`), канал автора, `SAV-*` у `calls.csv`, нові `LIB-*`; 1m Binance спот через `build_server()` → `Exchanges.public_get` (з пагінацією); стіни й ліквідації з `tradedesk.sqlite` у `mode=ro` з попередженням, коли рядки ліквідацій ще не доїхали.
+- Тести `tests/test_savage_daily_recon.py` на синтетичних барах і реальному зразку `tests/fixtures/binance_spot_klines_1m_btcusdt_2027-01-01T1754.json`; живий запуск на 01.01 17:55–18:19 UTC відтворив числа нотатки #2574.

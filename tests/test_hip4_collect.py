@@ -373,6 +373,43 @@ async def test_series_on_a_non_plain_ticker_is_skipped_and_logged_at_info(tmp_pa
         await rt.aclose()
 
 
+def _drifted_meta() -> dict:
+    """The live sample with ``targetPrice`` renamed in every description: a format change that drops all series."""
+    meta = json.loads(json.dumps(FIX["outcomeMeta"]))
+    for o in meta["outcomes"]:
+        o["description"] = o["description"].replace("targetPrice:", "strike:")
+    return meta
+
+
+async def test_format_drift_dropping_every_current_series_is_a_warning(tmp_path, caplog):
+    # item 666: before it the skip was at info and the job silently returned 0 every day
+    rt, calls, _ = _rt(tmp_path, opts={"meta": _drifted_meta()})
+    try:
+        with caplog.at_level(logging.INFO, logger="tradedesk.collector"):
+            assert await collect_hip4(rt) == 0
+        skipped = [r for r in caplog.records if "skipped priceBinary 1d outcomes" in r.getMessage()]
+        assert len(skipped) == 1 and skipped[0].levelno == logging.WARNING
+        assert all(str(o) in skipped[0].getMessage() for o, _ in SERIES)
+        assert [t for t, _ in calls] == ["outcomeMeta"]
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.parametrize(
+    ("meta", "kept", "now_ms", "level"),
+    [
+        (_drifted_meta(), set(), TS * 1000, logging.WARNING),  # all current series dropped: format drift
+        (FIX["outcomeMeta"], set(), EXPIRY_MS, None),  # only expired series listed: the daily window, no skip line
+        (FIX["outcomeMeta"], {47949, 47950, 47951}, TS * 1000, logging.INFO),  # BTC dropped, the others kept
+    ],
+    ids=["drift", "only-expired", "some-kept"],
+)
+def test_log_skipped_level(caplog, meta, kept, now_ms, level):
+    with caplog.at_level(logging.INFO, logger="tradedesk.collector"):
+        hip4_job._log_skipped(meta, kept, now_ms)
+    assert [r.levelno for r in caplog.records] == ([] if level is None else [level])
+
+
 async def test_candle_failure_is_logged_and_retried(tmp_path, caplog):
     opts: dict = {"down": {"candleSnapshot"}}
     rt, _, _ = _rt(tmp_path, opts=opts)

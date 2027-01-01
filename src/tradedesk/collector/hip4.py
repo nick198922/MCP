@@ -19,7 +19,8 @@ A failed part (one book, the contexts, Deribit) is NULL in its row with the reas
 (wrong shapes, non-finite or out-of-range numbers) counts as a failed part, not as a crash. The row is written anyway
 and the other series are not touched. Only a run whose ``outcomeMeta`` failed or was unusable (not a dict with an
 ``outcomes`` list) fails, so the scheduler shows it; an answer listing no current series (between the 06:00 UTC expiry
-and the next listing) writes nothing and logs it at info. Off by default: TRADEDESK_COLLECT_HIP4_ENABLED=1.
+and the next listing) writes nothing and logs it at info; unexpired series all dropped as malformed (a format change
+of ``description``) also write nothing but log a warning. Off by default: TRADEDESK_COLLECT_HIP4_ENABLED=1.
 """
 
 from __future__ import annotations
@@ -155,7 +156,9 @@ async def _deribit(rt: "Runtime", currency: str, now: datetime) -> _Deribit:
 
 
 def _log_skipped(meta: Any, kept: set[int], now_ms: int) -> None:
-    """Name the listed, unexpired priceBinary 1d outcomes left out for a malformed underlying, expiry or target."""
+    """Name the listed, unexpired priceBinary 1d outcomes left out for a malformed underlying, expiry or target. At
+    warning when none was kept: every current series dropped looks like a change of the ``description`` format, which
+    would otherwise make the job return 0 every day in silence. Only expired outcomes listed is not logged here."""
     skipped = [
         r["outcome"]
         for r in recurring_series(meta)
@@ -165,7 +168,8 @@ def _log_skipped(meta: Any, kept: set[int], now_ms: int) -> None:
         and (r["expiry_ms"] is None or r["expiry_ms"] > now_ms)
     ]
     if skipped:
-        log.info("hip4: skipped priceBinary 1d outcomes with a malformed underlying, expiry or target: %s", skipped[:10])
+        level = logging.INFO if kept else logging.WARNING
+        log.log(level, "hip4: skipped priceBinary 1d outcomes with a malformed underlying, expiry or target: %s", skipped[:10])
 
 
 async def _candles(rt: "Runtime", underlyings: list[str], now_ms: int) -> int:

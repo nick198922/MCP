@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -372,6 +373,31 @@ async def test_store_is_idempotent_and_decodes_json(tmp_path):
         assert await s.insert_hip4_candle("BTC", TS, c) == 1 and await s.insert_hip4_candle("BTC", TS + 1, c) == 0
         assert await s.hip4_candle_has("BTC", CANDLE_0550)
         assert await s.hip4_candles("BTC") == [{"underlying": "BTC", **c, "fetched_ts": TS}]
+    finally:
+        await s.aclose()
+
+
+async def test_store_nulls_a_bad_numeric_field_and_keeps_the_batch(tmp_path):
+    s = Store(tmp_path / "x.sqlite")
+    await s.init()
+    try:
+        row = {"outcome": 1, "underlying": "BTC", "expiry_ms": EXPIRY_MS, "target": 60789.0, "yes_time_ms": 1, "yes_bid": 0.32}
+        batch = [
+            row,
+            dict(row, outcome=2, yes_time_ms=2**63, no_time_ms=-(2**63) - 1, deribit_ts=-(2**63)),  # outside INTEGER
+            dict(row, outcome=3, yes_bid=math.inf, no_ask=-math.inf, mark=math.nan),  # not finite
+            dict(row, outcome=4, deribit_covered=True, yes_ask={"px": 1}, no_bid="0.5"),  # not a number
+            dict(row, outcome=5, expiry_ms=2**64),  # NOT NULL column made NULL: row dropped as before
+            dict(row, outcome=6, target=math.nan),
+        ]
+        assert await s.insert_hip4_snapshot(TS, batch) == 4
+        got = {r["outcome"]: r for r in await s.hip4_rows()}
+        assert sorted(got) == [1, 2, 3, 4]
+        assert got[1]["yes_time_ms"] == 1 and got[1]["yes_bid"] == 0.32
+        assert got[2]["yes_time_ms"] is None and got[2]["no_time_ms"] is None and got[2]["deribit_ts"] == -(2**63)
+        assert got[3]["yes_bid"] is None and got[3]["no_ask"] is None and got[3]["mark"] is None
+        assert got[4]["deribit_covered"] is None and got[4]["yes_ask"] is None and got[4]["no_bid"] is None
+        assert all(r["target"] == 60789.0 and r["expiry_ms"] == EXPIRY_MS and r["underlying"] == "BTC" for r in got.values())
     finally:
         await s.aclose()
 

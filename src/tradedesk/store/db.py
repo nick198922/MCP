@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import sqlite3
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
@@ -22,6 +23,19 @@ from .schema import MIGRATIONS
 # the LIKE filter it replaces). json_each decodes the \u escapes json.dumps writes, so non-ASCII tags match in old and
 # new rows, and `%` / `_` are plain characters. Text that is not valid JSON reads as no tags instead of failing the query.
 _TAG_MATCH = "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) WHERE value = ? COLLATE NOCASE)"
+
+
+def _sql_number(v: Any) -> int | float | None:
+    """``v`` when SQLite can store it as a plain number (an int in signed 64-bit, a finite float), else None: a bool,
+    inf / nan (SQLite writes inf as Infinity), an int outside signed 64-bit (OverflowError on the whole executemany),
+    or a value of another type."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if -(2**63) <= v < 2**63 else None
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    return None
 
 
 def _parse_journal_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -536,21 +550,26 @@ class Store:
         "deribit_covered deribit_prob deribit_prob_flat missing"
     ).split()
 
+    HIP4_NUMERIC = frozenset(HIP4_COLUMNS) - {"underlying", "yes_levels", "no_levels", "deribit_expiry", "missing"}
+
     async def insert_hip4_snapshot(self, ts: int, rows: list[dict[str, Any]]) -> int:
         """One run of the HIP-4 collector, a row per series. Idempotent per (ts, outcome): a repeat writes nothing
         (returns the rows actually inserted). ``*_levels`` and ``missing`` are stored as JSON text. A row whose outcome
-        is not an int inside the SQLite INTEGER range is dropped, so it cannot fail the whole batch."""
+        is not an int inside the SQLite INTEGER range is dropped, so it cannot fail the whole batch. Any other numeric
+        field that is not a number SQLite can hold (an int outside signed 64-bit, a bool, inf / nan, a non-number) is
+        stored as NULL; a row left without underlying, expiry_ms or target is dropped."""
         cols = self.HIP4_COLUMNS
         payload = []
         for r in rows:
             o = r.get("outcome")
             if not isinstance(o, int) or isinstance(o, bool) or not 0 <= o < 2**63:
                 continue
-            if not r.get("underlying") or r.get("expiry_ms") is None or r.get("target") is None:
+            r = {c: _sql_number(r.get(c)) if c in self.HIP4_NUMERIC else r.get(c) for c in cols}
+            if not r["underlying"] or r["expiry_ms"] is None or r["target"] is None:
                 continue
-            vals = [json.dumps(r.get(c)) if c in ("yes_levels", "no_levels") and r.get(c) is not None else r.get(c) for c in cols]
-            vals[-1] = json.dumps(r.get("missing") or {}, sort_keys=True)
-            payload.append((ts, r["outcome"], *vals))
+            vals = [json.dumps(r[c]) if c in ("yes_levels", "no_levels") and r[c] is not None else r[c] for c in cols]
+            vals[-1] = json.dumps(r["missing"] or {}, sort_keys=True)
+            payload.append((ts, o, *vals))
         if not payload:
             return 0
         marks = ",".join("?" * (len(cols) + 2))

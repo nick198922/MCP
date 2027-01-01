@@ -61,6 +61,18 @@ def test_concurrent_counts_and_clusters():
     assert [[p["link_id"] for p in c] for c in cl] == [["A", "B", "C"], ["E"], ["D"]]
 
 
+def test_cluster_of_labels_every_position_by_its_cluster():
+    pos = cb.positions(BOOK, NOW)
+    assert cb.cluster_of(pos) == {"A": 0, "B": 0, "C": 0, "E": 1, "D": 2}
+    # an open position bridges: F open from 9h at now 11h joins A, so A and F share a label; cut at 11h, B is open too
+    now = T0 + 11 * H
+    lab = cb.cluster_of(cb.positions([*BOOK, tr("F", "short", 9, None, None, status="open")], now))
+    assert lab["A"] == lab["B"] == lab["F"] and "C" not in lab
+    # labels at a cutoff do not change when rows close or open after it
+    later = [tr("A", "short", 0, 10, 1.0), tr("B", "short", 5, 15, 2.0), tr("Z", "short", 11, 50, 4.0)]
+    assert cb.cluster_of(cb.positions(later, T0 + 10 * H)) == cb.cluster_of(cb.positions(BOOK[:2], T0 + 10 * H))
+
+
 def test_peak_open_with_half_open_intervals_and_window():
     pos = cb.positions(BOOK, NOW)
     assert cb.peak_open(pos, "short") == (2, T0 + 5 * H)

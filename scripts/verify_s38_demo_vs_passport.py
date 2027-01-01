@@ -25,7 +25,9 @@ while a group has fewer than 30 trades); ``--setup S3`` repeats the 30.10 S3 com
 timeframe x side and break-even-rule splits; ``--setup S14`` sets the S14 demo trades (v3) against the S14 passport
 (``docs/verification/2026-10-30-passport-s14-s16.md``) with the same splits and the 1d-branch rows A.1-A.4 of the 09.12
 registration (CI by signal bar next to the daily one, «без 1d», «1d», the 1d passport band from ``--s14-band-rows``,
-written by ``verify_s14_1d_branch.py --stage band``); ``--seen-cutoff`` (a repeat comparison) adds, per group, the rows of the trades
+written by ``verify_s14_1d_branch.py --stage band``); ``--setup S16`` sets the S16 demo trades (v3) against the S16
+passport of the same report, with the CI by «overlap in time + side» cluster and n_c next to N under the main row
+(registration 01.01.2027); ``--seen-cutoff`` (a repeat comparison) adds, per group, the rows of the trades
 an earlier comparison saw (closed before it) and of the new ones.
 CI: bootstrap clustered by the UTC day of the signal bar (``liquidation_flush.cluster_bootstrap_ci`` through the S12
 script's ``stat``). R is per trade risk, not on capital. The passport bands are defined for n = 30: a group with fewer
@@ -57,7 +59,7 @@ import demo_vs_backtest as dvb  # scripts/demo_vs_backtest.py: read-only loaders
 import verify_demo_vs_placebo as vp  # protocol v2 deltas and rows (stage placebo of the S38 review)
 import verify_s12_demo_vs_passport as v12  # loader by status, candle caches, clustered stat and its format
 
-from tradedesk.analytics import demo_shadow, gold_tokens, signal_days
+from tradedesk.analytics import concurrent_bets, demo_shadow, gold_tokens, signal_days
 from tradedesk.analytics import s12_demo_audit as audit
 from tradedesk.analytics import s14_entry_trend as et
 from tradedesk.analytics import s38_demo_review as s38r
@@ -102,7 +104,7 @@ SETUPS: dict[str, dict[str, Any]] = {
         "passport_of": PASSPORT_OF,
         "turnover_ref": TURNOVER_REF,
         "bar_cap": BAR_CAP,
-        "ref_band": (50, (-0.296, 0.245), (-0.468, 0.374), f"{CHECKPOINT_DOC}:118"),
+        "ref_band": (50, (-0.296, 0.245), (-0.468, 0.374), f"{CHECKPOINT_DOC}:208"),
     },
     "S39": {
         "passport": audit.Passport(
@@ -120,7 +122,7 @@ SETUPS: dict[str, dict[str, Any]] = {
             "ge5m": "паспорт OOS +0.018 (ge5m), top30 +0.051 (рядок 57)",
         },
         "bar_cap": None,
-        "ref_band": (50, (-0.256, 0.268), (-0.801, 0.857), f"{CHECKPOINT_DOC}:119"),
+        "ref_band": (50, (-0.256, 0.268), (-0.801, 0.857), f"{CHECKPOINT_DOC}:209"),
     },
     "S40": {
         "passport": audit.Passport(
@@ -138,7 +140,7 @@ SETUPS: dict[str, dict[str, Any]] = {
             "ge5m": "паспорт 2021+ −0.069 (ge5m), top30 +0.053 (рядок 76)",
         },
         "bar_cap": None,
-        "ref_band": (50, (-0.262, 0.300), (-0.839, 1.250), f"{CHECKPOINT_DOC}:120"),
+        "ref_band": (50, (-0.262, 0.300), (-0.839, 1.250), f"{CHECKPOINT_DOC}:210"),
     },
     # S3 (repeat of the 30.10 comparison, card item 6): the demo-list passport of docs/verification/2026-10-30-passport-s3.md,
     # top-100 and >= $5M, OOS (line 36: -0.076 [-0.155; +0.004], n 2790; line 100: the n = 30 i.i.d. band; line 200: the
@@ -162,7 +164,7 @@ SETUPS: dict[str, dict[str, Any]] = {
         "bar_cap": None,
         "universe": "паспорт: свічки й ранг Binance, топ-100 і ≥ $5M, OOS з 2025-03; демо: Bybit, оборот дня входу з Bybit",
         "splits": True,
-        "ref_band": (50, (-0.388, 0.265), (-0.545, 0.494), f"{CHECKPOINT_DOC}:112"),
+        "ref_band": (50, (-0.388, 0.265), (-0.545, 0.494), f"{CHECKPOINT_DOC}:202"),
     },
     # S14 (first comparison, card item 6, 22.11): docs/verification/2026-10-30-passport-s14-s16.md, top-250 and >= $1M,
     # OOS (line 10: -0.049 [-0.188; +0.108], n 1868; line 20: the n = 30 bands, i.i.d. and sliding; line 18: turnover).
@@ -185,21 +187,47 @@ SETUPS: dict[str, dict[str, Any]] = {
         },
         "bar_cap": None,
         "splits": True,
-        "ref_band": (50, (-0.366, 0.310), (-0.672, 0.691), f"{CHECKPOINT_DOC}:113"),
+        "ref_band": (50, (-0.366, 0.310), (-0.672, 0.691), f"{CHECKPOINT_DOC}:203"),
+    },
+    # S16 (first comparison, card item 6, registration 01.01.2027): the same passport report, top-250 and >= $1M, OOS
+    # (line 27: -0.026 [-0.189; +0.144], n 1092; line 36: the n = 30 bands; line 34: turnover). S16 trades cluster in time
+    # (docs/verification/2026-12-23-s16-independent-bets.md: 24 trades = 13 clusters), so under the main row the CI by
+    # «overlap in time + side» (concurrent_bets) is printed with n_c next to N (``overlap_ci_line``).
+    "S16": {
+        "passport": audit.Passport(
+            "девіація рейнджу (S16), 4h і 1d, лонг і шорт; вхід за закриттям сигнальної свічки, правило беззбитку B (демо v3)",
+            -0.026,
+            (-0.189, 0.144),
+            (-0.447, -0.039, 0.443),
+            (-0.684, -0.032, 0.745),
+            None,
+            "docs/verification/2026-10-30-passport-s14-s16.md:27,36",
+        ),
+        "passport_of": {"v3": "S16"},
+        "turnover_ref": {
+            "1to5m": "паспорт S16: контраст $1–5M − (top30 + ≥ $5M) OOS +0.333 [+0.019; +0.681], змішаний із періодом (у межах 2026 +0.148 [−0.173; +0.482]); групу гіршою не виявлено (рядок 34)",
+            "ge5m": "паспорт S16: окремого середнього ≥ $5M у звіті нема (рядок 34)",
+        },
+        "bar_cap": None,
+        "splits": True,
+        "overlap_ci": True,
+        "ref_band": (50, (-0.361, 0.328), (-0.570, 0.586), f"{CHECKPOINT_DOC}:204"),
     },
 }
 UNIVERSE_DEFAULT = "паспорт: свічки й оборот Binance, топ-250 і ≥ $1M, OOS з 2025-03; демо: Bybit, монети від $1M, оборот дня входу з Bybit"
 UNIVERSE = UNIVERSE_DEFAULT
 SPLITS = False  # timeframe x side and break-even-rule rows (S3 trades both sides on 4h and 1d)
+OVERLAP_CI = False  # S16: CI by «overlap in time + side» with n_c next to N under the main row
 REF_BAND: tuple[int, tuple[float, float], tuple[float, float], str] = SETUPS["S38"]["ref_band"]
 
 
 def configure(setup: str) -> None:
     """Point the module at one setup's passport (S38 is the default; S39 / S40 only descriptive while n < 30)."""
-    global SETUP, PASSPORT, PASSPORT_OF, TURNOVER_REF, BAR_CAP, UNIVERSE, SPLITS, REF_BAND
+    global SETUP, PASSPORT, PASSPORT_OF, TURNOVER_REF, BAR_CAP, UNIVERSE, SPLITS, REF_BAND, OVERLAP_CI
     c = SETUPS[setup]
     SETUP, PASSPORT, PASSPORT_OF, TURNOVER_REF, BAR_CAP = setup, c["passport"], c["passport_of"], c["turnover_ref"], c["bar_cap"]
     UNIVERSE, SPLITS, REF_BAND = c.get("universe", UNIVERSE_DEFAULT), bool(c.get("splits")), c["ref_band"]
+    OVERLAP_CI = bool(c.get("overlap_ci"))
 
 
 def ref_band_line() -> str:
@@ -334,6 +362,10 @@ def smoke(db: str, cutoff_ms: int, cache: Path, venue: str, now_ms: int | None =
     ]
     print(f"max |pnl/risk - r_multiple| {max(unit, default=float('nan')):.2e} (units check)")
     print(f"orphaned without an open time: {sum(r.get('opened_ts') is None for r in g['orphaned'])}")
+    if OVERLAP_CI:  # a count, not an outcome: how many «overlap in time + side» clusters the closed trades form
+        lab = concurrent_bets.cluster_of(concurrent_bets.positions(g["closed"] + g["open"], cutoff_ms, setup=SETUP, gold=True))
+        nc = len({lab.get(str(r["link_id"]), f"solo:{r['link_id']}") for r in closed})
+        print(f"overlap clusters (time + side, positions at the cutoff) among closed: n_c {nc} for N {len(closed)}")
     coh, first = resolved_cohort(closed, classify(g["open"] + g["orphaned"], cutoff_ms))
     first_txt = "none pending" if first is None else f"first pending signal {datetime.fromtimestamp(first / 1000, UTC):%Y-%m-%d %H:%M}"
     print(f"resolved cohort (closed, signal before the first open / orphaned one): {len(coh)}; {first_txt}")
@@ -446,6 +478,41 @@ def ci_pair(rows: list[dict[str, Any]]) -> tuple[str, tuple[float, float] | None
     line = (
         f"    CI кластер «свічка сигналу» (timeframe, signal_ts) {txt(bci)}, свічок {nbar}; "
         f"кластер «день сигналу» {txt(dci)}, днів {s.get('days', 0)}; рішення — за ширшим: {which}"
+    )
+    return line, wide
+
+
+def overlap_ci(
+    rows: list[dict[str, Any]], pos_rows: list[dict[str, Any]], cutoff_ms: int, key: str = "r_demo"
+) -> tuple[tuple[float, float] | None, int, int]:
+    """(CI clustered by «overlap in time + side», N trades with a finite R, n_c clusters among them). Clusters are built
+    from the positions as at the cutoff (``concurrent_bets.positions`` over ``pos_rows``: closed and open rows, so an open
+    position still bridges); a trade without a position (no open time) is its own cluster. Same seed and draws as
+    ``v12.stat``."""
+    lab = concurrent_bets.cluster_of(concurrent_bets.positions(pos_rows, cutoff_ms, setup=SETUP, gold=True))
+    pairs = [(float(r[key]), lab.get(str(r["link_id"]), f"solo:{r['link_id']}")) for r in rows if has_r(r, key)]
+    cl = [c for _, c in pairs]
+    ci = cluster_bootstrap_ci([v for v, _ in pairs], cl, n_boot=v12.N_BOOT, seed=v12.SEED) if len(set(cl)) >= 2 else None
+    return ci, len(pairs), len(set(cl))
+
+
+def overlap_ci_line(rows: list[dict[str, Any]], pos_rows: list[dict[str, Any]], cutoff_ms: int) -> tuple[str, tuple[float, float] | None]:
+    """S16 line under the main row: the CI by overlap cluster with n_c next to N, and the daily CI with its days; the
+    wider of the two is the one the «advantage» reading (lower bound > 0) uses."""
+    s = fin_stat(rows)
+    oci, n, nc = overlap_ci(rows, pos_rows, cutoff_ms)
+    dci = s.get("ci")
+    txt = lambda c: "[—]" if c is None else f"[{c[0]:+.3f}; {c[1]:+.3f}]"  # noqa: E731
+    if oci is None or dci is None:
+        wide, which = (dci or oci), "одного з CI нема (кластерів < 2)"
+    elif dci[1] - dci[0] >= oci[1] - oci[0]:
+        wide, which = dci, "денний"
+    else:
+        wide, which = oci, "за перетином"
+    ratio = f"{nc / n:.2f}" if n else "—"
+    line = (
+        f"    CI кластер «перетин у часі + бік» (позиції на cutoff) {txt(oci)}, N {n}, n_c {nc}, n_c/N {ratio}; "
+        f"кластер «день сигналу» {txt(dci)}, днів {s.get('days', 0)}; нижня межа для «переваги» — за ширшим: {which}"
     )
     return line, wide
 
@@ -732,7 +799,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--venue", default="bybit")
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE)
     ap.add_argument("--out-tag", default="s38", help="output names <tag>.txt / <tag>_rows.json in the cache dir")
-    ap.add_argument("--setup", choices=sorted(SETUPS), default="S38", help="S38 (default); S39 / S40 / S3 / S14 against their passports")
+    ap.add_argument(
+        "--setup", choices=sorted(SETUPS), default="S38", help="S38 (default); S39 / S40 / S3 / S14 / S16 against their passports"
+    )
     ap.add_argument(
         "--seen-cutoff",
         action="append",
@@ -909,6 +978,8 @@ def run(  # noqa: PLR0912, PLR0915 - one linear report
                 p(
                     "    CI тут — кластер «день сигналу»; нижня межа для вердикту — за ширшим з CI день / свічка (розділ «S14: гілка 1d», A.1)"
                 )
+            if OVERLAP_CI:  # S16 (registration 01.01.2027): n_c next to N, CI by overlap cluster next to the daily one
+                L.append(overlap_ci_line(sub, g["closed"] + g["open"], cutoff_ms)[0])
             L.extend(v12.signal_day_lines(sub, placebo_rows))
             L.extend(v12.plan_stop_lines(sub, raw, signals, cutoff_ms))  # audit 22.12: next to every mean demo R
     # orphaned (filled, no close found on the venue): not in the sample; scenario «each closed at the initial stop, −1R»,

@@ -250,6 +250,21 @@ def fmt(s: dict[str, Any]) -> str:
     return f"n {s['n']:>2}, днів {s['days']:>2}, середнє {s['mean']:+.3f} {ci}, сума {s['sum']:+.2f}, R>0 {s['win']:.0%}{tag}"
 
 
+N100_DOC = "docs/verification/2026-11-11-s12-v4-band-n100.md:22"
+
+
+def n100_line(s: dict[str, Any], passport: str) -> str | None:
+    """The v4 base band of 100 trades under a row with the v4 passport and n >= 100 (registration 01.01.2027: the
+    largest n' <= n of the general demo rule); None otherwise. The n 30 line above it stays as before."""
+    if passport != "v4" or int(s.get("n") or 0) < 100:
+        return None
+    iid, sl = audit.V4_BAND_IID_N100, audit.V4_BAND_SLIDING_N100
+    return (
+        f"    смуга n=100 бази v4 ({N100_DOC}) i.i.d. [{iid[0]:+.3f}; {iid[2]:+.3f}], ковзна [{sl[0]:+.3f}; {sl[2]:+.3f}] "
+        f"-> {audit.band_verdict_n100(float(s['mean']))}"
+    )
+
+
 def signal_day_lines(rows: list[dict[str, Any]], placebo_rows: Path | None = None, key: str = "r_demo") -> list[str]:
     """«Один день сигналу — одна ставка» under a main mean-R row (registration in IDEA-20261030-demo-setups-depth,
     weekly audit 08.12), on that row's own sample: signal days, the best day's share, the mean without it; for shorts
@@ -582,6 +597,9 @@ def run(  # noqa: PLR0915 - one linear report
                 f"ковзна [{pp.band_sliding[0]:+.3f}; {pp.band_sliding[2]:+.3f}] -> {audit.band_verdict(s['mean'], pp)}; "
                 f"на n={s['n']} (описово) [{lo:+.3f}; {hi:+.3f}]; демо − OOS {diff}"
             )
+            n100 = n100_line(s, next(iter(pk)))
+            if n100:
+                p(n100)
         if name in (MAIN_ROW, all_name):  # registered 09.12: under the main rows only
             L.extend(signal_day_lines(sub, placebo_rows))
             L.extend(plan_stop_lines(sub, raw, signals, cutoff_ms))  # audit 22.12: next to every mean demo R

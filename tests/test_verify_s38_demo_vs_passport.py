@@ -398,7 +398,39 @@ def test_s14_runs_against_its_passport_with_splits(tmp_path, migrated_db, offlin
     assert any(x.startswith("- 1d long") for x in lines) and any(x.startswith("- 4h short") for x in lines)
     assert any(x.endswith("ліміту входів на свічку для S14 немає") for x in lines)
     assert any("паспорт S14 $1–5M −0.117 (рядок 18)" in x for x in lines)
-    assert any("CHECKPOINT-2026-11-30.md:113" in x for x in lines)
+    assert any("CHECKPOINT-2026-11-30.md:203" in x for x in lines)
+    assert not any("перетин у часі + бік" in x for x in lines)  # the overlap-cluster line is S16's only
+
+
+@pytest.fixture
+def s16():
+    mod.configure("S16")
+    yield
+    mod.configure("S38")
+
+
+def test_s16_prints_n_c_next_to_n_and_the_overlap_ci(tmp_path, migrated_db, offline, s16, capsys):
+    """Tagged trade i holds [i d + 4h10m, (i+1) d + 4h10m): neighbours only touch. Untagged U0..U2 (4h later) overlap
+    tagged 0..3 and chain them: one cluster of 7 closed shorts, 8 single tagged ones -> n_c 9 for N 15."""
+    db = _store(migrated_db)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE demo_trade SET setup = 'S16', version = 'v3'")
+    con.commit()
+    con.close()
+    assert mod.smoke(str(db), CUTOFF, tmp_path, "bybit", now_ms=NOW) == 0
+    assert "among closed: n_c 9 for N 15" in capsys.readouterr().out
+    lines = _run(tmp_path, db)
+    assert lines[0].startswith("# S16: демо проти паспорта")
+    _, comp = _line(lines, "- v3 (тег)")
+    assert "паспорт S16 OOS -0.026 [-0.189; +0.144]" in comp and "[-0.447; +0.443]" in comp and "[-0.684; +0.745]" in comp
+    ov = [x for x in lines if "перетин у часі + бік" in x]
+    assert len(ov) == 1 and "N 15, n_c 9, n_c/N 0.60" in ov[0] and "днів 12" in ov[0]
+    assert any("CHECKPOINT-2026-11-30.md:204" in x for x in lines)
+    # the same clusters straight from the helper; a row with no position is its own cluster
+    rows = [dict(r, r_demo=r["r_multiple"]) for r in mod.v12.load_s12(str(db), CUTOFF, "S16")["closed"]]
+    ci, n, nc = mod.overlap_ci(rows, rows, CUTOFF)
+    assert (n, nc) == (15, 9) and ci is not None and ci[0] < statistics.fmean(TAGGED_R + UNTAGGED_R) < ci[1]
+    assert mod.overlap_ci(rows, [], CUTOFF)[1:] == (15, 15)
 
 
 BAND_R = [0.0] * 40  # fake passport rows of the 1d band: every window mean is 0
@@ -460,7 +492,7 @@ def test_s14_run_prints_the_1d_branch_rows_of_the_09_12_registration(tmp_path, m
     sh, both = _line(lines, "    1d шорти (днів сигналу паспорта 20): n_факт 3; смуга n 30 з 40 рядків паспорта")
     assert "(неперекривних вікон 1) → лише описово" in sh and "середнє демо" not in sh
     assert both.startswith("    1d обидва боки (днів сигналу паспорта 22): n_факт 3; смуга n 30 з 45 рядків")
-    assert any(x.startswith("- A.4 смуга n 50 (docs/CHECKPOINT-2026-11-30.md:113): основний ") for x in lines)
+    assert any(x.startswith("- A.4 смуга n 50 (docs/CHECKPOINT-2026-11-30.md:203): основний ") for x in lines)
     # no band file: the rows A.1-A.2 stay, the band row says how to make it
     assert mod.run(str(db), CUTOFF, tmp_path, "bybit", "t", now_ms=NOW, s14_band=tmp_path / "none.json") == 0
     lines = (tmp_path / "t.txt").read_text(encoding="utf-8").splitlines()
@@ -742,11 +774,11 @@ def test_run_prints_the_n_ref_band_from_the_setup_config(tmp_path, migrated_db, 
     con.commit()
     con.close()
     lines = _run(tmp_path, db)
-    band = "смуга n=50 (docs/CHECKPOINT-2026-11-30.md:112): i.i.d. [-0.388; +0.265], ковзна [-0.545; +0.494]"
+    band = "смуга n=50 (docs/CHECKPOINT-2026-11-30.md:202): i.i.d. [-0.388; +0.265], ковзна [-0.545; +0.494]"
     assert any(x.startswith(band) for x in lines)
     assert mod.ref_band_line().startswith(band)
     mod.configure("S38")
-    assert mod.ref_band_line().startswith("смуга n=50 (docs/CHECKPOINT-2026-11-30.md:118): i.i.d. [-0.296; +0.245]")
+    assert mod.ref_band_line().startswith("смуга n=50 (docs/CHECKPOINT-2026-11-30.md:208): i.i.d. [-0.296; +0.245]")
 
 
 def test_main_selects_the_setup(tmp_path, monkeypatch):

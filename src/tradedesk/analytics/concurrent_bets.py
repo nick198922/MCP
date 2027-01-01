@@ -105,6 +105,12 @@ def clusters(pos: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
     return out
 
 
+def cluster_of(pos: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """{link_id: index of its cluster in ``clusters(pos)``}: the cluster label of each position (open ones included, so
+    an open position still bridges closed ones), for a bootstrap clustered by «overlap in time + side»."""
+    return {str(p["link_id"]): i for i, c in enumerate(clusters(pos)) for p in c}
+
+
 def peak_open(
     pos: Sequence[Mapping[str, Any]], side: str | None = None, lo: int | None = None, hi: int | None = None
 ) -> tuple[int, int | None]:

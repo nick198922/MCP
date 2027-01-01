@@ -73,6 +73,31 @@ def test_the_live_depth_card_lists_its_audit_items():
     assert set(expected) <= set(oc.open_items(text))
 
 
+def test_note_shows_the_latest_continue_sub_line_of_an_open_item(tmp_path):
+    # 01.01.2027: the passed gates of the repeating depth item 6 sat in a sub-line; the note showed only «коли ≥ 30»
+    # and the coordinator idled four runs.
+    items = (
+        "- [ ] 6. Квант, коли ≥ 30 угод: звірка\n"
+        "  - 20.11: Продовжити з: старий крок\n"
+        "  **01.01: ворота пройшли S16.** Продовжити з: смоук S16.\n"
+        "\n"
+        "- [ ] 7. стара історія\n"
+        "  Продовжити з: прогін\n"
+        "  Прогін зроблено, звіт.\n"
+        "- [x] 8. зроблено\n"
+        "  Продовжити з: не відкритий\n"
+        "- [ ] 9. без підрядків\n"
+        "Продовжити з: не підрядок\n"
+    )
+    write(tmp_path, "20261030-depth", items=items)
+    card = oc.owner_cards(tmp_path)[0]
+    assert card[5] == ["6. Квант, коли ≥ 30 угод: звірка", "7. стара історія", "9. без підрядків"]
+    assert card[6] == ["**01.01: ворота пройшли S16.** Продовжити з: смоук S16.", "", ""]
+    text = oc.note([card])
+    assert "    - [ ] 6. Квант, коли ≥ 30 угод: звірка\n      ↳ **01.01: ворота пройшли S16.** Продовжити з: смоук S16." in text
+    assert text.count("↳ ") == 1 and "старий крок" not in text and "не відкритий" not in text
+
+
 def test_refill_note_names_the_standing_card_even_with_no_open_items(tmp_path):
     refill = "\n\n## Як поповнювати\n- BACKLOG\n"
     write(tmp_path, "20261102-standing", items="- [x] 1. зроблено")

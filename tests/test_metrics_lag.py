@@ -221,3 +221,40 @@ def test_nyse_dump_old_and_reissued_files_give_the_same_oi_change(tmp_path, monk
     assert "1 without OI columns" in (legacy.warning() or "") and "BTCUSDT 2025-10-10" in (legacy.warning() or "")
     few, lf = _nyse(tmp_path / "d", fx["metrics_reissued"][30:45], monkeypatch)  # 20:30-21:40, undecided
     assert few is None and "1 left out, undecided vote" in (lf.warning() or "")
+
+
+# ---------------------------------------------------------------- verify_oi_liquidation_flush.load_metrics (item 668)
+
+
+def _vol(tmp: Path, rows: list[list], lags: ml.MetricsLags) -> tuple[dict[int, float], int, int]:
+    import verify_oi_liquidation_flush as vol  # noqa: PLC0415  (imports the server; only these tests need it)
+
+    t, c = _k5m()
+    ok = np.isfinite(c)
+    (tmp / "k5m" / "BTCUSDT").mkdir(parents=True)
+    bars = [[int(a), b, b, b, b, 0.0, 0.0] for a, b in zip(t[ok].tolist(), c[ok].tolist(), strict=True)]
+    (tmp / "k5m" / "BTCUSDT" / "2025-10.json").write_text(json.dumps(bars))
+    (tmp / "metrics" / "BTCUSDT").mkdir(parents=True)
+    (tmp / "metrics" / "BTCUSDT" / "2025-10-10.json").write_text(json.dumps(rows))
+    (tmp / "metrics" / "BTCUSDT" / "2025-10-11.json").write_text("null")  # a day the archive does not have
+    timed: dict = {}
+    obs, create, oi, _val, nf, nmiss = vol.load_metrics(tmp, "BTCUSDT", ["2025-10-10", "2025-10-11"], vol.Opens(tmp), lags, timed)
+    assert np.all(np.diff(create) > 0) and np.all(np.diff(obs) > 0)
+    vol.load_metrics(tmp, "BTCUSDT", ["2025-10-10"], vol.Opens(tmp), lags, timed)  # a file read again is counted once
+    return dict(zip(obs.tolist(), oi.tolist(), strict=True)), nf, nmiss
+
+
+def test_oi_liquidation_flush_old_and_reissued_files_give_the_same_series(tmp_path):
+    fx = _fx()
+    lags = ml.MetricsLags(M5)
+    old, nf, nmiss = _vol(tmp_path / "a", fx["metrics_old"], lags)
+    new, _, _ = _vol(tmp_path / "b", fx["metrics_reissued"], lags)
+    n, share = _same_snapshots(old, new)
+    assert n >= 70 and share > 0.95 and (nf, nmiss) == (2, 1)
+    assert dict(lags.measured) == {0: 1, OBS_LAG_MS: 1} and lags.warning() is None
+    # the v2 rule (archive_obs_times) on the reissued file: observed 5 min late, not the same snapshots
+    rule = dict(zip(archive_obs_times(_create(fx["metrics_reissued"])).tolist(), [r[1] for r in fx["metrics_reissued"]], strict=True))
+    assert _same_snapshots(old, rule)[1] < 0.5
+    few = ml.MetricsLags(M5)  # undecided: the file is left out like an absent one
+    assert _vol(tmp_path / "c", fx["metrics_reissued"][30:45], few) == ({}, 2, 1)
+    assert "1 left out, undecided vote" in (few.warning() or "") and "BTCUSDT 2025-10-10" in (few.warning() or "")

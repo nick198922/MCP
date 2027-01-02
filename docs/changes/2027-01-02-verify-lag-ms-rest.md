@@ -1,0 +1,8 @@
+Лаг кожного денного файлу `metrics` у решті закритих `verify_*`, де для цього є бари (стенд-картка, п. 671; BACKLOG «Неблокуючі зауваження критика»).
+
+- `scripts/verify_oi_liquidation_flush.py`: `load_metrics` міряє лаг кожного файлу проти 5m-закриттів з кешу свічок (`_metrics_lag.MetricsLags`, як у `verify_nyse_dump`). Файл з невизначеним лагом випадає, як відсутній, і його названо. Таблиця тепер `events_oi_v3.json`, бо стару `events_oi_v2.json` (правило першої версії) не можна брати повторно. Рядки лагу пишуться поруч (`events_oi_v3_lags.json`) і друкуються у звіті стадії 0.
+- `scripts/verify_oi_flush_top100.py`: прибрано підміну «лаг 0 для всіх файлів». Тепер діє те саме правило, таблиця `events_oi_top100_v3.json`.
+- `scripts/verify_oi_depth_fragility.py`: жива перевірка `known_number` міряє лаг файлу BTCUSDT проти 1m того дня (один додатковий запит) і друкує його.
+- Тест `tests/test_metrics_lag.py`: на реальному зразку BTCUSDT 2025-10-10 перша версія й перевидана дають ті самі знімки, а правило v2 на перевиданому файлі ні; невизначений лаг прибирає файл; повторне читання файлу лічиться один раз.
+- Не зроблено, бо в скрипті нема 1m/5m-барів: `verify_oi_depth_fragility.py:170`, `verify_oi_turnover_short.py:101`, `verify_toptrader_divergence.py:98`, `verify_usde_funding.py:190` мають лише денні свічки, `verify_s3_modules.py:231` і `verify_market_flow_reader.py:188` — лише 1h-бари. Щоб їх виправити, треба вирішити, чи докачувати 1m на кожен файл.
+- Дослідження не перезапускали. Перед повторним запуском `verify_oi_flush_universe_count.py` треба спершу зібрати `events_oi_v3.json` (`verify_oi_liquidation_flush.py --stage stage0`).

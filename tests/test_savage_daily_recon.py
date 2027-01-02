@@ -293,6 +293,39 @@ def test_db_state_filters_walls_and_aggregates_btc_liquidations(tmp_path):
     assert r.db_state(path, start, start + 40_000)["liq_lagging"] is False  # last row at --end
 
 
+def test_db_queries_search_the_live_store_indexes_instead_of_scanning():
+    # 02.01: full scans of liquidations (4.8 M rows) and book_wall_event (2.4 M) stalled the agents' step at MemoryHigh.
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE book_wall_event (venue, symbol, side, price, open_ms, close_ms, size_max, traded, reason)")
+    con.execute("CREATE TABLE liquidations (ts, venue, symbol, side, qty, price, notional_usd)")
+    con.execute("CREATE INDEX book_wall_event_close ON book_wall_event (venue, symbol, close_ms)")  # as in store/schema.py
+    con.execute("CREATE INDEX liquidations_venue_ts ON liquidations (venue, ts)")
+    con.execute("CREATE INDEX liquidations_symbol_ts ON liquidations (symbol, ts)")
+
+    def plan(sql: str, n: int) -> str:
+        return " | ".join(row[-1] for row in con.execute("EXPLAIN QUERY PLAN " + sql, (None,) * n))
+
+    checks = [
+        (r.SQL_WALLS, 7),
+        (r.SQL_LIQ_LAST, 0),
+        ("SELECT min(venue) FROM book_wall_event WHERE venue > ?", 1),
+        ("SELECT min(symbol) FROM book_wall_event WHERE venue = ? AND symbol > ?", 2),
+        ("SELECT min(symbol) FROM liquidations WHERE symbol > ?", 1),
+        *[(sql, 3 + 2) for sql in r.liq_sql(3).values()],
+    ]
+    for sql, n in checks:
+        p = plan(sql, n)
+        assert "SCAN book_wall_event" not in p and "SCAN liquidations" not in p, (sql, p)
+
+
+def test_btc_symbols_matches_like_btc_prefix(tmp_path):
+    path = tmp_path / "td.sqlite"
+    _db(path, T0)
+    con = sqlite3.connect(path)
+    con.execute("INSERT INTO liquidations VALUES (1, 'x', 'btcusd', 'buy', 1, 1, 1)")  # LIKE was case-insensitive
+    assert r.btc_symbols(con) == ["BTC-USDT-SWAP", "BTCUSDT", "btcusd"]
+
+
 def test_db_state_is_read_only_and_reports_missing(tmp_path):
     path = tmp_path / "td.sqlite"
     _db(path, T0)

@@ -500,10 +500,16 @@ def test_main_prev_bar_only_is_still_market_error(monkeypatch, tmp_path, capsys)
         return bars[:1], "ccxt:binance: network timeout"  # only the shared previous bar
 
     monkeypatch.setattr(r, "fetch_market", fake_market)
-    assert r.main(["--start", "2027-01-01T17:55", "--end", "2027-01-01T18:19"]) == 0
+    out = tmp_path / "recon.json"
+    assert r.main(["--start", "2027-01-01T17:55", "--end", "2027-01-01T18:19", "--json-out", str(out)]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert "market ERROR ccxt:binance: network timeout" in lines
-    assert lines[-1].endswith("market data missing)")
+    assert any(x.startswith(f"shared bar {r.ts(bars[0][0])}") for x in lines)  # the prev bar alone is still shown
+    # an empty body is not a partial result: no TRUNCATED marker, the error is kept, NEW_EVENTS says "missing"
+    assert not any(x.startswith("market TRUNCATED") for x in lines)
+    assert lines[-1].endswith("market data missing)") and "market data truncated" not in lines[-1]
+    mkt = json.loads(out.read_text())["market"]
+    assert mkt["error"] == "ccxt:binance: network timeout" and "truncated" not in mkt and mkt["bars"] == []
 
 
 def test_main_marks_truncation_and_keeps_new_events_yes(monkeypatch, tmp_path, capsys):

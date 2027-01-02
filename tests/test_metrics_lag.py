@@ -258,3 +258,84 @@ def test_oi_liquidation_flush_old_and_reissued_files_give_the_same_series(tmp_pa
     few = ml.MetricsLags(M5)  # undecided: the file is left out like an absent one
     assert _vol(tmp_path / "c", fx["metrics_reissued"][30:45], few) == ({}, 2, 1)
     assert "1 left out, undecided vote" in (few.warning() or "") and "BTCUSDT 2025-10-10" in (few.warning() or "")
+
+
+def test_oi_liquidation_flush_counts_files_of_a_month_without_5m_bars(tmp_path):
+    """Item 672 (a): an event on the 1st reads the previous month's file; without 5m bars there it is left out, is not
+    in ``missing``, and stage 0 counts the event as one that lost its ΔOI."""
+    import verify_oi_liquidation_flush as vol  # noqa: PLC0415
+
+    fx = _fx()
+    _vol(tmp_path, fx["metrics_old"], ml.MetricsLags(M5))  # k5m only for 2025-10
+    (tmp_path / "metrics" / "BTCUSDT" / "2025-09-30.json").write_text(json.dumps(fx["metrics_old"]))
+    lags, timed, no_bars = ml.MetricsLags(M5), {}, set()
+    days = ["2025-09-30", "2025-10-10"]
+    obs, _c, _oi, _v, nf, nmiss = vol.load_metrics(tmp_path, "BTCUSDT", days, vol.Opens(tmp_path), lags, timed, no_bars)
+    assert no_bars == {("BTCUSDT", "2025-09-30")} and (nf, nmiss) == (2, 0)
+    assert obs.size == len(fx["metrics_old"])  # the October file is still timed by its own lag
+    assert dict(lags.measured) == {OBS_LAG_MS: 1} and "1 left out, undecided vote" in (lags.warning() or "")
+    vol.load_metrics(tmp_path, "BTCUSDT", ["2025-10-10"], vol.Opens(tmp_path), lags, timed, no_bars)
+    assert no_bars == {("BTCUSDT", "2025-09-30")}  # a decided file never lands there
+
+    rows = [
+        {"status": "missing", "metric_files_no_bars": 1},
+        {"status": "missing", "metric_files_no_bars": 0},
+        {"status": "ok", "metric_files_no_bars": 1},  # the file of the other day was enough
+        {"status": "ok", "metric_files_no_bars": 0},
+    ]
+    line = vol.no_bars_line(rows)
+    assert "втратили ΔOI через файл metrics без 5m-барів у кеші" in line and ": 1 (подій з таким файлом: 2;" in line
+    old = vol.no_bars_line([{"status": "missing"}])  # a table built before item 672
+    assert old.startswith("- WARNING") and vol.TABLE in old
+
+
+# ---------------------------------------------------------------- verify_oi_depth_fragility.known_number (item 672 b)
+
+
+def _known(tmp: Path, klines, capsys) -> str:
+    import asyncio  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import verify_oi_depth_fragility as vodf  # noqa: PLC0415
+
+    (tmp / "listing").mkdir(parents=True)
+    (tmp / "listing" / "BTCUSDT.json").write_text(json.dumps(["2025-10-09", "2025-10-10"]))
+    seen: dict = {}
+
+    async def metrics(sym, day, **kw):
+        return SimpleNamespace(data=_fx()["metrics_old"])
+
+    async def k1m(sym, interval, day, **kw):
+        seen.update(day=day, **kw)
+        if isinstance(klines, Exception):
+            raise klines
+        return SimpleNamespace(data=klines)
+
+    async def oi_hist(sym, period, limit):
+        return SimpleNamespace(data=[{"timestamp": DAY0, "sumOpenInterestValue": "9e9"}])
+
+    rt = SimpleNamespace(
+        binance_vision=SimpleNamespace(um_metrics_daily=metrics, um_klines_daily=k1m),
+        binance_futures=SimpleNamespace(open_interest_hist=oi_hist),
+    )
+    asyncio.run(vodf.known_number(rt, tmp))
+    assert seen == {"day": "2025-10-10", "expect_404": True}  # a fresh day not yet published is not a health failure
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("klines", ["error", []])
+def test_depth_fragility_known_number_survives_a_missing_1m_day(tmp_path, capsys, klines):
+    from tradedesk.core.errors import ProviderError  # noqa: PLC0415
+
+    bad = ProviderError("binance_vision", "data_unavailable", "404") if klines == "error" else klines
+    out = _known(tmp_path, bad, capsys)
+    assert "known number: WARNING 1m klines of BTCUSDT 2025-10-10 " in out and "stamp lag not measured" in out
+    assert "known number: BTCUSDT OI archive 2025-10-10 close nan bn USDT; API 1d row at 2025-10-10 00:00 9.000 bn" in out
+
+
+def test_depth_fragility_known_number_measures_the_lag(tmp_path, capsys):
+    t, c = _k1m()
+    out = _known(tmp_path, [[int(a), b, b, b, b] for a, b in zip(t.tolist(), c.tolist(), strict=True)], capsys)
+    assert "WARNING" not in out
+    assert f"known number: stamp lag of the BTCUSDT 2025-10-10 file {OBS_LAG_MS} ms" in out
+    assert "known number: BTCUSDT OI archive 2025-10-10 close nan" not in out

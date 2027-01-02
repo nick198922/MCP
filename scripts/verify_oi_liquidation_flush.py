@@ -169,13 +169,21 @@ class Opens:
 
 
 def load_metrics(
-    cache: Path, sym: str, days: list[str], opens: Opens, lags: MetricsLags, timed: dict[tuple[str, str], int | None]
+    cache: Path,
+    sym: str,
+    days: list[str],
+    opens: Opens,
+    lags: MetricsLags,
+    timed: dict[tuple[str, str], int | None],
+    no_bars: set[tuple[str, str]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
     """(obs, create, oi, value, files, missing) of ``sym``'s daily metrics files for ``days``, sorted by create_time.
 
     Each file is timed by its own stamp lag against the symbol's cached 5m closes (``lags``: ``MetricsLags`` of 5m
     bars, ``_metrics_lag``; ``timed`` keeps each file's lag in ms so ``lags`` counts a file once); a file with an
-    undecided lag is left out like an absent one, and ``lags`` names it."""
+    undecided lag is left out like an absent one, and ``lags`` names it. ``no_bars`` collects ``(sym, day)`` of the
+    files left out because their month has no cached 5m bars (a neighbouring month where ``sym`` was not in the
+    universe); ``missing`` does not count them."""
     by: dict[int, tuple[int, Any, Any]] = {}
     files = missing = 0
     for d in days:
@@ -190,6 +198,8 @@ def load_metrics(
             bt, _, bc = opens.get(sym, month_start(vlf.day_ms(d)))
             obs = lags.times(f"{sym} {d}", data, 1, bt, bc)
             timed[(sym, d)] = None if obs is None else int(obs[0]) - int(data[0][0])  # one lag per file
+            if obs is None and bt.size == 0 and no_bars is not None:
+                no_bars.add((sym, d))
         lag = timed[(sym, d)]
         if lag is None:
             continue
@@ -220,6 +230,7 @@ def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
     memo: dict[tuple[str, str], dict[int, tuple[float, ...]]] = {}
     lags = MetricsLags(5 * MIN_MS)
     timed: dict[tuple[str, str], int | None] = {}  # stamp lag per metrics file (load_metrics)
+    no_bars: set[tuple[str, str]] = set()  # files left out: their month has no cached 5m bars (load_metrics)
     rows = []
     for n, e in enumerate(events):
         s, t0, T, d = e["symbol"], e["ts"], e["signal_ts"], e["direction"]
@@ -227,8 +238,10 @@ def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
         r["hy"] = half_year(t0)
         r["fresh"] = t0 < FRESH_END
         r["day_events"] = per_day[e["day"]]
-        obs, create, oi, val, nf, nmiss = load_metrics(cache, s, metric_days(e), opens, lags, timed)
+        mdays = metric_days(e)
+        obs, create, oi, val, nf, nmiss = load_metrics(cache, s, mdays, opens, lags, timed, no_bars)
         r["metric_files_missing"] = nmiss
+        r["metric_files_no_bars"] = sum((s, x) in no_bars for x in mdays)
         doi = oi_change(obs, oi, T, lookback_ms=LOOKBACK, asof=T)
         i = int(np.searchsorted(obs, T))  # the row observed at the bar end T
         has_row = i < obs.size and int(obs[i]) == T
@@ -293,12 +306,26 @@ def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- stage 0 (no means)
 
 
+def no_bars_line(rows: list[dict[str, Any]]) -> str:
+    """Stage-0 line: events whose ΔOI is missing while at least one of their metrics files was left out because its
+    month (a neighbouring one, events on the 1st or the last day) has no cached 5m bars to measure the stamp lag."""
+    if rows and all("metric_files_no_bars" not in r for r in rows):
+        return f"- WARNING ΔOI без 5m-барів сусіднього місяця: не записано (таблицю {TABLE} зібрано до п. 672, видаліть її й зберіть знову)"
+    lost = sum(1 for r in rows if r["status"] == "missing" and r.get("metric_files_no_bars", 0) > 0)
+    hit = sum(1 for r in rows if r.get("metric_files_no_bars", 0) > 0)
+    return (
+        f"- Подій, що втратили ΔOI через файл metrics без 5m-барів у кеші (місяць, де символу не було в universe): {lost} "
+        f"(подій з таким файлом: {hit}; ці файли не входять у metric_files_missing)"
+    )
+
+
 def stage0(kc: Path, cache: Path) -> dict[str, Any]:
     rows = build_table(kc, cache)
     lines = ["# Стадія 0: покриття, семантика, кількість подій, виміряний SE і MDE (без середніх)", ""]
     st = Counter(r["status"] for r in rows)
     lines.append(f"- Подій (усі, 2021-12 … 2026-09): {len(rows)} у {len({r['day'] for r in rows})} днях")
     lines.append(f"- Статус ΔOI: {dict(st)} (missing: нема рядка t0 або t0−10 хв; units: value/OI ≠ close ±10 %; extreme: |ΔOI| ≥ 50 %)")
+    lines.append(no_bars_line(rows))
     lp = lags_path(cache)
     lines += [f"- {x}" for x in json.loads(lp.read_text())["lines"]] if lp.exists() else [f"- WARNING stamp lag: no record {lp.name}"]
     mfiles = list((cache / "metrics").glob("*/*.json"))

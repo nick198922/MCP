@@ -363,34 +363,59 @@ def library_state(d: Path, start_ms: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- store (read only)
 
 
+# Every query below is a SEARCH on an index of the live store (liquidations_symbol_ts, book_wall_event_close): 02.01
+# the old `symbol LIKE 'BTC%'` and the wall filter without venue/symbol were full scans of 4.8 M + 2.4 M rows, ~1.5 GB
+# of page cache per run in the agents' 6 GB service; a step stalled at MemoryHigh and the memory watchdog killed it.
+SQL_WALLS = """SELECT venue, symbol, side, price, open_ms, close_ms, size_max, traded, reason FROM book_wall_event
+    WHERE venue = ? AND symbol = ? AND close_ms >= ? AND close_ms < ? AND price BETWEEN ? AND ? AND size_max >= ?"""
+SQL_LIQ_LAST = "SELECT max(ts) FROM liquidations"
+
+
+def _skip_distinct(con: Any, sql_min: str, params: tuple = ()) -> list[Any]:
+    """Distinct values of an index's leading column, one O(log n) ``min(col) WHERE col > ?`` lookup per value."""
+    out: list[Any] = []
+    last: Any = ""
+    while (v := con.execute(sql_min, (*params, last)).fetchone()[0]) is not None:
+        out.append(v)
+        last = v
+    return out
+
+
+def btc_symbols(con: Any) -> list[str]:
+    """Liquidation symbols that ``LIKE 'BTC%'`` matched (ASCII case-insensitive), found on the (symbol, ts) index."""
+    syms = _skip_distinct(con, "SELECT min(symbol) FROM liquidations WHERE symbol > ?")
+    return [s for s in syms if isinstance(s, str) and s.upper().startswith("BTC")]
+
+
+def liq_sql(n_symbols: int) -> dict[str, str]:
+    """The three liquidation queries for ``n_symbols`` symbols (``symbol IN (...) AND ts`` range: an index search)."""
+    where = f"symbol IN ({','.join('?' * n_symbols)}) AND ts >= ? AND ts < ?"
+    return {
+        "by_side": f"SELECT side, count(*), sum(notional_usd) FROM liquidations WHERE {where} GROUP BY side ORDER BY side",
+        "by_venue": f"""SELECT venue, symbol, side, count(*), sum(notional_usd), sum(qty), min(price), max(price), min(ts),
+            max(ts) FROM liquidations WHERE {where} GROUP BY venue, symbol, side ORDER BY sum(notional_usd) DESC""",
+        "biggest": f"""SELECT ts, venue, symbol, side, qty, price, notional_usd FROM liquidations WHERE {where}
+            ORDER BY notional_usd DESC LIMIT 5""",
+    }
+
+
 def db_state(path: Path, start_ms: int, end_ms: int) -> dict[str, Any]:
     con, err = cmn.open_ro(path)
     if con is None:
         return {"path": str(path), "error": err}
     s0, s1 = start_ms // 1000, end_ms // 1000
     try:
-        walls = con.execute(
-            """SELECT venue, symbol, side, price, open_ms, close_ms, size_max, traded, reason FROM book_wall_event
-            WHERE price BETWEEN ? AND ? AND size_max >= ? AND close_ms >= ? AND close_ms < ? ORDER BY close_ms""",
-            (WALL_LO, WALL_HI, WALL_MIN_BTC, start_ms, end_ms),
-        ).fetchall()
-        last_liq = con.execute("SELECT max(ts) FROM liquidations").fetchone()[0]
-        by_side = con.execute(
-            """SELECT side, count(*), sum(notional_usd) FROM liquidations
-            WHERE ts >= ? AND ts < ? AND symbol LIKE 'BTC%' GROUP BY side ORDER BY side""",
-            (s0, s1),
-        ).fetchall()
-        by_venue = con.execute(
-            """SELECT venue, symbol, side, count(*), sum(notional_usd), sum(qty), min(price), max(price), min(ts), max(ts)
-            FROM liquidations WHERE ts >= ? AND ts < ? AND symbol LIKE 'BTC%' GROUP BY venue, symbol, side
-            ORDER BY sum(notional_usd) DESC""",
-            (s0, s1),
-        ).fetchall()
-        biggest = con.execute(
-            """SELECT ts, venue, symbol, side, qty, price, notional_usd FROM liquidations
-            WHERE ts >= ? AND ts < ? AND symbol LIKE 'BTC%' ORDER BY notional_usd DESC LIMIT 5""",
-            (s0, s1),
-        ).fetchall()
+        walls = []
+        for venue in _skip_distinct(con, "SELECT min(venue) FROM book_wall_event WHERE venue > ?"):
+            for sym in _skip_distinct(con, "SELECT min(symbol) FROM book_wall_event WHERE venue = ? AND symbol > ?", (venue,)):
+                walls += con.execute(SQL_WALLS, (venue, sym, start_ms, end_ms, WALL_LO, WALL_HI, WALL_MIN_BTC)).fetchall()
+        walls.sort(key=lambda w: w[5])
+        last_liq = con.execute(SQL_LIQ_LAST).fetchone()[0]
+        syms = btc_symbols(con)
+        q = liq_sql(len(syms))
+        by_side = con.execute(q["by_side"], (*syms, s0, s1)).fetchall() if syms else []
+        by_venue = con.execute(q["by_venue"], (*syms, s0, s1)).fetchall() if syms else []
+        biggest = con.execute(q["biggest"], (*syms, s0, s1)).fetchall() if syms else []
     except Exception as e:  # noqa: BLE001 - sqlite3.Error or a schema change: reported, the recon goes on
         return {"path": str(path), "error": f"{type(e).__name__}: {e}"}
     finally:

@@ -33,7 +33,6 @@ import verify_oi_liquidation_flush as vol  # noqa: E402  (sets vlf.START / END f
 from common_helpers import rss_mb  # noqa: E402
 
 from tradedesk.analytics.liquidation_flush import monthly_universe  # noqa: E402
-from tradedesk.analytics.oi_flush import observation_times  # noqa: E402
 from tradedesk.server import build_server  # noqa: E402
 
 TOP_N = 100
@@ -44,12 +43,11 @@ def configure(top_n: int = TOP_N) -> None:
     """Point the shared stages at the top-N universe; kline files stay shared, derived files get their own names."""
     vlf.DERIVED = f"oi1top{top_n}"
     vlf.monthly_universe = functools.partial(monthly_universe, top_n=top_n)
-    # Binance republished the daily `metrics` archive between the top-50 fetch (2026-10) and this one (2026-12): rows
-    # from 2024-03-04 on are re-stamped 5 min later (99.7 % of rows equal the old row stamped 5 min earlier), so every
-    # row is now a snapshot AT `create_time`. `archive_obs_times` (old two-regime archive) would shift them twice and
-    # measure ΔOI over [T-15, T-5], before the event bar. The stage-0 semantics table checks this on all events.
-    vol.archive_obs_times = functools.partial(observation_times, lag_ms=0)
-    vol.TABLE = f"events_oi_top{top_n}_obs0.json"
+    # Binance republished the daily `metrics` archive file by file between the top-50 fetch (2026-10) and this one
+    # (2026-12): reissued rows from 2024-03-04 on are snapshots AT `create_time`, first-version rows 5 min after it.
+    # The 2026-12-22 run timed every file with lag 0 (table `events_oi_top100_obs0.json`), right only on a fully
+    # reissued cache; `vol.build_table` now times each file by its own stamp lag, so the table gets a new name.
+    vol.TABLE = f"events_oi_top{top_n}_v3.json"
 
 
 CASCADE_DAY = "2025-10-10"

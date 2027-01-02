@@ -31,6 +31,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_liquidation_flush as vlf  # noqa: E402  (shared fetch stages and caches of the rejected card)
+from _metrics_lag import MetricsLags  # noqa: E402  (per-file stamp lag of the metrics cache)
 from common_helpers import rss_mb  # noqa: E402
 
 from tradedesk.analytics.liquidation_flush import (  # noqa: E402
@@ -45,7 +46,6 @@ from tradedesk.analytics.liquidation_flush import (  # noqa: E402
 from tradedesk.analytics.macro_release import cochran_q  # noqa: E402
 from tradedesk.analytics.oi_flush import (  # noqa: E402
     SEMANTICS_SWITCH_MS,
-    archive_obs_times,
     basket,
     cluster_bootstrap_diff,
     cluster_se_diff,
@@ -68,9 +68,10 @@ SEED = 7
 NBOOT = 10_000
 GATE = {"mde_a": 0.008, "mde_diff": 0.012, "days_a": 300}
 MASS_DAY = 10
-# v1 (stage-0 diagnostic only, never used for a mean) treated every row as observed at create_time + 5 min; the
-# archive switched semantics on 2024-03-04, so v2 uses oi_flush.archive_obs_times.
-TABLE = "events_oi_v2.json"
+# v1 (stage-0 diagnostic only, never used for a mean) treated every row as observed at create_time + 5 min; v2 used
+# the first-version rule oi_flush.archive_obs_times. Binance reissued the daily files one by one in 2026-12, so a cache
+# can mix both versions: v3 times every file by its own stamp lag (``load_metrics``); the v2 table is not reused.
+TABLE = "events_oi_v3.json"
 KLINE_CACHE = Path("~/.cache/tradedesk-agents/liquidation_flush").expanduser()
 
 # the rejected card's stages read these module globals at call time
@@ -138,21 +139,24 @@ async def fetch(kc: Path, cache: Path) -> None:
 
 
 class Opens:
-    """5m opens of universe members, one month in memory at a time (events are processed in time order)."""
+    """5m opens (and closes, which time the metrics files) of universe members, one month in memory at a time (events
+    are processed in time order)."""
 
     def __init__(self, kc: Path) -> None:
         self.kc = kc
-        self.memo: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
+        self.memo: dict[tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
-    def get(self, sym: str, m: int) -> tuple[np.ndarray, np.ndarray]:
+    def get(self, sym: str, m: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(open_ms, open, close) of the month's 5m bars."""
         k = (sym, m)
         if k not in self.memo:
             a = vlf.load_5m(self.kc, sym, [m])
-            self.memo[k] = (a[:, 0].astype(np.int64), a[:, 1].copy()) if a.shape[0] else (np.zeros(0, np.int64), np.zeros(0))
+            z = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
+            self.memo[k] = (a[:, 0].astype(np.int64), a[:, 1].copy(), a[:, 4].copy()) if a.shape[0] else z
         return self.memo[k]
 
     def at(self, sym: str, t: int) -> float | None:
-        ts, op = self.get(sym, month_start(t))
+        ts, op, _ = self.get(sym, month_start(t))
         i = int(np.searchsorted(ts, t))
         return float(op[i]) if i < ts.size and int(ts[i]) == t and op[i] > 0 else None
 
@@ -164,8 +168,15 @@ class Opens:
         self.memo = {k: v for k, v in self.memo.items() if k[1] >= keep_from}
 
 
-def load_metrics(cache: Path, sym: str, days: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
-    rows: list[list[float]] = []
+def load_metrics(
+    cache: Path, sym: str, days: list[str], opens: Opens, lags: MetricsLags, timed: dict[tuple[str, str], int | None]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """(obs, create, oi, value, files, missing) of ``sym``'s daily metrics files for ``days``, sorted by create_time.
+
+    Each file is timed by its own stamp lag against the symbol's cached 5m closes (``lags``: ``MetricsLags`` of 5m
+    bars, ``_metrics_lag``; ``timed`` keeps each file's lag in ms so ``lags`` counts a file once); a file with an
+    undecided lag is left out like an absent one, and ``lags`` names it."""
+    by: dict[int, tuple[int, Any, Any]] = {}
     files = missing = 0
     for d in days:
         p = cache / "metrics" / sym / f"{d}.json"
@@ -173,11 +184,27 @@ def load_metrics(cache: Path, sym: str, days: list[str]) -> tuple[np.ndarray, np
         files += 1
         if data is None:
             missing += 1
-        rows.extend(data or [])
-    if not rows:
-        return np.zeros(0, np.int64), np.zeros(0), np.zeros(0), files, missing
-    a = np.array(sorted({int(r[0]): r for r in rows}.values()), dtype=float)
-    return a[:, 0].astype(np.int64), a[:, 1], a[:, 2], files, missing
+        if not data:
+            continue
+        if (sym, d) not in timed:
+            bt, _, bc = opens.get(sym, month_start(vlf.day_ms(d)))
+            obs = lags.times(f"{sym} {d}", data, 1, bt, bc)
+            timed[(sym, d)] = None if obs is None else int(obs[0]) - int(data[0][0])  # one lag per file
+        lag = timed[(sym, d)]
+        if lag is None:
+            continue
+        for r in data:
+            by[int(r[0])] = (int(r[0]) + lag, r[1], r[2])
+    if not by:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0), np.zeros(0), files, missing
+    c = sorted(by)
+    a = np.array([by[k][1:] for k in c], dtype=float)
+    return np.array([by[k][0] for k in c], dtype=np.int64), np.array(c, dtype=np.int64), a[:, 0], a[:, 1], files, missing
+
+
+def lags_path(cache: Path) -> Path:
+    """Stamp-lag record of the metrics files behind ``TABLE`` (written with the table, printed by stage 0)."""
+    return cache / TABLE.replace(".json", "_lags.json")
 
 
 def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
@@ -191,6 +218,8 @@ def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
     per_day = Counter(e["day"] for e in events)
     opens = Opens(kc)
     memo: dict[tuple[str, str], dict[int, tuple[float, ...]]] = {}
+    lags = MetricsLags(5 * MIN_MS)
+    timed: dict[tuple[str, str], int | None] = {}  # stamp lag per metrics file (load_metrics)
     rows = []
     for n, e in enumerate(events):
         s, t0, T, d = e["symbol"], e["ts"], e["signal_ts"], e["direction"]
@@ -198,9 +227,8 @@ def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
         r["hy"] = half_year(t0)
         r["fresh"] = t0 < FRESH_END
         r["day_events"] = per_day[e["day"]]
-        create, oi, val, nf, nmiss = load_metrics(cache, s, metric_days(e))
+        obs, create, oi, val, nf, nmiss = load_metrics(cache, s, metric_days(e), opens, lags, timed)
         r["metric_files_missing"] = nmiss
-        obs = archive_obs_times(create)
         doi = oi_change(obs, oi, T, lookback_ms=LOOKBACK, asof=T)
         i = int(np.searchsorted(obs, T))  # the row observed at the bar end T
         has_row = i < obs.size and int(obs[i]) == T
@@ -257,6 +285,8 @@ def build_table(kc: Path, cache: Path) -> list[dict[str, Any]]:
         if (n + 1) % 500 == 0:
             print(f"  table {n + 1}/{len(events)}; rss {rss_mb():.0f} MB", flush=True)
     out_p.write_text(json.dumps(rows))
+    lags_path(cache).write_text(json.dumps({"lines": lags.lines(), **lags.summary()}))
+    print("\n".join(lags.lines()), flush=True)
     return rows
 
 
@@ -269,6 +299,8 @@ def stage0(kc: Path, cache: Path) -> dict[str, Any]:
     st = Counter(r["status"] for r in rows)
     lines.append(f"- Подій (усі, 2021-12 … 2026-09): {len(rows)} у {len({r['day'] for r in rows})} днях")
     lines.append(f"- Статус ΔOI: {dict(st)} (missing: нема рядка t0 або t0−10 хв; units: value/OI ≠ close ±10 %; extreme: |ΔOI| ≥ 50 %)")
+    lp = lags_path(cache)
+    lines += [f"- {x}" for x in json.loads(lp.read_text())["lines"]] if lp.exists() else [f"- WARNING stamp lag: no record {lp.name}"]
     mfiles = list((cache / "metrics").glob("*/*.json"))
     n_rows, n_null = [], 0
     for p in mfiles:
@@ -318,7 +350,7 @@ def stage0(kc: Path, cache: Path) -> dict[str, Any]:
         "|---|---|" + "---|" * 12,
     ]
     best_obs: list[int] = []
-    for key, lab in (("imp_err_t0", "мітка t0"), ("imp_err", "спостережений у T (v2)")):
+    for key, lab in (("imp_err_t0", "мітка t0"), ("imp_err", "спостережений у T (v3, лаг файлу)")):
         for plab, f in (
             ("до 2024-03-04", lambda r: r["ts"] < SEMANTICS_SWITCH_MS),
             ("з 2024-03-04", lambda r: r["ts"] >= SEMANTICS_SWITCH_MS),

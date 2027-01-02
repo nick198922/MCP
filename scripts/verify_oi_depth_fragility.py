@@ -50,6 +50,7 @@ from tradedesk.analytics.oi_depth_fragility import (  # noqa: E402
     quintile_spread,
     residualize,
 )
+from tradedesk.analytics.oi_flush import stamp_lag  # noqa: E402
 from tradedesk.analytics.per_asset import asset_stats, heterogeneity, mde, permutation_q, persistence  # noqa: E402
 
 CACHE = Path("~/.cache/tradedesk-agents/oi_depth_fragility").expanduser()
@@ -472,14 +473,19 @@ async def fetch_dvol(rt: Any, cache: Path, cur: str) -> dict[str, float]:
 
 
 async def known_number(rt: Any, cache: Path) -> None:
-    """OI of BTCUSDT on the last archived metrics day against the live 1d openInterestHist."""
+    """OI of BTCUSDT on the last archived metrics day against the live 1d openInterestHist. The file is timed by its
+    own stamp lag against that day's 1m closes (``oi_flush.stamp_lag``); an undecided lag leaves the archive side NaN."""
     days = cmn.read_json(cache / "listing" / "BTCUSDT.json") or []
     if not days:
         emit("known number: no BTCUSDT listing")
         return
     d = days[-1]
     day_ms = int(datetime.fromisoformat(d).replace(tzinfo=UTC).timestamp() * 1000)
-    s = oi_day_summary((await rt.binance_vision.um_metrics_daily("BTCUSDT", d)).data, day_ms)
+    rows = (await rt.binance_vision.um_metrics_daily("BTCUSDT", d)).data
+    k1m = (await rt.binance_vision.um_klines_daily("BTCUSDT", "1m", d)).data
+    lag = stamp_lag([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], [k[0] for k in k1m], [k[4] for k in k1m])
+    s = oi_day_summary(rows, day_ms, lag_ms=lag["lag_ms"]) if lag["lag_ms"] is not None else None
+    emit(f"known number: stamp lag of the BTCUSDT {d} file {lag['lag_ms']} ms ({lag['n_votes']} votes, share {lag['share']})")
     api = (await rt.binance_futures.open_interest_hist("BTCUSDT", "1d", 30)).data or []
     by_ts = {int(r["timestamp"]): float(r["sumOpenInterestValue"]) for r in api}
     a0, a1 = by_ts.get(day_ms), by_ts.get(day_ms + DAY_MS)

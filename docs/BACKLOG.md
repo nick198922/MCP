@@ -315,16 +315,19 @@
 - [ ] Перед повторним прогоном `verify_savage_confluence` / `verify_taker_imbalance` / `verify_nyse_dump`: кеші `metrics` без колонок OI (усі до 29.12) лишаються на правилі першої версії з попередженням — видалити їх і виконати `fetch` знову; у звіті прогону порівняти хеш і кількість записів `sample.json` (файли з невизначеним лагом тепер випадають) ([рев'ю](reviews/2026-12-29-verify-lag-ms-C.md), п. 2–3).
 
 - [ ] Перед повторним запуском будь-якого з цих `verify_*` (закриті картки; кеш `metrics` міг змішати першу версію архіву й перевидану) міряти лаг кожного денного файлу, як у `verify_liq_map_calibration.py` (`tools.liq_map._file_times`: `oi_flush.stamp_lag` проти 1m-закриттів того дня, часи через `oi_flush.file_obs_times`, день з невизначеним лагом пропустити й назвати); без повторного запуску не переписувати ([рев'ю](reviews/2026-12-27-liq-calibration-lag.md), п. 3; [зміни](changes/2026-12-27-liq-calibration-lag-script.md)). Станом на 27.12:
-  - `scripts/verify_market_flow_reader.py:188`: `archive_obs_times(...)` без `lag_ms`, правило першої версії.
+  - `scripts/verify_market_flow_reader.py:188`: `archive_obs_times(...)` без `lag_ms`, правило першої версії (станом на 02.01 не зроблено: лише 1h-бари, а в кеші `metrics` лише `[create, value]` без OI у монетах).
   - ✅ зроблене — [історія](history/BACKLOG-done.md) («Перенесено 2026-12-29 (пункт 641)»);
-  - `scripts/verify_oi_depth_fragility.py:170` (і живий `:482`): `oi_day_summary(rows, day_ms)` без `lag_ms`.
-  - `scripts/verify_oi_flush_top100.py:51`: лаг 0 для всіх файлів; правильно лише на цілком перевиданому кеші.
-  - `scripts/verify_oi_liquidation_flush.py:203`: `archive_obs_times(create)` без `lag_ms`.
-  - `scripts/verify_oi_turnover_short.py:101`: `oi_value_snapshot(rows, d)` без `lag_ms`.
-  - `scripts/verify_s3_modules.py:231`: `archive_obs_times(arr[:, 0])` без `lag_ms`.
+  - `scripts/verify_oi_depth_fragility.py:170`: `oi_day_summary(rows, day_ms)` без `lag_ms` (лишається: у скрипті лише денні свічки, лаг не виміряти без рішення докачувати 1m на кожен файл). Живий `:482` — ✅ зроблене 02.01, п. 671 ([зміни](changes/2027-01-02-verify-lag-ms-rest.md)).
+  - ✅ ~~`scripts/verify_oi_flush_top100.py:51`: лаг 0 для всіх файлів; правильно лише на цілком перевиданому кеші.~~ (зроблено 02.01, п. 671, [зміни](changes/2027-01-02-verify-lag-ms-rest.md): лаг 0 прибрано, діє правило `verify_oi_liquidation_flush.build_table`, таблиця `events_oi_top100_v3.json`.)
+  - ✅ ~~`scripts/verify_oi_liquidation_flush.py:203`: `archive_obs_times(create)` без `lag_ms`.~~ (зроблено 02.01, п. 671: лаг кожного файлу проти 5m-закриттів кешу через `scripts/_metrics_lag.py`, таблиця `events_oi_v3.json`, рядки лагу у стадії 0.)
+  - `scripts/verify_oi_turnover_short.py:101`: `oi_value_snapshot(rows, d)` без `lag_ms` (лишається: лише денні свічки, знімок рахується під час fetch).
+  - `scripts/verify_s3_modules.py:231`: `archive_obs_times(arr[:, 0])` без `lag_ms` (лишається: лише 1h-бари, лаг 5 хв ними не виміряти).
   - ✅ зроблене — [історія](history/BACKLOG-done.md) («Перенесено 2026-12-29 (пункт 641)»);
-  - `scripts/verify_toptrader_divergence.py:98`: `day_snapshot(rows, d)` без `lag_ms`.
-  - `scripts/verify_usde_funding.py:190`: бере останній рядок недільного файлу без правила часу; зсув 5 хв на тижневому OI майже не впливає, але це теж змішаний кеш.
+  - `scripts/verify_toptrader_divergence.py:98`: `day_snapshot(rows, d)` без `lag_ms` (лишається: лише денні свічки, знімок рахується під час fetch).
+  - `scripts/verify_usde_funding.py:190`: бере останній рядок недільного файлу без правила часу; зсув 5 хв на тижневому OI майже не впливає, але це теж змішаний кеш (лишається: лише денні свічки).
+
+- [ ] `verify_oi_liquidation_flush.py`: файл `metrics` сусіднього місяця без 5m-барів у кеші стає «невизначеним» і відкидається (події 1-го і 31-го числа); `metric_files_missing` таких не рахує — дописати кількість подій, що втратили ΔOI ([рев'ю](reviews/2027-01-02-verify-lag-ms-rest-C.md), п. 1).
+- [ ] `verify_oi_depth_fragility.py` `known_number`: `um_klines_daily` без обробки помилки; якщо 1m-архів останнього дня ще не опубліковано, скрипт падає ([рев'ю](reviews/2027-01-02-verify-lag-ms-rest-C.md), п. 2). Там само п. 4: рядок про `verify_market_flow_reader` — у кеші `[create, OI у монетах]`, бракує `sum_open_interest_value`.
 
 Координатор додає сюди кожне неблокуюче зауваження критика, що описує справжній дефект і не виправлене в тому ж кроці (з 06.12; ретроспектива критика 05.12: 7 таких зауважень виявились багами). Беруться як звичайні пункти кроку e.
 - [ ] **Claude (сесія; `execution/` агентам заборонено): причина відхилення в `demo_trade.note`** ([рев'ю](reviews/2026-12-13-demo-shadow-rejected.md), N1): причину відхилення (`exec_audit`, kind `rejected`) не збережено, −1R у `rejected_as_loss` рахується для всіх відхилень. N2 (дедуплікація повторних відхилень) зроблено 13.12, пункт 613 ([зміни](changes/2026-12-13-demo-shadow-rejected-dedup.md)).
